@@ -329,12 +329,23 @@ fn scan(
 
 pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     // 管道和网络源已经由 source::open 执行了一次有界暂存。后续只复用同一个文件。
-    let file = crate::source::open(Path::new(&opts.input)).map_err(|e| {
-        match e.downcast::<io::Error>() {
-            Ok(e) => *e,
-            Err(e) => io::Error::other(e.to_string()),
-        }
+    let path = Path::new(&opts.input);
+    opts.access.start(path, opts.forced)?;
+    let mut file = crate::source::open(path).map_err(|e| match e.downcast::<io::Error>() {
+        Ok(e) => *e,
+        Err(e) => io::Error::other(e.to_string()),
     })?;
+    // 必须在两条探测路径分流之前验证，不得经由备用读取器绕过白名单。
+    if opts.access.restricted_format() && opts.forced.is_none() {
+        let mut head = [0; 16384];
+        let n = file.read(&mut head)?;
+        file.rewind()?;
+        let reg = crate::media::formats();
+        let fmt = reg
+            .probe(&head[..n])
+            .ok_or_else(|| io::Error::from_raw_os_error(22))?;
+        opts.access.format(fmt.name)?;
+    }
     let packets =
         opts.packet.enabled() || opts.frame.enabled() || opts.count_frames || opts.count_packets;
     let details = opts.chapter.enabled() || opts.program.enabled() || opts.program_stream.enabled();
@@ -369,7 +380,7 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     }
     if original
         .as_ref()
-        .is_err_and(|e| e.kind() == io::ErrorKind::OutOfMemory)
+        .is_err_and(|e| e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(22))
     {
         return original.map(|_| 0);
     }
@@ -384,6 +395,7 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
             return Ok(0);
         }
     };
+    opts.access.header(&source.streams)?;
     let mut report = if opts.raw_format() {
         raw::report(&source, opts)
     } else {

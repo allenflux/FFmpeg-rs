@@ -1,7 +1,9 @@
 //! 公开接口对应本项目已移植的 FFmpeg 9.1.git 子集，所有媒体处理在 Rust 内执行。
 mod aac;
+mod access;
 mod audio;
 mod audio_fifo;
+mod avc_encoder;
 mod avformat;
 mod avutil;
 mod compat;

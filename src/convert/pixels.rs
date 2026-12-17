@@ -27,7 +27,7 @@ impl Format {
                     && c.offset >= 0
                     && c.offset + (c.depth + c.shift + 7) / 8 <= c.step
             });
-        if !supported && !matches!(id, 9 | 10) {
+        if !supported && !matches!(id, 9 | 10 | 36..=43 | 99 | 100) {
             return Err(format!("未实现的像素布局 {name}").into());
         }
         Ok(Self(d))
@@ -47,8 +47,21 @@ impl Format {
     fn full(self) -> bool {
         self.rgb() || self.gray() || self.name().starts_with("yuvj")
     }
+    fn xyz(self) -> bool {
+        self.0.flags & 1024 != 0
+    }
+    fn low_rgb(self) -> bool {
+        self.rgb() && self.0.comp[0].depth == 5
+    }
+    fn x2(self) -> bool {
+        matches!(self.name(), "x2rgb10le" | "x2bgr10le")
+    }
     fn depth(self) -> i32 {
-        self.0.comp[0].depth
+        if self.low_rgb() {
+            8
+        } else {
+            self.0.comp[0].depth
+        }
     }
     fn dims(self, (w, h): Size, i: usize) -> Size {
         if i == 1 || i == 2 {
@@ -79,12 +92,12 @@ pub(crate) struct Image {
 
 impl Image {
     pub fn can_generate(fmt: Format) -> bool {
-        fmt.0.sx == 0 && fmt.0.sy == 0 && !fmt.gray()
+        fmt.0.sx == 0 && fmt.0.sy == 0 && !fmt.gray() && !fmt.xyz()
     }
     pub fn bars(fmt: Format, size: Size) -> Result<Self> {
         fmt.bytes(size)?;
         let (w, h) = size;
-        if fmt.dims(size, 1) != size || fmt.gray() {
+        if !Self::can_generate(fmt) {
             return Err("测试信号源需要全分辨率的三个分量".into());
         }
         let mut planes = std::array::from_fn(|_| Vec::new());
@@ -166,6 +179,22 @@ impl Image {
                 Vec::new()
             }
         });
+        if fmt.low_rgb() {
+            let green = fmt.0.comp[1].depth;
+            let red = if fmt.name().starts_with("rgb") { 0 } else { 2 };
+            // 555 和 565 共用一个字，按字读取也能处理大端描述符的负字节偏移。
+            for (k, &word) in data.as_chunks::<2>().0.iter().enumerate() {
+                let value = if fmt.0.flags & 1 == 0 {
+                    u16::from_le_bytes(word)
+                } else {
+                    u16::from_be_bytes(word)
+                };
+                planes[red][k] = ((value >> (5 + green)) & 31) << 3;
+                planes[1][k] = ((value >> 5) & ((1 << green) - 1)) << (8 - green);
+                planes[2 - red][k] = (value & 31) << 3;
+            }
+            return Ok(Self { fmt, size, planes });
+        }
         let mask = ((1u32 << fmt.depth()) - 1) as u16;
         Self::samples(fmt, size, |i, k, p, s, wide| {
             let word = if !wide {
@@ -192,6 +221,26 @@ impl Image {
             }
             if self.fmt.name() == "monow" {
                 data.iter_mut().for_each(|b| *b = !*b);
+            }
+            return Ok(data);
+        }
+        if self.fmt.low_rgb() {
+            let green = self.fmt.0.comp[1].depth;
+            let red = if self.fmt.name().starts_with("rgb") {
+                0
+            } else {
+                2
+            };
+            for (k, word) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let value = (self.planes[red][k] >> 3) << (5 + green)
+                    | (self.planes[1][k] >> (8 - green)) << 5
+                    | (self.planes[2 - red][k] >> 3);
+                let data = if self.fmt.0.flags & 1 == 0 {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                *word = data;
             }
             return Ok(data);
         }
@@ -284,6 +333,20 @@ impl Image {
         if src.name() == fmt.name() && self.size == size {
             return Ok(self);
         }
+        if src.xyz() && fmt.xyz() && size == self.size {
+            // 仅交换字节序时保留原始码值，无需往返色彩空间。
+            return Ok(Self { fmt, ..self });
+        }
+        if src.xyz() {
+            return self
+                .xyz_transform(Format::parse("rgb48le")?)
+                .convert(fmt, size, dither);
+        }
+        if fmt.xyz() {
+            return self
+                .convert(Format::parse("rgb48le")?, size, dither)
+                .map(|i| i.xyz_transform(fmt));
+        }
         if src.mono() {
             let mut planes = std::array::from_fn(|_| Vec::new());
             planes[0] = self.planes[0].iter().map(|&v| v * 16383).collect();
@@ -332,8 +395,11 @@ impl Image {
         }
         let (from, to) = (src.depth(), fmt.depth());
         let mut planes = std::array::from_fn(|_| Vec::new());
-        let direct =
-            from == to || (from >= 10 && to >= 10 && (fmt.0.planes() == 1 || src.0.planes() == 1));
+        let direct = (from == to && !fmt.low_rgb())
+            || (from >= 10
+                && to >= 10
+                && (fmt.0.planes() == 1 || src.0.planes() == 1)
+                && !(from == 16 && src.0.planes() == 1 && fmt.x2()));
         if src.rgb() != fmt.rgb() || (src.rgb() && (!direct || self.size != size)) {
             let alpha = if fmt.0.count == 4 && !self.planes[3].is_empty() {
                 let a = &self.planes[3];
@@ -384,7 +450,13 @@ impl Image {
                 && (fmt.0.planes() == 3 || fmt.gray())
                 && src.dims(self.size, 1) == fmt.dims(size, 1);
             let offset = if i == 2 { 3 } else { 0 };
-            let scaled_dither = rgb_input.unwrap_or(from) > 8
+            // 相同半平面布局直接量化，色度重采样时仍须走滤波器。
+            let same_interleave = src.0.planes() == 2
+                && fmt.0.planes() == 2
+                && self.size == size
+                && src.dims(self.size, 1) == fmt.dims(size, 1);
+            let scaled_dither = (dither || !same_interleave)
+                && rgb_input.unwrap_or(from) > 8
                 && to == 8
                 && !src.rgb()
                 && !planar
@@ -392,6 +464,25 @@ impl Image {
             let values = &self.planes[i];
             let range = (src.full() != fmt.full() && i != 3).then_some((fmt.full(), i != 0));
             if self.size == size
+                && matches!(src.name(), "nv24" | "nv42")
+                && fmt.name() == "yuv420p"
+                && i != 0
+            {
+                // NV24 无缩放路径直接取 2×2 整数均值。奇数高度复制最后一行，
+                // 水平只写入完整的两个样本，保留未配对的尾列为零。
+                *plane = vec![0; w * h];
+                for y in 0..h {
+                    let top = y * 2 * size.0;
+                    let bottom = (2 * y + 1).min(size.1 - 1) * size.0;
+                    for x in 0..size.0 / 2 {
+                        plane[y * w + x] = (values[top + 2 * x]
+                            + values[top + 2 * x + 1]
+                            + values[bottom + 2 * x]
+                            + values[bottom + 2 * x + 1])
+                            >> 2;
+                    }
+                }
+            } else if self.size == size
                 && matches!(
                     src.name(),
                     "p010le" | "p010be" | "p012le" | "p012be" | "p016le" | "p016be"
@@ -432,11 +523,19 @@ impl Image {
                     .enumerate()
                     .map(|(p, &v)| {
                         if src.rgb() {
-                            if from <= to {
-                                v << (to - from)
+                            if src.low_rgb() && fmt.0.planes() == 1 && to == 8 {
+                                v | (v >> src.0.comp[i].depth)
+                            } else if from <= to {
+                                (v << (to - from))
+                                    | if (to == 16 && fmt.0.planes() == 1 && from < 16)
+                                        || (src.x2() && to > from)
+                                    {
+                                        v >> (2 * from - to)
+                                    } else {
+                                        0
+                                    }
                             } else {
-                                ((v as u32 + (1 << (from - to - 1))) >> (from - to))
-                                    .min((1 << to) - 1) as u16
+                                v >> (from - to)
                             }
                         } else {
                             quantize(
@@ -470,13 +569,61 @@ impl Image {
         Ok(Self { fmt, size, planes })
     }
 
+    /// ST 428-1 使用 12 位非线性码值，先在线性光下变换，再查输出传递函数。
+    /// 两个矩阵依据 BT.709 原色与 D65 白点求得，按 48 / 52.37 的白点峰值比
+    /// 及其倒数缩放后乘 4096 取整，顺序与 libswscale/utils.c 一致。
+    fn xyz_transform(mut self, fmt: Format) -> Self {
+        use std::sync::LazyLock;
+        struct Tables {
+            input: Vec<i32>,
+            output: Vec<u16>,
+        }
+        fn build(from: f64, to: f64) -> Tables {
+            Tables {
+                input: (0..4096)
+                    .map(|i| ((i as f64 / 4095.).powf(from) * 65535.).round_ties_even() as i32)
+                    .collect(),
+                output: (0..65536)
+                    .map(|i| ((i as f64 / 65535.).powf(1. / to) * 4095.).round_ties_even() as u16)
+                    .collect(),
+            }
+        }
+        static RGB_TO_XYZ: LazyLock<Tables> = LazyLock::new(|| build(2.2, 2.6));
+        static XYZ_TO_RGB: LazyLock<Tables> = LazyLock::new(|| build(2.6, 2.2));
+        let (matrix, lut, input_shift, output_shift) = if fmt.xyz() {
+            (
+                [[1548, 1342, 678], [798, 2685, 271], [73, 447, 3568]],
+                &*RGB_TO_XYZ,
+                4,
+                0,
+            )
+        } else {
+            (
+                [[14484, -6870, -2228], [-4331, 8384, 186], [249, -912, 4724]],
+                &*XYZ_TO_RGB,
+                0,
+                4,
+            )
+        };
+        for k in 0..self.size.0 * self.size.1 {
+            let [x, y, z] =
+                [0, 1, 2].map(|i: usize| lut.input[(self.planes[i][k] >> input_shift) as usize]);
+            for (plane, [a, b, c]) in self.planes.iter_mut().zip(matrix) {
+                let linear = (a * x + b * y + c * z) >> 12;
+                plane[k] = lut.output[linear.clamp(0, 65535) as usize] << output_shift;
+            }
+        }
+        self.fmt = fmt;
+        self
+    }
+
     fn matrix(self, fmt: Format, size: Size, dither: bool) -> Result<Self> {
         let tmp = Format::parse("yuv444p16le")?;
         let mut planes = std::array::from_fn(|_| Vec::new());
         if self.fmt.rgb() {
             let from = self.fmt.depth();
             let half = self.size.0.is_multiple_of(2)
-                && fmt.dims(size, 1).0 <= self.size.0 / 2
+                && (fmt.dims(size, 1).0 <= self.size.0 / 2 || (fmt.low_rgb() && from == 8))
                 && (from == 8 || self.fmt.0.planes() == 1);
             let tmp = match (half, from == 16) {
                 (true, true) => Format::parse("yuv422p16le")?,
@@ -523,7 +670,7 @@ impl Image {
             let full = yuv.fmt.full();
             let half = fmt.0.planes() == 1
                 && size.0.is_multiple_of(2)
-                && (yuv.fmt.0.sx != 0 || yuv.fmt.0.sy != 0);
+                && (fmt.low_rgb() || yuv.fmt.0.sx != 0 || yuv.fmt.0.sy != 0);
             let lookup = half && fmt.depth() == 8;
             let mut values = Vec::with_capacity(3);
             for i in 0..3 {
@@ -557,9 +704,40 @@ impl Image {
                 for k in 0..size.0 * size.1 {
                     let index = if half { k / 2 } else { k };
                     if lookup && i < 3 {
-                        let pixel =
-                            packed_rgb(values[0][k], values[1][index], values[2][index], i, full);
-                        plane.push(pixel);
+                        if fmt.low_rgb() {
+                            // 与 output.c 的 2×2 亮度表偏移一致，绿色通道单独处理 6 位精度。
+                            let x = k % size.0 % 2;
+                            let y = k / size.0 % 2;
+                            let d8 = [[6, 2], [0, 4]];
+                            let offset = match i {
+                                0 => d8[y][x],
+                                1 if fmt.0.comp[1].depth == 6 => [[1, 3], [2, 0]][y][x],
+                                1 => d8[y][1 - x],
+                                _ => d8[1 - y][x],
+                            };
+                            let mask = if i == 1 && fmt.0.comp[1].depth == 6 {
+                                252
+                            } else {
+                                248
+                            };
+                            plane.push(
+                                packed_rgb(
+                                    values[0][k] + (offset << 9),
+                                    values[1][index],
+                                    values[2][index],
+                                    i,
+                                    full,
+                                ) & mask,
+                            );
+                        } else {
+                            plane.push(packed_rgb(
+                                values[0][k],
+                                values[1][index],
+                                values[2][index],
+                                i,
+                                full,
+                            ));
+                        }
                         continue;
                     }
                     let sum = cy * (values[0][k] as i64 - offset)
@@ -569,7 +747,8 @@ impl Image {
                         ((1u32 << fmt.depth()) - 1) as u16
                     } else {
                         {
-                            let rounded = sum + (1 << (shift - 1));
+                            // 打包十位 RGB 和八位路径共用固定的亮度舍入常数。
+                            let rounded = sum + (1 << (if fmt.x2() { 21 } else { shift - 1 }));
                             let value = if fmt.depth() == 16 {
                                 rounded
                             } else {
@@ -708,8 +887,94 @@ mod tests {
     }
 
     #[test]
+    fn rgb_words_and_high_bit_expansion() -> Result<()> {
+        for (name, red) in [
+            ("rgb565le", [0, 248]),
+            ("rgb555be", [124, 0]),
+            ("bgr565le", [31, 0]),
+        ] {
+            let src = Format::parse(name)?;
+            let data = red.repeat(3);
+            let image = Image::read(src, (1, 3), &data)?;
+            assert_eq!(image.pack()?, data);
+            assert_eq!(
+                image
+                    .convert(Format::parse("rgb24")?, (1, 3), false)?
+                    .pack()?,
+                [255, 0, 0].repeat(3)
+            );
+        }
+        let gbr = Format::parse("gbrp10le")?;
+        let img = Image::read(gbr, (1, 1), &[0, 0, 0, 0, 255, 3])?;
+        assert_eq!(
+            img.convert(Format::parse("rgb48le")?, (1, 1), false)?
+                .pack()?,
+            [255, 255, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nv24_chroma_averages_last_unpaired_row() -> Result<()> {
+        let img = Image::read(
+            Format::parse("nv24")?,
+            (2, 3),
+            &[0, 1, 2, 3, 4, 5, 1, 7, 2, 8, 3, 9, 4, 10, 7, 21, 9, 25],
+        )?;
+        assert_eq!(
+            img.convert(Format::parse("yuv420p")?, (2, 3), false)?
+                .pack()?,
+            [0, 1, 2, 3, 4, 5, 2, 8, 8, 23]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn xyz_gamma_matrix_and_byte_order() -> Result<()> {
+        // 原版对红、绿、蓝、白和一组混色的双向转换结果。
+        let size = (5, 1);
+        let rgb = Format::parse("rgb48le")?;
+        let bytes = |words: [u16; 15]| {
+            words
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let input = bytes([
+            65535, 0, 0, 0, 65535, 0, 0, 0, 65535, 65535, 65535, 65535, 15000, 22000, 49000,
+        ]);
+        let expected = [
+            45072u16, 34928, 13920, 42656, 55696, 27952, 32800, 23056, 62128, 62128, 63360, 65472,
+            30048, 27216, 49008,
+        ];
+        let le = Format::parse("xyz12le")?;
+        let be = Format::parse("xyz12be")?;
+        let xyz = Image::read(rgb, size, &input)?.convert(le, size, false)?;
+        assert_eq!(xyz.pack()?, bytes(expected));
+        let swapped = xyz.convert(be, size, false)?.pack()?;
+        assert_eq!(
+            swapped,
+            expected
+                .into_iter()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>()
+        );
+        let decoded = Image::read(be, size, &swapped)?
+            .convert(rgb, size, true)?
+            .pack()?;
+        assert_eq!(
+            decoded,
+            bytes([
+                65520, 0, 1200, 0, 65520, 0, 1824, 576, 65520, 65504, 65520, 65520, 15056, 21984,
+                48992
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reject_invalid_and_oversized_layouts() {
-        for name in ["pal8", "cuda", "gbrpf32le", "xyz12le", "bad\0fmt"] {
+        for name in ["pal8", "cuda", "gbrpf32le", "xyz12xx", "bad\0fmt"] {
             assert!(Format::parse(name).is_err());
         }
         let fmt = Format::parse("yuv444p16le").unwrap();

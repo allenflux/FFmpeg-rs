@@ -190,6 +190,11 @@ impl Formula {
     }
 }
 
+// 数值型命令行选项使用 av_strtod 的单位规则，不接受表达式。
+pub(crate) fn literal(s: &str) -> Option<f64> {
+    let (v, n) = number::number(s)?;
+    (s.len() == n && v.is_finite()).then_some(v)
+}
 pub(crate) fn value(s: &str) -> Fallible<f64> {
     Formula::compile(s, &[])?.evaluate(&[])
 }

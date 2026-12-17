@@ -126,7 +126,14 @@ fn nanos(t: i64, tb: Rational) -> rff_core::Result<i64> {
     i64::try_from(num / i128::from(tb.den)).map_err(|_| Error::invalid("concat 时间戳溢出"))
 }
 
+fn segment(path: &Path, access: &crate::access::Input) -> Job {
+    let mut j = Job::for_input(path);
+    j.access = access.clone();
+    j
+}
+
 struct Chain {
+    access: crate::access::Input,
     reg: FormatRegistry,
     remaining: std::vec::IntoIter<Entry>,
     reader: Option<Box<dyn Demuxer>>,
@@ -144,8 +151,9 @@ impl Chain {
         let Some(entry) = self.remaining.next() else {
             return Ok(());
         };
-        let (mut demux, mp4) = input(&self.reg, &Job::for_input(&entry.path))?;
+        let (mut demux, mp4) = input(&self.reg, &segment(&entry.path, &self.access))?;
         let streams = demux.read_header()?;
+        self.access.header(&streams)?;
         if streams.len() != self.streams.len()
             || streams
                 .iter()
@@ -233,7 +241,7 @@ impl Demuxer for Chain {
 pub(super) fn open(reg: &FormatRegistry, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
     let mut remaining = entries(job)?.into_iter();
     let first = remaining.next().ok_or("concat 清单为空")?;
-    let (mut reader, mp4) = input(reg, &Job::for_input(&first.path))?;
+    let (mut reader, mp4) = input(reg, &segment(&first.path, &job.access))?;
     let mut streams = reader.read_header()?;
     if streams.is_empty() || streams.len() > 64 {
         return Err("concat 输入流数量无效".into());
@@ -246,6 +254,7 @@ pub(super) fn open(reg: &FormatRegistry, job: &Job) -> Result<(Box<dyn Demuxer>,
         s.nb_frames = None;
     }
     let chain = Chain {
+        access: job.access.clone(),
         reg: formats(),
         remaining,
         reader: Some(reader),

@@ -5,6 +5,7 @@ use std::io::SeekFrom;
 
 #[derive(Clone, Copy)]
 struct Region {
+    header: u64,
     start: u64,
     end: u64,
 }
@@ -30,7 +31,11 @@ impl Region {
             let end = pos + size;
             if &header[4..] == name {
                 if index == 0 {
-                    return Ok(Self { start: data, end });
+                    return Ok(Self {
+                        header: pos,
+                        start: data,
+                        end,
+                    });
                 }
                 index -= 1;
             }
@@ -40,8 +45,26 @@ impl Region {
     }
 }
 
+// -fs 可能在第一包之前达到阈值。上游不为没有样本的流发布 trak。
+// 仅改成等长的 free，不移动其他轨道、章节或媒体数据。
+pub(in crate::media) fn omit_empty(mut file: &File, channels: &[Channel]) -> Result<()> {
+    let root = Region {
+        header: 0,
+        start: 0,
+        end: file.metadata()?.len(),
+    };
+    let movie = root.child(&mut file, b"moov", 0)?;
+    for ch in channels.iter().rev().filter(|ch| ch.written == 0) {
+        let track = movie.child(&mut file, b"trak", ch.output.index)?;
+        file.seek(SeekFrom::Start(track.header + 4))?;
+        file.write_all(b"free")?;
+    }
+    Ok(())
+}
+
 pub(super) fn write(mut file: &File, track: usize, offset: u32) -> Result<()> {
     let root = Region {
+        header: 0,
         start: 0,
         end: file.metadata()?.len(),
     };

@@ -381,26 +381,7 @@ pub(crate) unsafe extern "C" fn av_match_name(name: Str, names: Str) -> i32 {
 unsafe extern "C" fn av_match_list(name: Str, list: Str, sep: c_char) -> i32 {
     // SAFETY: 在调用方提供的两个零结尾列表上进行区分大小写的匹配。
     let (a, b) = unsafe { (bytes(name), bytes(list)) };
-    // 原循环从下标 1 开始检查分隔符，首字符也是分隔符时必须继续比较下一段。
-    fn fields(mut s: &[u8], sep: u8) -> impl Iterator<Item = &[u8]> {
-        std::iter::from_fn(move || {
-            if s.is_empty() {
-                return None;
-            }
-            let n = s[1..]
-                .iter()
-                .position(|&x| x == sep)
-                .map_or(s.len(), |n| n + 1);
-            let field = &s[..n];
-            s = if s[0] == sep {
-                &s[1..]
-            } else {
-                s.get(n + 1..).unwrap_or_default()
-            };
-            Some(field)
-        })
-    }
-    i32::from(fields(a, sep as u8).any(|x| fields(b, sep as u8).any(|y| x == y)))
+    crate::access::port::av_match_list(Some(a), Some(b), sep)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_find_info_tag(out: Out, size: i32, tag: Str, info: Str) -> i32 {

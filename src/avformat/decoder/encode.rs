@@ -203,10 +203,20 @@ pub(super) unsafe fn open(c: &mut CodecContext, opts: *mut *mut Dict) -> Result<
     let mut qp = None;
     let mut bitrate = c.bit_rate;
     let mut gop = c.gop_size;
+    let mut params = None;
     let mut consumed = Vec::new();
     // SAFETY: 字典中的值由字典持有，先读取解析所有配置，提交成功后再删除条目。
     if let Some(&dict) = unsafe { opts.as_ref() } {
-        for key in [c"profile", c"preset", c"qp", c"crf", c"g", c"b", c"tune"] {
+        for key in [
+            c"profile",
+            c"preset",
+            c"qp",
+            c"crf",
+            c"g",
+            c"b",
+            c"tune",
+            c"x264-params",
+        ] {
             // SAFETY: 读取阶段字典仍有效，查询命中时取出的值是以零结尾的字符串。
             let Some(entry) = (unsafe { av_dict_get(dict, key.as_ptr(), ptr::null(), 0).as_ref() })
             else {
@@ -239,6 +249,9 @@ pub(super) unsafe fn open(c: &mut CodecContext, opts: *mut *mut Dict) -> Result<
                 b"g" => gop = text.parse::<i32>().map_err(|_| EINVAL)?,
                 b"b" => bitrate = text.parse::<i64>().map_err(|_| EINVAL)?,
                 b"tune" if text == "zerolatency" => {}
+                b"x264-params" => {
+                    params = Some(crate::avc_encoder::Parameters::parse(text).ok_or(EINVAL)?);
+                }
                 _ => continue,
             }
             consumed.push(key);
@@ -276,6 +289,13 @@ pub(super) unsafe fn open(c: &mut CodecContext, opts: *mut *mut Dict) -> Result<
     cfg.bframes = 0;
     cfg.lookahead = 0;
     cfg.scenecut = 0;
+    if let Some(params) = params {
+        params.apply(&mut cfg);
+        // ABI 路径每次只暂存一个输出包。恒定质量模式下的多帧排空尚不能从该接口返回。
+        if cfg.mbtree && cfg.bitrate == 0 {
+            return Err(ENOSYS);
+        }
+    }
     if cfg.memory_estimate().total > crate::limits::memory_bytes() / 2 {
         return Err(ENOMEM);
     }

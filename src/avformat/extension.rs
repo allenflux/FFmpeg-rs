@@ -53,7 +53,10 @@ const fn class(name: &'static CStr, category: i32) -> Class {
         state: 0,
     }
 }
-static FORMAT: Class = class(c"AVFormatContext", 3);
+static FORMAT: Class = Class {
+    options: access::OPTIONS.as_ptr().cast(),
+    ..class(c"AVFormatContext", 3)
+};
 static STREAM: Class = class(c"AVStream", 0);
 static GROUP: Class = class(c"AVStreamGroup", 0);
 #[unsafe(no_mangle)]

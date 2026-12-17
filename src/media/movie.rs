@@ -3,6 +3,7 @@ mod single;
 use super::*;
 use rff_core::Rational;
 use rff_format::{EditEntry, SampleIndex};
+pub(super) use single::omit_empty;
 
 /// 与 movenc 的默认电影时间刻度保持一致。不同轨道用分母的最小公倍数，
 /// 避免默认毫秒时间基把每条音轨的尾部都截短一小段。
@@ -106,6 +107,50 @@ pub(super) fn tail(index: &dyn SampleIndex, s: &Stream) -> Option<(i64, i64)> {
         .ok()?;
     let valid = end.checked_sub(last.pts)?;
     (valid > 0 && valid < frame && valid < last.duration).then_some((last.pts, valid))
+}
+
+// 带 B 帧的变帧率 MP4，stts 表示解码间隔。按 -fs 截断时，最后一个包
+// 没有下一包的 DTS 可参考，它的展示时长仍应取源文件中相邻 PTS 的差值。
+// 与 mov.c 一样，固定时长、重复 PTS 或不可用的索引保留原包时长。
+pub(super) fn presentation(
+    index: &dyn SampleIndex,
+    stream: usize,
+    remaining: &mut usize,
+    job: &Job,
+) -> Option<Vec<i64>> {
+    let n = index.sample_count(stream);
+    let count = usize::try_from(n).ok()?;
+    let bytes = count.checked_mul(size_of::<i64>())?;
+    let available = remaining.checked_sub(bytes)?;
+    job.access.allocation(bytes).ok()?;
+    let first = index.sample_info(stream, 0)?;
+    let mut reordered = first.pts != first.dts;
+    let mut variable = false;
+    for i in 1..n {
+        let sample = index.sample_info(stream, i)?;
+        reordered |= sample.pts != sample.dts;
+        variable |= sample.duration != first.duration;
+        if reordered && variable {
+            break;
+        }
+    }
+    if !reordered || !variable {
+        return None;
+    }
+    let mut times = Vec::new();
+    times.try_reserve_exact(count).ok()?;
+    for i in 0..n {
+        times.push(index.sample_info(stream, i)?.pts);
+    }
+    times.sort_unstable();
+    if times
+        .windows(2)
+        .any(|w| !(1..=u64::from(u32::MAX)).contains(&w[1].abs_diff(w[0])))
+    {
+        return None;
+    }
+    *remaining = available;
+    Some(times)
 }
 
 #[derive(Default)]

@@ -41,8 +41,7 @@ pub(super) struct Avio {
     read_seek: Option<unsafe extern "C" fn(*mut c_void, i32, i64, i32) -> i64>,
     seekable: i32,
     direct: i32,
-    white: *mut c_char,
-    black: *mut c_char,
+    pub(super) protocols: access::Protocols,
     write_type: Option<unsafe extern "C" fn(*mut c_void, *const u8, i32, i32, i64) -> i32>,
     ignore: i32,
     ptr_max: *mut u8,
@@ -55,7 +54,10 @@ pub(super) struct Avio {
     output_size: i64,
     marker: (i32, i64),
 }
-const _: () = assert!(std::mem::offset_of!(Avio, storage) == 208);
+const _: () = {
+    assert!(std::mem::offset_of!(Avio, protocols) == 152);
+    assert!(std::mem::offset_of!(Avio, storage) == 208);
+};
 impl Avio {
     fn make(storage: Storage, write: bool) -> *mut Self {
         // SAFETY: 仅清零含标量、裸指针和可空回调的公开前缀，私有枚举单独初始化。
@@ -344,69 +346,90 @@ unsafe extern "C" fn avio_context_free(pp: *mut *mut Avio) {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_open(pp: *mut *mut Avio, url: *const c_char, flags: i32) -> i32 {
-    if pp.is_null() {
-        return EINVAL;
-    }
-    // SAFETY: 有效的输出地址及零结尾路径由调用方提供。
-    unsafe {
-        *pp = null_mut();
-        if url.is_null() || flags & 3 == 0 {
-            return EINVAL;
-        }
-        let name = CStr::from_ptr(url).to_bytes();
-        if !name.starts_with(b"file:") && name.windows(3).any(|s| s == b"://") {
-            return extra::network(pp, url, flags, null_mut());
-        }
-        let url = CStr::from_ptr(url).to_bytes();
-        let url = url.strip_prefix(b"file:").unwrap_or(url);
-        if url.windows(3).any(|s| s == b"://") {
-            return ENOSYS;
-        }
-        use std::os::unix::ffi::OsStrExt;
-        let path = Path::new(std::ffi::OsStr::from_bytes(url));
-        if let Ok(meta) = path.metadata()
-            && !meta.is_file()
-        {
-            return ENOSYS;
-        }
-        let write = flags & 2 != 0;
-        match File::options()
-            .read(flags & 1 != 0)
-            .write(write)
-            .create(write)
-            .truncate(write)
-            .open(path)
-        {
-            Ok(f) => {
-                *pp = Avio::make(Storage::File(f), write);
-                (**pp).direct = flags & 0x8000;
-                0
-            }
-            Err(e) => io_error(e),
-        }
-    }
+    // SAFETY: 与 avio_open2 相同，仅省略回调与选项字典。
+    unsafe { avio_open2(pp, url, flags, ptr::null(), null_mut()) }
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_open2(
     pp: *mut *mut Avio,
     url: *const c_char,
     flags: i32,
     int_cb: *const c_void,
-    _opts: *mut *mut c_void,
+    opts: *mut *mut c_void,
 ) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    if pp.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: 输出槽位由调用方独占，任何失败路径均保持为空。
+    unsafe { *pp = null_mut() };
+    if url.is_null() || flags & 3 == 0 {
+        return EINVAL;
+    }
     if !int_cb.is_null() {
         // SAFETY: 首字段为中断函数指针。本地同步文件无法保证可中断，拒绝静默忽略。
         if unsafe { !int_cb.cast::<*const c_void>().read().is_null() } {
             return ENOSYS;
         }
     }
-    // SAFETY: 与 avio_open 的参数契约相同。
-    unsafe {
-        if !url.is_null() && CStr::from_ptr(url).to_bytes().starts_with(b"tcp://") {
-            return extra::network(pp, url, flags, _opts);
-        }
-        avio_open(pp, url, flags)
+    // SAFETY: 路径以零结尾，在打开操作结束前有效。
+    let name = unsafe { CStr::from_ptr(url) }.to_bytes();
+    let path = Path::new(std::ffi::OsStr::from_bytes(name));
+    let proto = crate::access::protocol(path);
+    if !access::known(path) {
+        return access::NO_PROTOCOL;
     }
+    let mut lists = access::Protocols::default();
+    // SAFETY: 调用方在打开期间独占字典，协议检查失败也已消费识别的选项。
+    // URL 也可能借用原字典里的字符串，保留原字典至打开结束。
+    let _original = unsafe {
+        match lists.apply(None, opts) {
+            Ok(remaining) => remaining.commit(opts),
+            Err(e) => return e,
+        }
+    };
+    if let Err(e) = lists.check(path) {
+        return e;
+    }
+    if proto == "pipe" {
+        return ENOSYS;
+    }
+    let write = flags & 2 != 0;
+    let handle = if proto == "file" {
+        let file = name.strip_prefix(b"file:").unwrap_or(name);
+        let file = Path::new(std::ffi::OsStr::from_bytes(file));
+        if let Ok(meta) = file.metadata()
+            && !meta.is_file()
+        {
+            return ENOSYS;
+        }
+        match File::options()
+            .read(flags & 1 != 0)
+            .write(write)
+            .create(write)
+            .truncate(write)
+            .open(file)
+        {
+            Ok(f) => Avio::make(Storage::File(f), write),
+            Err(e) => return io_error(e),
+        }
+    } else {
+        let mut handle = null_mut();
+        // SAFETY: 网络入口仅在成功时交还一个由本模块创建的独占句柄。
+        let ret = unsafe { extra::network(&mut handle, url, flags, opts) };
+        if ret < 0 {
+            return ret;
+        }
+        handle
+    };
+    // SAFETY: 成功创建的句柄在发布给调用方前由此函数独占。
+    unsafe {
+        (*handle).protocols = lists;
+        (*handle).direct = flags & 0x8000;
+        *pp = handle;
+    }
+    0
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_close(p: *mut Avio) -> i32 {

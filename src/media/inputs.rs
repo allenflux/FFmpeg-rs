@@ -80,14 +80,16 @@ pub(super) fn pair(
     {
         return Err("不能重复读取标准输入".into());
     }
-    let (mut b, _) = input(reg, &Job::for_input(path))?;
+    let (mut b, _) = input(reg, &job.second(path))?;
     let split = streams.len();
     // 两个文件的采样索引各自独立。应在重排轨道编号之前记录各自的 AAC 编辑终点。
     let mut tails = streams
         .iter()
         .map(|s| a.sample_index().and_then(|idx| movie::tail(idx, s)))
         .collect::<Vec<_>>();
-    for mut stream in b.read_header()? {
+    let next = b.read_header()?;
+    job.second_access.header(&next)?;
+    for mut stream in next {
         tails.push(b.sample_index().and_then(|idx| movie::tail(idx, &stream)));
         stream.index = streams.len();
         streams.push(stream);
@@ -106,10 +108,10 @@ pub(super) fn pair(
         };
         let selected = match spec.next() {
             None => (start..end).collect::<Vec<_>>(),
-            Some(ty @ ("a" | "v" | "s")) => {
+            Some(ty @ ("a" | "v" | "V" | "s")) => {
                 let kind = match ty {
                     "a" => MediaType::Audio,
-                    "v" => MediaType::Video,
+                    "v" | "V" => MediaType::Video,
                     _ => MediaType::Subtitle,
                 };
                 let mut it = (start..end).filter(|&idx| streams[idx].media_type == kind);

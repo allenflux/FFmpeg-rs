@@ -517,6 +517,11 @@ impl Descriptor {
                     }
                     p.cast::<u32>().write_unaligned(value)
                 }
+                2 if self.unit.is_null() => {
+                    // 无枚举组的 AV_OPT_TYPE_INT 复用命令行和输入字典的范围与舍入规则。
+                    let n = crate::access::option_i32(s, self.value.number, self.min, self.max)?;
+                    p.cast::<i32>().write_unaligned(n)
+                }
                 2 | 3 | 4 | 5 | 10 | 13 | 14 | 16 | 18 | 20 => {
                     let n = self.number(obj, s)?;
                     match self.kind {

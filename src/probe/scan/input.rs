@@ -185,7 +185,7 @@ impl Source {
             })
             .ok_or_else(|| invalid("无法识别逐包探测的容器"))?;
         if matches!(fmt, "mp4" | "mov") {
-            crate::avformat::check_mp4_budget(&mut file)?;
+            crate::avformat::check_mp4_budget(&mut file, &opts.access)?;
         } else if !opts.raw_format()
             && !matches!(
                 fmt,

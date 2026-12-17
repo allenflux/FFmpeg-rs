@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) struct Avc {
     decoder: rusty_h264_decoder::Decoder,
+    high10: Option<Box<crate::video::avc::Avc>>,
     delay: usize,
     sequence: u64,
     pictures: Vec<((u64, i32), Picture)>,
@@ -15,6 +16,7 @@ impl Avc {
     pub(super) fn new(delay: i32) -> Self {
         Self {
             decoder: rusty_h264_decoder::Decoder::new(),
+            high10: None,
             delay: delay.clamp(0, 16) as usize,
             sequence: 0,
             pictures: Vec::new(),
@@ -32,6 +34,15 @@ impl Avc {
             let mut params = Parameters::empty();
             if headers::avc_info(data, &mut params).is_some() {
                 self.delay = params.video_delay.clamp(0, 16) as usize;
+                if params.format == 62 && self.high10.is_none() {
+                    if self.sequence != 0 || !self.pictures.is_empty() {
+                        return Err(ENOSYS);
+                    }
+                    let desc = crate::video::avc::inspect(data)
+                        .map_err(media_error)?
+                        .ok_or(INVALID)?;
+                    self.high10 = Some(Box::new(crate::video::avc::Avc::from_description(desc)));
+                }
             }
         }
         for nal in nals {
@@ -44,30 +55,38 @@ impl Avc {
                 _ => (),
             }
         }
-        let picture = match catch_unwind(AssertUnwindSafe(|| self.decoder.decode(data))) {
-            Ok(Ok(frame)) => frame,
-            Ok(Err(rusty_h264_decoder::DecodeError::Unsupported(_))) => return Err(ENOSYS),
-            Ok(Err(_)) => return Err(INVALID),
-            Err(_) => {
-                // 异常输入不能让后续调用沿用可能未完成更新的参考表。
-                *self = Self::new(0);
-                return Err(INVALID);
-            }
+        let pts = (packet.pts != NOPTS).then_some(packet.pts);
+        let (video, poc, reset) = if let Some(decoder) = &mut self.high10 {
+            decoder.decode_progressive(data, pts).map_err(media_error)?
+        } else {
+            let picture = match catch_unwind(AssertUnwindSafe(|| self.decoder.decode(data))) {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(rusty_h264_decoder::DecodeError::Unsupported(_))) => return Err(ENOSYS),
+                Ok(Err(_)) => return Err(INVALID),
+                Err(_) => {
+                    // 异常输入不能让后续调用沿用可能未完成更新的参考表。
+                    *self = Self::new(0);
+                    return Err(INVALID);
+                }
+            };
+            let Some(decoded) = picture else {
+                return Ok(());
+            };
+
+            let video = VideoFrame {
+                width: decoded.width as u32,
+                height: decoded.height as u32,
+                format: PixelFormat::Yuv420p,
+                planes: vec![decoded.y, decoded.u, decoded.v],
+                strides: vec![decoded.width, decoded.width / 2, decoded.width / 2],
+                pts,
+            };
+
+            (video, self.decoder.last_poc(), idr)
         };
-        let Some(decoded) = picture else {
-            return Ok(());
-        };
-        if idr {
+        if reset {
             self.sequence = self.sequence.saturating_add(1);
         }
-        let video = VideoFrame {
-            width: decoded.width as u32,
-            height: decoded.height as u32,
-            format: PixelFormat::Yuv420p,
-            planes: vec![decoded.y, decoded.u, decoded.v],
-            strides: vec![decoded.width, decoded.width / 2, decoded.width / 2],
-            pts: (packet.pts != NOPTS).then_some(packet.pts),
-        };
         let output = Picture {
             video,
             time: Timing {
@@ -81,7 +100,7 @@ impl Avc {
             messages,
         };
         // IDR 重置 POC。序列号保证前一组尚未输出的 B 帧先于下一组 IDR。
-        let key = (self.sequence, self.decoder.last_poc());
+        let key = (self.sequence, poc);
         let position = self.pictures.partition_point(|(k, _)| *k <= key);
         self.pictures.try_reserve(1).map_err(|_| ENOMEM)?;
         self.pictures.insert(position, (key, output));

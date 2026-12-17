@@ -175,6 +175,7 @@ impl Output {
 
 #[derive(Default)]
 struct Options {
+    access: crate::access::Input,
     input: OsString,
     print_filename: Option<OsString>,
     forced: Option<&'static str>,
@@ -272,6 +273,9 @@ impl Options {
                 continue;
             }
             match name.as_ref() {
+                key if crate::access::Input::accepts(key) => {
+                    opts.access.set(key, &next()?.to_string_lossy())?
+                }
                 "-hide_banner" => {}
                 "-print_filename" => opts.print_filename = Some(next()?.clone()),
                 "-f" => {
@@ -690,6 +694,10 @@ fn disposition(track: &Track, mp4: Option<&mp4::Track>, fields: &Fields) -> Map<
             values.insert(name.into(), Value::from(u8::from(enabled)));
         }
     }
+    // 这里仅枚举普通音视频轨，封面元数据没有当作视频轨输出。
+    if fields.contains("attached_pic") {
+        values.insert("attached_pic".into(), Value::from(0));
+    }
     values
 }
 
@@ -814,6 +822,7 @@ fn stream_row(
     format: &str,
     section: &Section,
     first_packet: Option<(i64, u64)>,
+    period: Option<rff_core::Rational>,
 ) -> Row {
     let (kind, name, long) =
         if mp4.is_some_and(|t| t.codec == Some(*b"text")) && track.codec_params.is_none() {
@@ -920,6 +929,7 @@ fn stream_row(
             .zip(base)
             .zip(ticks)
             .and_then(|((n, tb), d)| frame_rate(n, tb, d))
+            .or_else(|| period.map(|r| format!("{}/{}", r.den, r.num)))
             .or_else(|| first_packet.and_then(|(_, dur)| frame_rate(1, base?, dur)))
     } else {
         None
@@ -1000,6 +1010,7 @@ impl MediaSource for ProbeSource {
 fn inspect(opts: &Options, mut file: File) -> io::Result<Report> {
     let mut index = mp4::Index::default();
     let len = file.metadata()?.len();
+    let mut periods = Vec::new();
     let mut head = [0u8; 377];
     let n = len.min(head.len() as u64) as usize;
     file.rewind()?;
@@ -1011,8 +1022,15 @@ fn inspect(opts: &Options, mut file: File) -> io::Result<Report> {
             "mpegts" | "yuv4mpegpipe" => {
                 return transport::inspect(&mut file, len, opts, &registry, fmt);
             }
+            "matroska" | "webm" => {
+                // Matroska 时间基常为毫秒，首包舍入成 33 ms 后已经丢失了真实帧率。
+                let mut prefix = [0; 16384];
+                let n = file.read(&mut prefix)?;
+                periods = crate::media::webm::periods(&prefix[..n]);
+                file.rewind()?;
+            }
             "mp4" | "mov" => {
-                crate::avformat::check_mp4_budget(&mut file)?;
+                crate::avformat::check_mp4_budget(&mut file, &opts.access)?;
                 index = mp4::Index::read(&mut file, len)?;
                 file.rewind()?;
             }
@@ -1020,7 +1038,13 @@ fn inspect(opts: &Options, mut file: File) -> io::Result<Report> {
         }
     }
     let piped = matches!(opts.input.to_str(), Some("-" | "pipe:0" | "pipe:"));
-    inspect_source(opts, Box::new(file), (!piped).then_some(len), index)
+    inspect_source(
+        opts,
+        Box::new(file),
+        (!piped).then_some(len),
+        index,
+        &periods,
+    )
 }
 
 fn inspect_source(
@@ -1028,6 +1052,7 @@ fn inspect_source(
     source: Box<dyn MediaSource>,
     size: Option<u64>,
     index: mp4::Index,
+    periods: &[Option<rff_core::Rational>],
 ) -> io::Result<Report> {
     let path = Path::new(&opts.input);
     let mut hint = Hint::new();
@@ -1057,6 +1082,15 @@ fn inspect_source(
                 "Invalid data found when processing input",
             )
         })?;
+    opts.access.count(reader.tracks().len())?;
+    for track in reader.tracks() {
+        if let Some(CodecParameters::Video(v)) = &track.codec_params {
+            opts.access.dimensions(
+                v.width.unwrap_or_default().into(),
+                v.height.unwrap_or_default().into(),
+            )?;
+        }
+    }
     if reader.tracks().len() > budget / 8192 {
         return Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -1098,6 +1132,7 @@ fn inspect_source(
                     format,
                     &opts.stream,
                     first.get(&track.id).copied(),
+                    periods.get(i).copied().flatten(),
                 ));
             }
         }
@@ -1204,7 +1239,7 @@ pub fn run(args: &[OsString]) -> i32 {
     };
     let mut out = io::BufWriter::new(io::stdout().lock());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scan::process(&opts, &mut out)
+        crate::avutil::with_alloc_limit(opts.access.alloc, || scan::process(&opts, &mut out))
     }))
     .unwrap_or_else(|_| {
         Err(io::Error::new(
@@ -1312,7 +1347,7 @@ mod tests {
         data.resize(16044, 0);
         let src = Box::new(Cursor::new(data));
         let mut out = Vec::new();
-        inspect_source(opts, src, Some(16044), mp4::Index::default())
+        inspect_source(opts, src, Some(16044), mp4::Index::default(), &[])
             .unwrap()
             .write(opts, &mut out)
             .unwrap();

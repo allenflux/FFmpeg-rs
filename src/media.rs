@@ -3,6 +3,7 @@ pub(crate) mod adts;
 mod annexb;
 mod checksum;
 mod concat;
+mod file_size;
 mod frame_limit;
 mod hls;
 pub(crate) mod inputs;
@@ -11,7 +12,7 @@ pub(crate) mod mux;
 pub(crate) mod pixels;
 pub(crate) mod raw;
 mod sine;
-mod webm;
+pub(crate) mod webm;
 use crate::{audio::Audio, limits, options::Job, video::Video};
 use rff_core::{CodecId, Error, MediaType, Packet};
 use rff_format::{Demuxer, FormatRegistry, Muxer, Stream};
@@ -103,6 +104,7 @@ fn extension(path: &Path) -> String {
 }
 
 pub(crate) fn input(reg: &FormatRegistry, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
+    job.access.start(&job.input, job.input_fmt.as_deref())?;
     input_probed(reg, job, &mut Vec::new())
 }
 
@@ -127,6 +129,11 @@ fn input_probed(
     let n = file.read(&mut head)?;
     file.rewind()?;
     if let Some(codec) = annexb::detect(job.input_fmt.as_deref(), &head[..n]) {
+        job.access.format(if codec == CodecId::H264 {
+            "h264"
+        } else {
+            "hevc"
+        })?;
         return annexb::open(file, codec, job.raw.fps);
     }
     if job.raw.fps.is_some() && job.input_fmt.as_deref() != Some("image2") {
@@ -141,12 +148,13 @@ fn input_probed(
                 .map(|f| f.name)
         })
         .ok_or("无法识别输入格式")?;
+    job.access.format(fmt)?;
     if matches!(fmt, "webm" | "matroska") {
         *periods = webm::periods(&head[..n]);
     }
     let mp4 = matches!(fmt, "mp4" | "mov");
     if mp4 {
-        crate::avformat::check_mp4_budget(&mut file)?;
+        crate::avformat::check_mp4_budget(&mut file, &job.access)?;
     }
     // 对会把整个输入读入内存的容器实行额外限制。MP4 和 MKV 使用可寻址索引。
     if !matches!(
@@ -456,10 +464,10 @@ impl Channel {
     fn process(
         &mut self,
         p: Option<&Packet>,
-        mux: &mut dyn Muxer,
+        mux: &mut file_size::Output,
         limits: &mut frame_limit::Limits,
     ) -> Result<()> {
-        if self.window.stopped {
+        if self.window.stopped || mux.full() {
             return Ok(());
         }
         let packets = match &mut self.mode {
@@ -509,7 +517,7 @@ impl Channel {
         }
         // 副路可能比主路长得多，逐帧交给封装器，不能将整段尾帧攒在临时数组中。
         while let Mode::Video(v) = &mut self.mode {
-            if !v.pending || self.window.stopped {
+            if !v.pending || self.window.stopped || mux.full() {
                 break;
             }
             for packet in v.resume(p.is_none())? {
@@ -519,14 +527,14 @@ impl Channel {
         Ok(())
     }
 
-    fn write(&mut self, mut packet: Packet, mux: &mut dyn Muxer) -> Result<()> {
-        if self.audio_limit.is_some_and(|n| self.written as u64 >= n) {
+    fn write(&mut self, mut packet: Packet, mux: &mut file_size::Output) -> Result<()> {
+        if mux.full() || self.audio_limit.is_some_and(|n| self.written as u64 >= n) {
             return Ok(());
         }
         if let Some(edit) = &mut self.edit {
             edit.observe(&mut packet)
         }
-        mux.write_packet(&packet)?;
+        mux.write_packet(packet)?;
         self.written += 1;
         if self.audio_limit == Some(self.written as u64) {
             self.window.stopped = true;
@@ -581,7 +589,7 @@ impl Muxer for Elementary {
                         })) =>
             {
                 if let Some(exact) = self.wave {
-                    mux::wave_pipe(&mut self.writer, s, exact)?;
+                    mux::wave_header(&mut self.writer, s, exact)?;
                 }
                 self.stream = Some(s.clone());
                 Ok(())
@@ -642,6 +650,10 @@ fn seek_input(
 }
 
 fn execute(mut job: Job) -> Result<()> {
+    job.access.start(&job.input, job.input_fmt.as_deref())?;
+    if job.input_fmt.is_none() && job.raw.pgmyuv {
+        job.access.format("image2")?;
+    }
     let reg = formats();
     let ext = extension(&job.output);
     let requested = job.output_fmt.clone();
@@ -703,6 +715,13 @@ fn execute(mut job: Job) -> Result<()> {
         input_probed(&reg, &job, &mut periods)?
     };
     let mut streams = demux.read_header()?;
+    job.access.header(&streams)?;
+    for s in &streams {
+        if s.media_type == MediaType::Video && job.video.as_deref() != Some("copy") {
+            job.access
+                .allocation((s.width as usize).saturating_mul(s.height as usize))?;
+        }
+    }
     for stream in &mut streams {
         if stream
             .codec_string
@@ -768,6 +787,7 @@ fn execute(mut job: Job) -> Result<()> {
         if channels.len() >= 32 {
             return Err("超出单任务输出轨道上限".into());
         }
+        job.input_period = periods.get(src).copied().flatten();
         channels.push(Channel::new(
             &job,
             &streams[src],
@@ -821,6 +841,21 @@ fn execute(mut job: Job) -> Result<()> {
     } else {
         Vec::new()
     };
+    let mut presentation = vec![];
+    if mp4
+        && job.file_size.is_some()
+        && matches!(fmt, "mp4" | "mov")
+        && let Some(index) = demux.sample_index()
+    {
+        let mut remaining = limits::memory_bytes() / 32;
+        for ch in &channels {
+            if matches!(ch.mode, Mode::Copy { video: true, .. })
+                && let Some(times) = movie::presentation(index, ch.source, &mut remaining, &job)
+            {
+                presentation.push((ch.source, times));
+            }
+        }
+    }
     let discard = streams
         .iter()
         .map(|s| !channels.iter().any(|c| c.source == s.index))
@@ -882,12 +917,18 @@ fn execute(mut job: Job) -> Result<()> {
     } else {
         None
     };
+    let meter = file_size::Meter::new(&job, fmt);
+    // -fs 计入 WAV 的 LIST/INFO、扩展格式等头部字节，使用与管道相同的布局。
+    let wave_file = fmt == "wav"
+        && job.file_size.is_some()
+        && channels.len() == 1
+        && channels[0].output.sample_format == Some(rff_core::SampleFormat::S16);
     let mut mux: Box<dyn Muxer> = if fmt == "null" {
         Box::new(mux::Null)
     } else if let Some(kind) = checksum::Kind::parse(fmt) {
         let writer: Box<dyn Write + Send> = match &staging {
-            Some((_, f)) => Box::new(f.try_clone()?),
-            None => Box::new(io::stdout()),
+            Some((_, f)) => meter.sink(f.try_clone()?),
+            None => meter.sink(io::stdout()),
         };
         Box::new(checksum::Output::new(
             writer, fmt, kind, &job, &streams, &channels, &periods,
@@ -899,11 +940,11 @@ fn execute(mut job: Job) -> Result<()> {
             directory.writer(job.hls_time.unwrap_or(2.))?
         }
     } else if network {
-        reg.open_muxer(fmt, rff_io::create(label)?)?
-    } else if matches!(fmt, "adts" | "s16le" | "f32le") || (fmt == "wav" && pipe) {
+        reg.open_muxer(fmt, meter.sink(rff_io::create(label)?))?
+    } else if matches!(fmt, "adts" | "s16le" | "f32le") || (fmt == "wav" && pipe) || wave_file {
         let writer: Box<dyn Write + Send> = match &staging {
-            Some((_, f)) => Box::new(f.try_clone()?),
-            None => Box::new(io::stdout()),
+            Some((_, f)) => meter.sink(f.try_clone()?),
+            None => meter.sink(io::stdout()),
         };
         Box::new(Elementary {
             writer,
@@ -913,7 +954,7 @@ fn execute(mut job: Job) -> Result<()> {
             stream: None,
         })
     } else if let Some((_, file)) = &staging {
-        reg.open_muxer_seekable(fmt, Box::new(file.try_clone()?))?
+        reg.open_muxer_seekable(fmt, meter.file(file)?)?
     } else {
         if !matches!(
             fmt,
@@ -930,14 +971,17 @@ fn execute(mut job: Job) -> Result<()> {
         ) {
             return Err("该封装需要可寻址的输出文件".into());
         }
-        reg.open_muxer(fmt, Box::new(io::stdout()))?
+        reg.open_muxer(fmt, meter.sink(io::stdout()))?
     };
     let movie_scale = movie::timescale(channels.iter().map(|c| c.output.time_base));
     if matches!(fmt, "mp4" | "mov") && !mux.set_option("movie_timescale", &movie_scale.to_string())
     {
         return Err("封装器不支持 MP4 电影时间刻度".into());
     }
-    if job.faststart && !mux.set_option("movflags", "+faststart") {
+    // 封装器自带的 faststart 先将所有样本暂存到不可见的内部文件。
+    // 使用 -fs 时直接写入受计量的临时文件，结束后再移动 moov，保留原子发布。
+    let relocate = job.faststart && job.file_size.is_some() && matches!(fmt, "mp4" | "mov");
+    if job.faststart && !relocate && !mux.set_option("movflags", "+faststart") {
         return Err("该格式不支持 faststart".into());
     }
     if matches!(fmt, "mpegts" | "hls") {
@@ -967,9 +1011,10 @@ fn execute(mut job: Job) -> Result<()> {
             .collect::<Vec<_>>(),
     )?;
     let mut sync = frame_limit::Limits::new(&job, &channels);
+    let mut mux = meter.start(mux, &job, fmt, &channels, staging.is_some());
     let mut last_report = std::time::Instant::now();
     let mut elapsed = 0.;
-    loop {
+    while !mux.full() {
         let packet = match &mut cursor {
             Some(c) => c.read(demux.sample_index().ok_or("媒体索引不可用")?),
             None => pending.pop_front().map_or_else(|| demux.read_packet(), Ok),
@@ -984,13 +1029,31 @@ fn execute(mut job: Job) -> Result<()> {
         {
             p.duration = *valid;
         }
+        if let Some(pts) = p.pts
+            && let Some((_, times)) = presentation.iter().find(|(id, _)| *id == p.stream_index)
+            && let Ok(i) = times.binary_search(&pts)
+            && let Some(next) = times.get(i + 1)
+        {
+            p.duration = next - pts;
+        }
+        job.access.allocation(p.data.len().saturating_add(64))?;
+        if job.xerror
+            && (p.stream_index >= streams.len()
+                || (p.data.is_empty()
+                    && channels.iter().any(|ch| {
+                        ch.source == p.stream_index
+                            && matches!(ch.mode, Mode::Video(_) | Mode::Audio(_))
+                    })))
+        {
+            return Err(CliFailure(-1094995529, "输入包损坏，已按 -xerror 停止").into());
+        }
         if p.data.len() > limits::memory_bytes() / 8 {
             return Err("单包超过内存预算".into());
         }
         for ch in channels.iter_mut().filter(|c| c.source == p.stream_index) {
-            ch.process(Some(&p), &mut *mux, &mut sync)?;
+            ch.process(Some(&p), &mut mux, &mut sync)?;
         }
-        sync.release(&mut channels, &mut *mux, false)?;
+        sync.release(&mut channels, &mut mux, false)?;
         if let Some(fd) = job.progress {
             if let Some(t) = p.pts.or(p.dts)
                 && let Some(s) = streams.get(p.stream_index)
@@ -1017,9 +1080,11 @@ fn execute(mut job: Job) -> Result<()> {
         }
     }
     for ch in &mut channels {
-        ch.process(None, &mut *mux, &mut sync)?;
+        ch.process(None, &mut mux, &mut sync)?;
     }
-    sync.release(&mut channels, &mut *mux, true)?;
+    sync.release(&mut channels, &mut mux, true)?;
+    let full = mux.full();
+    let mut mux = mux.finish()?;
     for ch in &channels {
         if let Some(edit) = &ch.edit {
             edit.apply(&ch.output, movie_scale, &mut *mux)?
@@ -1027,7 +1092,7 @@ fn execute(mut job: Job) -> Result<()> {
         let raw_empty = fmt == "rawvideo"
             && job.input_fmt.as_deref() == Some("rawvideo")
             && streams[ch.source].nb_frames == Some(0);
-        if ch.written == 0 && !raw_empty {
+        if ch.written == 0 && !raw_empty && !full {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }
     }
@@ -1045,6 +1110,15 @@ fn execute(mut job: Job) -> Result<()> {
             if let Some(edit) = &ch.edit {
                 edit.finish(&ch.output, &file)?;
             }
+        }
+        if full && matches!(fmt, "mp4" | "mov") && channels.iter().any(|ch| ch.written == 0) {
+            movie::omit_empty(&file, &channels)?;
+        }
+        if relocate {
+            rff_format_mp4::faststart_in_place(&mut &file)?;
+        }
+        if wave_file {
+            mux::finish_wave(&file, &channels[0].output, job.bitexact)?;
         }
         file.sync_all()?;
         drop(file);
@@ -1113,14 +1187,29 @@ pub fn run_cli(args: &[OsString]) -> std::result::Result<(), (i32, String)> {
             _ => {}
         }
     }
-    Job::parse(args)
-        .and_then(|jobs| jobs.into_iter().try_for_each(execute))
-        .map_err(|e| {
-            (
-                e.downcast_ref::<CliFailure>().map_or(1, |err| err.0),
-                e.to_string(),
-            )
-        })
+    let status = |e: Box<dyn std::error::Error>, strict: bool| {
+        let code = if let Some(err) = e.downcast_ref::<CliFailure>() {
+            err.0
+        } else if strict && matches!(e.downcast_ref::<Error>(), Some(Error::InvalidData(_))) {
+            -1094995529
+        } else if let Some(err) = e.downcast_ref::<io::Error>() {
+            match err.kind() {
+                io::ErrorKind::OutOfMemory => -12,
+                io::ErrorKind::InvalidInput => -22,
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof if strict => -1094995529,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        (code, e.to_string())
+    };
+    for job in Job::parse(args).map_err(|e| status(e, false))? {
+        let strict = job.xerror;
+        crate::avutil::with_alloc_limit(job.access.alloc, || execute(job))
+            .map_err(|e| status(e, strict))?;
+    }
+    Ok(())
 }
 
 // 与实际运行共用注册表。硬件条目只说明本构建包含加载器，驱动在创建会话时检查。

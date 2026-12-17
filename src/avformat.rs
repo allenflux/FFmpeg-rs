@@ -3,6 +3,7 @@
 //! 输入上下文和包必须由本库管理，不能和其他实现的释放函数混用。
 //! 同一上下文只允许一个线程操作，取出的不同包引用则可独立释放。
 
+mod access;
 mod avio;
 pub(crate) mod decoder;
 mod directory;
@@ -485,11 +486,16 @@ struct Context {
     programs: *mut *mut extension::Program,
     codecs: [u8; 16],
     metadata: *mut crate::dict::Dict,
-    reserved_a: [u8; 76],
+    reserved_a: [u8; 36],
+    max_streams: i32,
+    reserved_after_streams: [u8; 36],
     event_flags: i32,
     reserved_b: [u8; 44],
     probe_score: i32,
-    reserved_c: [u8; 96],
+    reserved_c: [u8; 16],
+    format_whitelist: access::Field,
+    protocols: access::Protocols,
+    reserved_d: [u8; 56],
     control: Option<unsafe extern "C" fn(*mut Context, i32, *mut c_void, usize) -> i32>,
     reserved_end: [u8; 52],
     seek_flags: i32,
@@ -516,6 +522,33 @@ struct Track {
     extra: Vec<u8>,
     next_sample: u64,
     seek_skip: i32,
+    mkv_pts: Vec<i64>,
+}
+
+impl Track {
+    fn matroska_avc(&mut self, pkt: &mut Packet) {
+        // Matroska 的块时间是 PTS。按 SPS 的最大重排深度暂存时间戳，
+        // 只为没有 DTS 的包推导解码时间。最初的预卷包同原版保持 AV_NOPTS_VALUE。
+        if pkt.dts == NOPTS && pkt.pts != NOPTS {
+            let delay = self.params.video_delay.clamp(0, 16) as usize;
+            let pos = self.mkv_pts.partition_point(|&pts| pts <= pkt.pts);
+            self.mkv_pts.insert(pos, pkt.pts);
+            if self.mkv_pts.len() > delay {
+                pkt.dts = self.mkv_pts.remove(0);
+            }
+        }
+        // 解封装器把默认帧长向下取整。仅修正与 VUI 对应的默认值，
+        // 保留块自身声明的其他时长，避免强制把可变帧率改成固定帧率。
+        let rate = self.params.framerate;
+        let tb = self.stream.time_base;
+        if rate.num > 0 && rate.den > 0 && tb.num > 0 && tb.den > 0 {
+            let num = i64::from(rate.den) * i64::from(tb.den);
+            let den = i64::from(rate.num) * i64::from(tb.num);
+            if pkt.duration == num / den {
+                pkt.duration = (num + den / 2) / den;
+            }
+        }
+    }
 }
 
 struct Input {
@@ -721,6 +754,7 @@ fn track(mut s: Stream) -> Result<Track, i32> {
     Ok(Track {
         next_sample: 0,
         seek_skip: 0,
+        mkv_pts: Vec::new(),
         stream: st,
         params: p,
         extra: s.extradata,
@@ -817,6 +851,8 @@ struct IndexCount {
 struct Mp4Budget {
     remaining: u64,
     boxes: u64,
+    max_streams: usize,
+    max_alloc: u64,
     tracks: Vec<mov::Description>,
 }
 
@@ -866,13 +902,20 @@ impl Mp4Budget {
             let tag = &header[4..];
             if depth == 0 && matches!(tag, b"ftyp" | b"moov" | b"moof") {
                 // 原始盒子和解析时的临时副本。
+                if size > self.max_alloc {
+                    return Err(io::ErrorKind::OutOfMemory.into());
+                }
                 self.charge(size.saturating_mul(2))?;
             }
             match tag {
                 b"trak" => {
+                    // 在展开索引和分配轨道对象之前拒绝超限的输入。
+                    if depth == 1 && self.tracks.len() >= self.max_streams {
+                        return Err(io::ErrorKind::OutOfMemory.into());
+                    }
                     let mut track = IndexCount::default();
                     self.scan(r, data, pos, depth + 1, &mut track)?;
-                    if depth == 1 && self.tracks.len() < 1000 {
+                    if depth == 1 {
                         self.tracks
                             .try_reserve(1)
                             .map_err(|_| io::ErrorKind::OutOfMemory)?;
@@ -952,13 +995,26 @@ impl Mp4Budget {
 }
 
 /// 预留一半预算给解码、滤镜和编码。此估算不能替代进程级内存上限。
-pub(crate) fn check_mp4_budget(file: &mut File) -> io::Result<()> {
-    check_index(file, file.metadata()?.len()).map(|_| ())
+pub(crate) fn check_mp4_budget(file: &mut File, access: &crate::access::Input) -> io::Result<()> {
+    check_index(
+        file,
+        file.metadata()?.len(),
+        access.stream_cap(),
+        access.alloc.unwrap_or(usize::MAX) as u64,
+    )
+    .map(|_| ())
 }
-fn check_index(file: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<mov::Description>> {
+fn check_index(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    max_streams: usize,
+    max_alloc: u64,
+) -> io::Result<Vec<mov::Description>> {
     let remaining = (crate::limits::memory_bytes() / 2) as u64;
     let mut budget = Mp4Budget {
         remaining,
+        max_streams,
+        max_alloc,
         tracks: Vec::new(),
         boxes: (remaining / 512).min(1_000_000),
     };
@@ -980,16 +1036,30 @@ impl Context {
         #[cfg(not(unix))]
         let path = Path::new(url.to_str().map_err(|_| EINVAL)?);
         let mut owned = None;
+        let playlist = self.pb.is_null() && crate::access::is_playlist(path);
         if self.pb.is_null() {
+            if !access::known(path) {
+                return Err(access::NO_PROTOCOL);
+            }
+            self.protocols.check(path)?;
+            crate::access::check_source(path).map_err(|_| ENOSYS)?;
+            // 本项目在打开播放列表时就会拼接 TS 分片，须先核对白名单。
+            if playlist {
+                self.format_whitelist.check_format("hls")?;
+            }
             let f = crate::source::open(path).map_err(|e| match e.downcast::<io::Error>() {
                 Ok(io) => io_error(*io),
                 Err(_) => ENOSYS,
             })?;
             let mut pb = avio::Avio::file(f);
+            pb.protocols.inherit(&self.protocols)?;
             self.pb = ptr::from_mut(pb.as_mut()).cast();
             owned = Some(pb);
         } else {
             self.flags |= 0x0080;
+            // SAFETY: 自定义 IO 已由上层打开，按原版只继承尚未指定的列表。
+            self.protocols
+                .inherit(unsafe { &(*self.pb.cast::<avio::Avio>()).protocols })?;
         }
         // SAFETY: 本地文件由 Input 保持存活，自定义 AVIOContext 由调用者管理。
         let (mut file, len) = unsafe { avio::Access::new(self.pb)? }.input()?;
@@ -1004,6 +1074,8 @@ impl Context {
             None => magic.or_else(|| reg.by_extension(path.extension()?.to_str()?)),
         }
         .ok_or(INVALID)?;
+        // HLS 的内部解复用器也要遵守列表，不能让分片绕过外层限制。
+        self.format_whitelist.check_format(fmt.name)?;
         self.probe_score = if forced.is_some() {
             0
         } else if magic.is_none() {
@@ -1015,8 +1087,18 @@ impl Context {
                 _ => 100,
             }
         };
+        // 保留本库原有的轨道数硬上限，调用方只能进一步收紧。
+        let max_streams = self
+            .max_streams
+            .clamp(0, crate::access::DEFAULT_MAX_STREAMS) as usize;
         let mov_tracks = if matches!(fmt.name, "mp4" | "mov") {
-            check_index(&mut file, len).map_err(io_error)?
+            check_index(
+                &mut file,
+                len,
+                max_streams,
+                crate::avutil::max_alloc() as u64,
+            )
+            .map_err(io_error)?
         } else {
             Vec::new()
         };
@@ -1034,7 +1116,7 @@ impl Context {
         if streams.is_empty() {
             return Err(INVALID);
         }
-        if streams.len() > 1000 {
+        if streams.len() > max_streams {
             return Err(ENOMEM);
         }
         // 与 av_read_frame 一样保留 MP4 的长度前缀和独立的 avcC/hvcC。
@@ -1114,10 +1196,10 @@ impl Context {
             t.stream.codecpar = &mut t.params;
             pointers.push(ptr::from_mut(&mut t.stream));
         }
-        let name = match fmt.name {
-            "mp4" | "mov" => "mov,mp4,m4a,3gp,3g2,mj2",
-            "matroska" | "webm" => "matroska,webm",
-            other => other,
+        let name = if playlist {
+            "hls"
+        } else {
+            crate::access::aliases(fmt.name)
         };
         // SAFETY: C 格式描述只含整数和裸指针，未实现的只读字段保持为空。
         let format = unsafe { std::mem::zeroed() };
@@ -1188,6 +1270,7 @@ extern "C" fn avformat_alloc_context() -> *mut Context {
             ptr::addr_of_mut!((*p).output).write(None);
             ptr::addr_of_mut!((*p).extra).write(extension::Extras::default());
             (*p).av_class = extension::avformat_get_class();
+            (*p).max_streams = crate::access::DEFAULT_MAX_STREAMS;
             (*p).duration = NOPTS;
             (*p).start_time = NOPTS;
         }
@@ -1222,7 +1305,7 @@ unsafe extern "C" fn avformat_open_input(
     slot: *mut *mut Context,
     url: *const c_char,
     fmt: *const InputFormat,
-    _options: *mut *mut c_void,
+    options: *mut *mut c_void,
 ) -> i32 {
     // SAFETY: slot 非空时指向有效的空指针或本库预分配的上下文。
     let Some(slot) = (unsafe { slot.as_mut() }) else {
@@ -1244,6 +1327,13 @@ unsafe extern "C" fn avformat_open_input(
         } else {
             Some(output::input_name(fmt).ok_or(ENOSYS)?)
         };
+        // SAFETY: options 若非空则为调用方独占的字典变量，失败保留原字典。
+        let remaining = unsafe {
+            ctx.protocols.apply(
+                Some((&mut ctx.format_whitelist, &mut ctx.max_streams)),
+                options,
+            )?
+        };
         // SAFETY: 上层允许自定义 AVIO 上下文省略 URL，其余 URL 为有效 C 字符串。
         ctx.open(
             if url.is_null() {
@@ -1253,7 +1343,10 @@ unsafe extern "C" fn avformat_open_input(
                 unsafe { CStr::from_ptr(url) }
             },
             forced,
-        )
+        )?;
+        // SAFETY: 打开成功后将未消费的键交还给调用方。
+        unsafe { remaining.commit(options) };
+        Ok(())
     }))
     .unwrap_or(Err(INVALID));
     if let Err(code) = result {
@@ -1400,6 +1493,9 @@ impl Input {
     }
 
     fn clear_packets(&mut self) {
+        for t in &mut self.tracks {
+            t.mkv_pts.clear();
+        }
         for p in self.buffered.drain(..) {
             let t = &mut self.tracks[p.stream_index];
             t.next_sample = t.next_sample.saturating_add(1);
@@ -1436,6 +1532,9 @@ impl Input {
             NOPTS
         });
         pkt.duration = packet.duration;
+        if self.name.as_bytes() == b"matroska,webm" && t.params.codec_id == 27 {
+            t.matroska_avc(pkt);
+        }
         // WAV 没有逐包时间戳。调用者设定当前 DTS 后，从该时刻按样本数递增，
         // 不能让解复用器从零合成的时间戳覆盖它。保留 MP4 等容器的显式时间戳。
         if self.name.as_bytes() == b"wav"
@@ -1511,6 +1610,8 @@ mod tests {
             let mut budget = Mp4Budget {
                 remaining: 4096,
                 boxes: 32,
+                max_streams: 1000,
+                max_alloc: u64::MAX,
                 tracks: Vec::new(),
             };
             let mut reader = io::Cursor::new(data);

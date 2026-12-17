@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! 软件 H.264 裸流解码。按访问单元送包，交给同一个解码实例执行场配对、
+//! 软件 H.264 解码。按访问单元送包，交给同一个解码实例执行场配对、
 //! 多参考图像预测及显示重排。每个包中的全部 SPS 均在送入解码器前检查。
 use super::*;
 use oxideav_core::{self as core, Decoder as _};
@@ -65,6 +65,19 @@ fn description(sps: &Sps) -> MediaResult<Description> {
     })
 }
 
+pub(crate) fn parse_sequence(n: &[u8]) -> MediaResult<(Sps, Description)> {
+    if !(2..=65535).contains(&n.len()) || n[0] & 0x9f != 7 {
+        return Err(Error::invalid("H.264 SPS NAL 无效"));
+    }
+    catch_unwind(|| {
+        let n = nal::parse_nal_unit(n).map_err(|_| Error::invalid("H.264 SPS NAL 损坏"))?;
+        let sps = Sps::parse(&n.rbsp).map_err(|_| Error::invalid("H.264 SPS 损坏"))?;
+        let desc = description(&sps)?;
+        Ok((sps, desc))
+    })
+    .map_err(|_| Error::invalid("H.264 参数解析异常"))?
+}
+
 pub(crate) fn inspect(data: &[u8]) -> MediaResult<Option<Description>> {
     if data.len() > limits::memory_bytes() / 32
         || !(data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]))
@@ -81,13 +94,7 @@ pub(crate) fn inspect(data: &[u8]) -> MediaResult<Option<Description>> {
         match n[0] & 31 {
             7 | 8 if n.len() > 65535 => return Err(Error::invalid("H.264 参数集过大")),
             7 => {
-                let s = catch_unwind(|| {
-                    let n =
-                        nal::parse_nal_unit(n).map_err(|_| Error::invalid("H.264 SPS NAL 损坏"))?;
-                    let sps = Sps::parse(&n.rbsp).map_err(|_| Error::invalid("H.264 SPS 损坏"))?;
-                    description(&sps)
-                })
-                .map_err(|_| Error::invalid("H.264 参数解析异常"))??;
+                let (_, s) = parse_sequence(n)?;
                 if desc.is_some_and(|old| old != s) {
                     return Err(Error::invalid("暂不支持一个包具有多种 H.264 图像格式"));
                 }
@@ -107,10 +114,80 @@ pub(crate) fn inspect(data: &[u8]) -> MediaResult<Option<Description>> {
     Ok(desc)
 }
 
-pub(super) struct Avc {
+// libavcodec 的显示队列长度由 VUI 决定。底层解码器按级别上限延迟输出，
+// 逐行图像在这里单独计算 POC，交给与 8 位解码相同的队列按包出帧。
+#[derive(Default)]
+struct Order {
+    state: oxideav_h264::poc::PocState,
+    reset: Option<i32>,
+    current: Option<(i32, bool)>,
+}
+
+impl Order {
+    fn update(
+        &mut self,
+        s: &Sps,
+        h: &oxideav_h264::slice_header::SliceHeader,
+        idr: bool,
+        reference: bool,
+    ) -> MediaResult<()> {
+        use oxideav_h264::{
+            poc::{PocSlice, PocSps, derive_poc},
+            slice_header::MmcoOp,
+        };
+        if h.field_pic_flag {
+            return Err(Error::invalid("10 位 H.264 场图像暂不支持逐包输出"));
+        }
+        let params = PocSps {
+            pic_order_cnt_type: s.pic_order_cnt_type,
+            log2_max_frame_num_minus4: s.log2_max_frame_num_minus4,
+            log2_max_pic_order_cnt_lsb_minus4: s.log2_max_pic_order_cnt_lsb_minus4,
+            delta_pic_order_always_zero_flag: s.delta_pic_order_always_zero_flag,
+            offset_for_non_ref_pic: s.offset_for_non_ref_pic,
+            offset_for_top_to_bottom_field: s.offset_for_top_to_bottom_field,
+            num_ref_frames_in_pic_order_cnt_cycle: s.num_ref_frames_in_pic_order_cnt_cycle,
+            offset_for_ref_frame: s.offset_for_ref_frame.clone(),
+            frame_mbs_only_flag: s.frame_mbs_only_flag,
+        };
+        let slice = PocSlice {
+            is_reference: reference,
+            is_idr: idr,
+            frame_num: h.frame_num,
+            field_pic_flag: h.field_pic_flag,
+            bottom_field_flag: h.bottom_field_flag,
+            pic_order_cnt_lsb: h.pic_order_cnt_lsb,
+            delta_pic_order_cnt_bottom: h.delta_pic_order_cnt_bottom,
+            delta_pic_order_cnt: h.delta_pic_order_cnt,
+            prev_had_mmco5: self.reset.is_some(),
+            prev_reference_top_foc_for_mmco5: self.reset.unwrap_or(0),
+        };
+        let order = derive_poc(&params, &slice, &mut self.state)
+            .map_err(|_| Error::invalid("H.264 图像顺序号无效"))?;
+        let mmco5 = h
+            .dec_ref_pic_marking
+            .as_ref()
+            .and_then(|m| m.adaptive_marking.as_ref())
+            .is_some_and(|ops| ops.contains(&MmcoOp::MarkAllUnused));
+        if reference {
+            self.reset = mmco5.then(|| {
+                order
+                    .top_field_order_cnt
+                    .saturating_sub(order.pic_order_cnt)
+            });
+        }
+        self.current = Some((if mmco5 { 0 } else { order.pic_order_cnt }, idr || mmco5));
+        Ok(())
+    }
+}
+
+pub(crate) struct Avc {
     inner: Box<H264CodecDecoder>,
     desc: Description,
     headers: Box<oxideav_h264::decoder::Decoder>,
+    prefix: Vec<u8>,
+    generate_pts: bool,
+    to_8bit: bool,
+    order: Option<Order>,
     next: i64,
     step: i64,
     drained: bool,
@@ -118,21 +195,102 @@ pub(super) struct Avc {
 }
 
 impl Avc {
-    pub(super) fn new(input: &Stream) -> Result<Self> {
+    pub(crate) fn from_description(desc: Description) -> Self {
         let inner = Box::new(H264CodecDecoder::new(core::CodecId::new("h264")));
-        Ok(Self {
+        Self {
             inner,
             headers: Box::new(oxideav_h264::decoder::Decoder::new()),
-            desc: Description {
-                monochrome: false,
-                size: (input.width, input.height),
-                format: input.pixel_format.ok_or("H.264 缺少像素格式")?,
-            },
+            desc,
+            prefix: Vec::new(),
+            generate_pts: false,
+            to_8bit: false,
+            order: None,
             next: 0,
             step: 1,
             drained: false,
             flush_error: None,
-        })
+        }
+    }
+
+    pub(super) fn new(input: &Stream) -> Result<Self> {
+        let mut decoder = Self::from_description(Description {
+            monochrome: false,
+            size: (input.width, input.height),
+            format: input.pixel_format.ok_or("H.264 缺少像素格式")?,
+        });
+        decoder.generate_pts = true;
+        Ok(decoder)
+    }
+
+    // 容器解封装交付 Annex B 包。部分解封装器只在 avcC 中给出参数集。
+    // 从 SPS 取得真实位深，防止把 10 位画面当成 8 位交给后续滤镜。
+    pub(crate) fn container(input: &Stream, strict: bool) -> MediaResult<Option<Self>> {
+        if input.codec_id != CodecId::H264 || input.extradata.is_empty() {
+            return Ok(None);
+        }
+        let data = &input.extradata;
+        if data.len() > limits::memory_bytes() / 32 {
+            return Err(Error::invalid("H.264 参数集超过内存预算"));
+        }
+        let avcc;
+        let prefix = if data[0] == 1 {
+            avcc = rff_format::avc::parse_avcc(data).ok_or_else(|| Error::invalid("无效 avcC"))?;
+            &avcc.headers_annexb
+        } else {
+            data
+        };
+        let Some(nal) =
+            nal::AnnexBSplitter::new(prefix).find(|n| n.first().is_some_and(|v| v & 31 == 7))
+        else {
+            return Ok(None);
+        };
+        if !(2..=65535).contains(&nal.len()) {
+            return Err(Error::invalid("H.264 参数集长度无效"));
+        }
+        // -xerror 必须能识别宏块重建错误和只包含 SEI 的残缺视频样本。
+        // 使用会报告重建错误数的后端，避免普通解码器静默跳过坏包。
+        if !strict && !matches!(rff_format::avc::sps_chroma_depth(nal), Some((1, 2, 2))) {
+            return Ok(None);
+        }
+        let desc = inspect(prefix)?.ok_or_else(|| Error::invalid("H.264 缺少参数集"))?;
+        if !matches!(desc.format, PixelFormat::Yuv420p10 | PixelFormat::Yuv420p)
+            || desc.size != (input.width, input.height)
+        {
+            return Err(Error::invalid("H.264 色度、位深或尺寸与容器声明不符"));
+        }
+        let mut decoder = Self::from_description(desc);
+        decoder.prefix = prefix.clone();
+        Ok(Some(decoder))
+    }
+
+    pub(super) fn format(&self) -> PixelFormat {
+        self.desc.format
+    }
+
+    pub(super) fn output_8bit(mut self, enabled: bool) -> Self {
+        self.to_8bit = enabled;
+        self
+    }
+
+    pub(crate) fn decode_progressive(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+    ) -> MediaResult<(VideoFrame, i32, bool)> {
+        self.order.get_or_insert_with(Order::default);
+        self.submit(data, pts, 1, Rational::new(1, 1))?;
+        // 固定版本的 oxideav-h264 将显示缓冲与参考图像分开。
+        // flush 只排空显示队列，reset 才会丢弃用于后续帧间预测的参考图像。
+        self.decode(|decoder| decoder.flush())?;
+        let Frame::Video(frame) = self.receive_frame()? else {
+            return Err(Error::invalid("H.264 缺少图像"));
+        };
+        let (poc, reset) = self
+            .order
+            .as_mut()
+            .and_then(|v| v.current.take())
+            .ok_or_else(|| Error::invalid("H.264 缺少图像顺序号"))?;
+        Ok((frame, poc, reset))
     }
 
     // 仅依赖 first_mb_in_slice 不足以识别伪造的多图像包。先逐 NAL 解析
@@ -190,6 +348,11 @@ impl Avc {
                     {
                         return Err(Error::invalid("H.264 切片跨越图像边界"));
                     }
+                    if key.is_none()
+                        && let Some(order) = &mut self.order
+                    {
+                        order.update(&sps, &h, kind == 5, nal_ref_idc != 0)?;
+                    }
                     key = Some(current);
                 }
                 _ => {}
@@ -216,26 +379,49 @@ impl Avc {
             _ => Error::invalid(format!("H.264 解码失败：{e}")),
         })
     }
-}
-
-impl Decoder for Avc {
-    fn send_packet(&mut self, packet: &Packet) -> MediaResult<()> {
-        if let Some(d) = inspect(&packet.data)? {
+    fn submit(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+        duration: i64,
+        time_base: Rational,
+    ) -> MediaResult<()> {
+        let mut buf = Vec::new();
+        let size = data
+            .len()
+            .checked_add(self.prefix.len())
+            .filter(|&n| n <= limits::memory_bytes() / 32)
+            .ok_or_else(|| Error::invalid("H.264 包过大"))?;
+        buf.try_reserve_exact(size + 6)
+            .map_err(|_| Error::invalid("H.264 包分配失败"))?;
+        buf.extend_from_slice(&self.prefix);
+        buf.extend_from_slice(data);
+        if let Some(d) = inspect(&buf)? {
             if d.format != self.desc.format || d.size != self.desc.size {
                 return Err(Error::invalid("不支持 H.264 中途改变图像格式"));
             }
             self.desc.monochrome = d.monochrome;
         }
-        catch_unwind(AssertUnwindSafe(|| self.check_headers(&packet.data)))
+        catch_unwind(AssertUnwindSafe(|| self.check_headers(&buf)))
             .map_err(|_| Error::invalid("H.264 图像头解析异常"))??;
-        self.step = packet.duration.max(1);
-        let tb = core::TimeBase::new(packet.time_base.num.into(), packet.time_base.den.into());
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(packet.data.len())
-            .map_err(|_| Error::invalid("H.264 包分配失败"))?;
-        buf.extend_from_slice(&packet.data);
-        let source = core::Packet::new(0, tb, buf);
-        self.decode(|decoder| decoder.send_packet(&source))
+        // 每个容器包已经检查为单个访问单元。显式给出边界，使本帧
+        // 在当前送包时完成重建，避免推迟一次 receive_frame 和解码错误。
+        if !self.generate_pts {
+            buf.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
+        }
+        self.step = duration.max(1);
+        let tb = core::TimeBase::new(time_base.num.into(), time_base.den.into());
+        let mut source = core::Packet::new(0, tb, buf);
+        source.pts = pts;
+        self.decode(|decoder| decoder.send_packet(&source))?;
+        self.prefix.clear();
+        Ok(())
+    }
+}
+
+impl Decoder for Avc {
+    fn send_packet(&mut self, packet: &Packet) -> MediaResult<()> {
+        self.submit(&packet.data, packet.pts, packet.duration, packet.time_base)
     }
 
     fn receive_frame(&mut self) -> MediaResult<Frame> {
@@ -284,11 +470,32 @@ impl Decoder for Avc {
             strides.push(p.stride);
             planes.push(p.data);
         }
-        let pts = Some(self.next);
-        self.next = self
-            .next
-            .checked_add(self.step)
-            .ok_or_else(|| Error::invalid("显示时间戳溢出"))?;
+        // 裸流没有时间戳，只能按显示顺序派生。容器的 B 帧及可变帧率需保留原始 PTS。
+        let pts = if self.generate_pts {
+            let pts = Some(self.next);
+            self.next = self
+                .next
+                .checked_add(self.step)
+                .ok_or_else(|| Error::invalid("显示时间戳溢出"))?;
+            pts
+        } else {
+            v.pts
+        };
+        let mut format = format;
+        if self.to_8bit && format == PixelFormat::Yuv420p10 {
+            // 解码器交付紧密存放的 16 位小端样本。按原版有序抖动规则
+            // 就地收窄，逐平面重新起算，保持 10 位原始输出与公开接口不受影响。
+            for (data, stride) in planes.iter_mut().zip(&mut strides) {
+                *stride /= 2;
+                for i in 0..data.len() / 2 {
+                    let n = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+                    let bias = crate::convert::pixels::dither(i % *stride, i / *stride) >> 5;
+                    data[i] = ((u32::from(n) + bias) >> 2).min(255) as u8;
+                }
+                data.truncate(data.len() / 2);
+            }
+            format = PixelFormat::Yuv420p;
+        }
         Ok(Frame::Video(VideoFrame {
             width,
             height,
@@ -344,6 +551,40 @@ mod tests {
         assert!(inspect(&sps(12, 9, 96, 0)).is_err());
         for n in 5..compact.len() - 1 {
             assert!(inspect(&compact[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn high10_uses_cropped_sps_and_rejects_mismatched_container() {
+        let mut input = Stream::new(0, CodecId::H264);
+        input.width = 320;
+        input.height = 180;
+        // 从测试图生成的 avcC，编码网格高 192，显示高 180，SPS 含防竞争字节。
+        input.extradata = vec![
+            1, 110, 0, 12, 255, 225, 0, 26, 103, 110, 0, 12, 166, 205, 148, 20, 25, 249, 240, 17,
+            0, 0, 3, 0, 1, 0, 0, 3, 0, 48, 15, 20, 41, 150, 1, 0, 6, 104, 235, 227, 203, 34, 192,
+            253, 250, 250, 0,
+        ];
+        let decoder = Avc::container(&input, false).unwrap().unwrap();
+        assert_eq!(decoder.format(), PixelFormat::Yuv420p10);
+        assert!(!decoder.generate_pts);
+        input.height = 192;
+        assert!(Avc::container(&input, false).is_err());
+        input.height = 180;
+        input.extradata.truncate(22);
+        assert!(Avc::container(&input, true).is_err());
+    }
+
+    #[test]
+    fn strict_avc_does_not_silently_drop_empty_samples() {
+        let mut input = Stream::new(0, CodecId::H264);
+        input.width = 176;
+        input.height = 144;
+        input.extradata = sps(12, 9, 8, 0);
+        assert!(Avc::container(&input, false).unwrap().is_none());
+        let mut decoder = Avc::container(&input, true).unwrap().unwrap();
+        for data in [vec![], vec![0, 0, 1, 9, 0xf0], vec![0, 0, 1, 6, 0x80]] {
+            assert!(decoder.send_packet(&Packet::from_data(0, data)).is_err());
         }
     }
 

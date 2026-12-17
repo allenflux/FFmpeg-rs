@@ -340,15 +340,26 @@ impl Context {
                     6 => {
                         distance = headers::recovery_point(nal).or(distance);
                     }
-                    7 => {
-                        let s = parse_sps(nal)?;
-                        recovery.frame_bits = s.log2_max_frame_num;
-                        self.width = s.display_width() as i32;
-                        self.height = s.display_height() as i32;
-                        self.coded_width = s.coded_width() as i32;
-                        self.coded_height = s.coded_height() as i32;
-                        self.format = 0;
-                    }
+                    7 => match parse_sps(nal) {
+                        Ok(s) => {
+                            recovery.frame_bits = s.log2_max_frame_num;
+                            self.width = s.display_width() as i32;
+                            self.height = s.display_height() as i32;
+                            self.coded_width = s.coded_width() as i32;
+                            self.coded_height = s.coded_height() as i32;
+                            self.format = 0;
+                        }
+                        Err(ENOSYS) => {
+                            let (s, desc) = high10_sequence(nal)?;
+                            recovery.frame_bits = s.log2_max_frame_num_minus4 + 4;
+                            self.width = desc.size.0 as i32;
+                            self.height = desc.size.1 as i32;
+                            self.coded_width = (s.pic_width_in_mbs() * 16) as i32;
+                            self.coded_height = (s.frame_height_in_mbs() * 16) as i32;
+                            self.format = 62;
+                        }
+                        Err(e) => return Err(e),
+                    },
                     kind @ (1 | 2 | 5) if nal.get(1).is_some_and(|v| v & 128 != 0) => {
                         self.key_frame = i32::from(kind == 5 || distance.is_some());
                         recovery.slice(nal, distance);

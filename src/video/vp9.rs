@@ -15,6 +15,7 @@ impl Raw {
         codec: CodecId,
         job: &Job,
         raw: bool,
+        high10: bool,
     ) -> Result<Option<Self>> {
         let requested = job.output_pixel_format.as_deref();
         if raw
@@ -23,6 +24,7 @@ impl Raw {
             && matches!(job.video_filter.as_str(), "" | "null" | "scale")
             && job.fps.is_none()
             && (stream.codec_id == CodecId::Vp9 && requested != Some("yuv420p")
+                || high10 && matches!(requested, None | Some("yuv420p10le"))
                 || stream.codec_string.as_deref() == Some("Annex B")
                     && (requested.is_none()
                         || stream

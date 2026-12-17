@@ -336,8 +336,8 @@ impl Segments {
     }
 }
 
-// 管道不能回填 RIFF 长度。用未知长度标记逐包发送，不在内存中积累整个 WAV。
-pub(super) fn wave_pipe(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_core::Result<()> {
+// 管道不能回填 RIFF 长度。文件先用同样的未知长度标记，写完再回填。
+pub(super) fn wave_header(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_core::Result<()> {
     let mask: u32 = match s.channels {
         1 => 4,
         2 => 3,
@@ -347,7 +347,7 @@ pub(super) fn wave_pipe(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_core:
         6 => 0x3f,
         7 => 0x70f,
         8 => 0x63f,
-        _ => return Err(Error::unsupported("WAV 管道需要 1 到 8 声道")),
+        _ => return Err(Error::unsupported("WAV 需要 1 到 8 声道")),
     };
     let ext = s.sample_rate > 48000 || s.channels > 2;
     let align = 2 * s.channels;
@@ -372,5 +372,20 @@ pub(super) fn wave_pipe(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_core:
         w.write_all(b"LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.21.102\0")?;
     }
     w.write_all(b"data\xff\xff\xff\xff")?;
+    Ok(())
+}
+
+pub(super) fn finish_wave(mut file: &File, stream: &Stream, exact: bool) -> Result<()> {
+    let mut header = Vec::with_capacity(102);
+    wave_header(&mut header, stream, exact)?;
+    let total = file.metadata()?.len();
+    let data = total
+        .checked_sub(header.len() as u64)
+        .ok_or("WAV 输出头不完整")?;
+    let len = header.len();
+    header[4..8].copy_from_slice(&u32::try_from(total - 8).unwrap_or(u32::MAX).to_le_bytes());
+    header[len - 4..].copy_from_slice(&u32::try_from(data).unwrap_or(u32::MAX).to_le_bytes());
+    file.rewind()?;
+    file.write_all(&header)?;
     Ok(())
 }

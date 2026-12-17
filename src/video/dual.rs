@@ -195,14 +195,16 @@ impl Dual {
         job: &Job,
         registry: &CodecRegistry,
         codec: CodecId,
+        primary_avc: bool,
     ) -> Result<(Self, Pipeline)> {
         let path = job
             .extra_input
             .as_deref()
             .ok_or("滤镜图引用了缺失的第二个输入")?;
         let (graphs, join, opts) = graph.branches()?;
-        let (mut demux, _) = crate::media::input(&crate::media::formats(), &Job::for_input(path))?;
+        let (mut demux, _) = crate::media::input(&crate::media::formats(), &job.second(path))?;
         let tracks = demux.read_header()?;
+        job.second_access.header(&tracks)?;
         if tracks.len() > 1024 || tracks.iter().enumerate().any(|(i, s)| s.index != i) {
             return Err("第二个输入的轨道数量或编号无效".into());
         }
@@ -276,14 +278,19 @@ impl Dual {
         );
         // 同时预留两套解码器、前瞻帧、合成帧和编码端的空间。
         let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        let avc = avc::Avc::container(second, job.xerror)?;
+        let internal =
+            avc.is_some() && matches!(job.hwaccel.as_deref(), None | Some("auto" | "none"));
         let budget = streams
             .iter()
-            .map(|s| {
-                let reserve = if s.codec_string.as_deref() == Some("Annex B") {
-                    128
-                } else {
-                    32
-                };
+            .enumerate()
+            .map(|(i, s)| {
+                let reserve =
+                    if s.codec_string.as_deref() == Some("Annex B") || [primary_avc, internal][i] {
+                        128
+                    } else {
+                        32
+                    };
                 area((s.width, s.height)) * reserve
             })
             .sum::<u64>()
@@ -298,10 +305,14 @@ impl Dual {
             Source::Still(Some(image))
         } else {
             Source::Video {
-                decoder: open_decoder(second, job, registry)?,
+                decoder: open_decoder(second, job, registry, avc, false)?,
                 demux,
                 index: second.index,
-                codec: validated_externally(second, job),
+                codec: if internal {
+                    None
+                } else {
+                    validated_externally(second, job)
+                },
                 vp9_guard: (second.codec_id == CodecId::Vp9).then(vp9::Guard::default),
                 flushing: false,
             }

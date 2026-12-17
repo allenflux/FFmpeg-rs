@@ -271,19 +271,25 @@ impl Reader {
         rff_codec_flac::register(&mut reg);
         rff_codec_opus::register(&mut reg);
         rff_codec_vorbis::register(&mut reg);
-        let mut decoder = reg.find_decoder(s.codec_id).map_err(invalid)?;
-        decoder
-            .configure(&CodecParams {
-                codec_id: s.codec_id,
-                width: s.width,
-                height: s.height,
-                pixel_format: s.pixel_format,
-                sample_rate: s.sample_rate,
-                channels: s.channels,
-                sample_format: s.sample_format,
-                extradata: s.extradata.clone(),
-            })
-            .map_err(invalid)?;
+        let decoder: Box<dyn Decoder> =
+            if let Some(high10) = crate::video::avc::Avc::container(s, false).map_err(invalid)? {
+                Box::new(high10)
+            } else {
+                let mut decoder = reg.find_decoder(s.codec_id).map_err(invalid)?;
+                decoder
+                    .configure(&CodecParams {
+                        codec_id: s.codec_id,
+                        width: s.width,
+                        height: s.height,
+                        pixel_format: s.pixel_format,
+                        sample_rate: s.sample_rate,
+                        channels: s.channels,
+                        sample_format: s.sample_format,
+                        extradata: s.extradata.clone(),
+                    })
+                    .map_err(invalid)?;
+                decoder
+            };
         Ok(Self {
             decoder,
             recent: VecDeque::new(),

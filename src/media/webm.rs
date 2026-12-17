@@ -63,7 +63,7 @@ fn video_period(track: &[u8]) -> Option<Rational> {
     (rate.num > 0 && rate.den > 0).then(|| Rational::new(rate.den, rate.num))
 }
 
-pub(super) fn periods(head: &[u8]) -> Vec<Option<Rational>> {
+pub(crate) fn periods(head: &[u8]) -> Vec<Option<Rational>> {
     let Some(tracks) = find(head, 0x18538067).and_then(|seg| find(seg, 0x1654ae6b)) else {
         return vec![];
     };

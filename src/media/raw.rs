@@ -61,6 +61,7 @@ pub(crate) fn open(file: File, job: &Job, fmt: &str) -> Result<(Box<dyn Demuxer>
     if remaining == 0 || !remaining.is_multiple_of(unit as u64) {
         return Err("裸输入不完整，末尾存在残缺的帧或采样".into());
     }
+    job.access.allocation(block)?;
     if block > limits::memory_bytes() / 8 {
         return Err("单包超过内存预算".into());
     }

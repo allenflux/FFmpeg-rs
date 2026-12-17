@@ -44,7 +44,7 @@ fn reserve(used: &AtomicUsize, amount: usize, limit: usize) -> bool {
 
 /// 新分配和扩缩容共用一个事务，失败时保留旧块并撤销本次预留。
 unsafe fn resize(old: *mut c_void, size: usize, zero: bool, limit: usize) -> *mut c_void {
-    if size > MAX_ALLOC.load(Relaxed) {
+    if size > max_alloc() {
         return null_mut();
     }
     let Some(layout) = layout_for(size) else {
@@ -87,6 +87,30 @@ unsafe fn resize(old: *mut c_void, size: usize, zero: bool, limit: usize) -> *mu
         header.write(Header(layout));
         header.add(1).cast()
     }
+}
+
+thread_local! {
+    static CLI_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// 嵌入式调用命令行入口时，不改变宿主设置的进程级 av_max_alloc 上限。
+/// 即使解析器或解码器在中途出错，离开调用栈时也恢复先前的限制。
+pub(crate) fn with_alloc_limit<T>(cap: Option<usize>, work: impl FnOnce() -> T) -> T {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CLI_CAP.set(self.0);
+        }
+    }
+    let _reset = Reset(CLI_CAP.get());
+    if let Some(cap) = cap {
+        CLI_CAP.set(cap.min(CLI_CAP.get()));
+    }
+    work()
+}
+
+pub(crate) fn max_alloc() -> usize {
+    MAX_ALLOC.load(Relaxed).min(CLI_CAP.get())
 }
 
 #[unsafe(no_mangle)]
@@ -233,7 +257,7 @@ pub unsafe extern "C" fn av_reallocp(slot: *mut c_void, size: usize) -> c_int {
 
 fn growth(min: usize) -> Option<usize> {
     // 与 FFmpeg 一致，额外预留 1/16 加 32 字节，容量字段最多 32 位。
-    let max = MAX_ALLOC.load(Relaxed).min(c_uint::MAX as usize);
+    let max = max_alloc().min(c_uint::MAX as usize);
     if min > max {
         return None;
     }

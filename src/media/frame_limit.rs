@@ -56,8 +56,11 @@ impl Limits {
         &mut self,
         ch: &mut Channel,
         mut packet: Packet,
-        mux: &mut dyn Muxer,
+        mux: &mut file_size::Output,
     ) -> Result<()> {
+        if mux.full() {
+            return Ok(());
+        }
         if ch.video_limit.is_some() && matches!(ch.mode, Mode::Video(_)) {
             // 逐帧图片编码器可能不回传时间戳。仅在缺失时用上一帧终点补齐，
             // 避免按容器默认帧率猜测，单独输出视频也使用相同的时钟。
@@ -96,10 +99,10 @@ impl Limits {
     pub(super) fn release(
         &mut self,
         channels: &mut [Channel],
-        mux: &mut dyn Muxer,
+        mux: &mut file_size::Output,
         eof: bool,
     ) -> Result<()> {
-        if !self.enabled {
+        if !self.enabled || mux.full() {
             return Ok(());
         }
         let mut head = None;

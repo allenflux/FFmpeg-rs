@@ -18,6 +18,11 @@ pub(crate) struct RawInput {
 #[derive(Default)]
 pub(crate) struct Job {
     pub input: PathBuf,
+    pub access: crate::access::Input,
+    pub second_access: crate::access::Input,
+    pub input_period: Option<rff_core::Rational>,
+    pub file_size: Option<u64>,
+    pub xerror: bool,
     pub extra_input: Option<PathBuf>,
     pub output: PathBuf,
     pub input_fmt: Option<String>,
@@ -108,6 +113,12 @@ impl Job {
             ..Default::default()
         }
     }
+    pub fn second(&self, path: &std::path::Path) -> Self {
+        Self {
+            access: self.second_access.clone(),
+            ..Self::for_input(path)
+        }
+    }
     pub fn parse(args: &[OsString]) -> Result<Vec<Self>> {
         let mut jobs = Vec::new();
         let mut last_output = false;
@@ -115,12 +126,21 @@ impl Job {
         let mut it = args.iter();
         let mut duration = None;
         let mut never_overwrite = false;
+        let mut pending = crate::access::Input::default();
+        let mut has_pending = false;
+        let mut xerror = false;
+        let mut max_alloc = None;
         while let Some(arg) = it.next() {
             last_output = false;
             let Some(key) = arg.to_str().filter(|v| v.starts_with('-') && *v != "-") else {
+                if has_pending {
+                    return Err("输入限制必须放在相应的 -i 前".into());
+                }
                 job.output = arg.into();
                 let next = Self {
                     input: job.input.clone(),
+                    access: job.access.clone(),
+                    second_access: job.second_access.clone(),
                     extra_input: job.extra_input.clone(),
                     input_fmt: job.input_fmt.clone(),
                     video_trim: job.video_trim,
@@ -147,8 +167,42 @@ impl Job {
             let mut next = || it.next().ok_or_else(|| format!("缺少 {key} 的值"));
             let mut value = || next()?.to_str().ok_or_else(|| format!("无效的 {key} 参数"));
             match key {
-                "-i" if job.input.as_os_str().is_empty() => job.input = next()?.into(),
-                "-i" if job.extra_input.is_none() => job.extra_input = Some(next()?.into()),
+                "-i" if job.input.as_os_str().is_empty() => {
+                    job.input = next()?.into();
+                    job.access = std::mem::take(&mut pending);
+                    has_pending = false;
+                }
+                "-i" if job.extra_input.is_none() => {
+                    job.extra_input = Some(next()?.into());
+                    job.second_access = std::mem::take(&mut pending);
+                    has_pending = false;
+                }
+                "-xerror" | "-noxerror" => xerror = key == "-xerror",
+                "-fs" => {
+                    let raw = value()?;
+                    let bytes = raw
+                        .parse::<i64>()
+                        .ok()
+                        .or_else(|| {
+                            let n = crate::eval::literal(raw)?;
+                            (n.fract() == 0. && n >= i64::MIN as f64 && n < -(i64::MIN as f64))
+                                .then_some(n as i64)
+                        })
+                        .ok_or(crate::media::CliFailure(-22, "无效的 -fs 输出大小"))?;
+                    job.file_size = Some(bytes.max(0) as u64);
+                }
+                "-max_alloc" => max_alloc = Some(value()?.parse::<usize>()?),
+                _ if crate::access::Input::accepts(key) => {
+                    has_pending = true;
+                    pending.set(key, value()?)?;
+                }
+                // 视频通道保留显示矩阵，默认直接沿用输入时间基和每帧时间戳。
+                "-noautorotate" if job.input.as_os_str().is_empty() => {}
+                "-vsync" | "-fps_mode" | "-fps_mode:v"
+                    if matches!(value()?, "0" | "passthrough") => {}
+                "-enc_time_base:v" | "-enc_time_base" if matches!(value()?, "-1" | "demux") => {}
+                "-tune" if value()? == "zerolatency" => job.vopts.set("tune", "zerolatency"),
+                "-x264-params" => job.vopts.set("x264-params", value()?),
                 "-i" => return Err("当前最多支持两个输入".into()),
                 "-hide_banner" | "-nostdin" | "-nostats" | "-dn" => {}
                 "-copyts" => job.copy_ts = true,
@@ -432,6 +486,11 @@ impl Job {
         {
             return Err("多输出当前要求可重复读取的本地文件".into());
         }
+        for job in &mut jobs {
+            job.xerror = xerror;
+            job.access.alloc = max_alloc;
+            job.second_access.alloc = max_alloc;
+        }
         Ok(jobs)
     }
     fn validate(&mut self, duration: Option<f64>, never_overwrite: bool) -> Result<()> {
@@ -451,6 +510,14 @@ impl Job {
         }
         if job.input.as_os_str().is_empty() || job.output.as_os_str().is_empty() {
             return Err("用法：ffmpeg [-ss 时间] -i 输入文件 [选项] 输出文件".into());
+        }
+        if (job.vopts.get("x264-params").is_some() || job.vopts.get("tune").is_some())
+            && !matches!(
+                job.video.as_deref(),
+                None | Some("libx264" | "h264" | "avc")
+            )
+        {
+            return Err("该输出编码器不支持所请求的 H.264 参数".into());
         }
         if job.copy_ts && job.input_fmt.as_deref() != Some("lavfi") {
             return Err("-copyts 当前只支持合成输入".into());
@@ -542,13 +609,13 @@ impl Job {
             let map = spec.trim_end_matches('?');
             match map {
                 "0" => chosen.extend(0..streams.len()),
-                "0:v" => chosen.extend(indexes(MediaType::Video)),
+                "0:v" | "0:V" => chosen.extend(indexes(MediaType::Video)),
                 "0:s" => chosen.extend(indexes(MediaType::Subtitle)),
                 "0:a" => chosen.extend(indexes(MediaType::Audio)),
                 _ => {
                     let parts = map.strip_prefix("0:").ok_or("仅支持输入文件 0")?;
                     let index = match parts.split_once(':') {
-                        Some(("v", i)) => indexes(MediaType::Video).nth(i.parse()?),
+                        Some(("v" | "V", i)) => indexes(MediaType::Video).nth(i.parse()?),
                         Some(("s", i)) => indexes(MediaType::Subtitle).nth(i.parse()?),
                         Some(("a", i)) => indexes(MediaType::Audio).nth(i.parse()?),
                         None => Some(parts.parse::<usize>()?).filter(|&i| i < streams.len()),

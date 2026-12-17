@@ -436,7 +436,7 @@ pub(super) unsafe extern "C" fn avformat_new_stream(
         None if c.input.is_none() => &mut c.extra.standalone,
         _ => return null_mut(),
     };
-    if streams.len() >= 128 || streams.try_reserve(1).is_err() {
+    if streams.len() >= c.max_streams.clamp(0, 128) as usize || streams.try_reserve(1).is_err() {
         return null_mut();
     }
     let par = decoder::avcodec_parameters_alloc();

@@ -83,15 +83,26 @@ fn validated_externally(input: &Stream, job: &Job) -> Option<CodecId> {
     }
 }
 
-fn open_decoder(input: &Stream, job: &Job, registry: &CodecRegistry) -> Result<Box<dyn Decoder>> {
+fn open_decoder(
+    input: &Stream,
+    job: &Job,
+    registry: &CodecRegistry,
+    avc: Option<avc::Avc>,
+    raw: bool,
+) -> Result<Box<dyn Decoder>> {
     check_size((input.width, input.height))?;
     let h264 = input.codec_id == CodecId::H264;
     let hevc = input.codec_id == CodecId::Hevc;
+    if let Some(decoder) = avc
+        && matches!(job.hwaccel.as_deref(), None | Some("none" | "auto"))
+    {
+        return Ok(Box::new(decoder.output_8bit(!raw)));
+    }
     if h264
         && input.codec_string.as_deref() == Some("Annex B")
         && matches!(job.hwaccel.as_deref(), None | Some("none"))
     {
-        return Ok(Box::new(avc::Avc::new(input)?));
+        return Ok(Box::new(avc::Avc::new(input)?.output_8bit(!raw)));
     }
     if hevc && !input.extradata.is_empty() {
         if input.extradata[0] == 1 {
@@ -171,10 +182,24 @@ impl Video {
         job: &Job,
         raw: bool,
     ) -> Result<(Self, Stream)> {
-        let raw_planes = vp9::Raw::new(input, codec, job, raw)?;
+        let avc = avc::Avc::container(input, job.xerror)?;
+        let internal =
+            avc.is_some() && matches!(job.hwaccel.as_deref(), None | Some("auto" | "none"));
+        let source_format = avc
+            .as_ref()
+            .map(avc::Avc::format)
+            .or(input.pixel_format)
+            .unwrap_or(PixelFormat::Yuv420p);
+        let raw_planes = vp9::Raw::new(
+            input,
+            codec,
+            job,
+            raw,
+            internal && source_format == PixelFormat::Yuv420p10,
+        )?;
         let mut registry = CodecRegistry::new();
         register(&mut registry);
-        let decoder = open_decoder(input, job, &registry)?;
+        let decoder = open_decoder(input, job, &registry, avc, raw_planes.is_some())?;
         let device = job.hw_device.as_deref().unwrap_or("0").parse::<u16>()? as i32;
         let mut encoder = if matches!(job.video.as_deref(), Some("h264_nvenc" | "hevc_nvenc")) {
             let fps = job
@@ -188,6 +213,13 @@ impl Video {
                 })
                 .unwrap_or((30, 1));
             crate::gpu::encoder(codec, device, &job.vopts, fps)?
+        } else if codec == CodecId::H264
+            && (job.vopts.get("x264-params").is_some()
+                || job.vopts.get("tune").is_some()
+                || (job.vopts.get("b").is_some()
+                    && input.color_range != rff_core::ColorRange::Full))
+        {
+            crate::avc_encoder::open(job, input)?
         } else {
             registry.find_encoder(codec)?
         };
@@ -225,14 +257,21 @@ impl Video {
             &simple
         };
         let (dual, filters, tb, aspect) = if graph.image {
-            let (dual, filters) = dual::Dual::open(input, graph, job, &registry, codec)?;
+            let (dual, filters) = dual::Dual::open(input, graph, job, &registry, codec, internal)?;
             let (tb, aspect) = (dual.output_tb, dual.aspect);
             (Some(Box::new(dual)), filters, tb, aspect)
         } else {
             let filters = Pipeline::compile(
                 graph,
                 (input.width, input.height),
-                input.pixel_format.unwrap_or(PixelFormat::Yuv420p),
+                if source_format == PixelFormat::Yuv420p10
+                    && input.codec_id == CodecId::H264
+                    && raw_planes.is_none()
+                {
+                    PixelFormat::Yuv420p
+                } else {
+                    source_format
+                },
                 input,
                 true,
                 None,
@@ -266,7 +305,7 @@ impl Video {
         output.pixel_format = Some(if packed.is_some() {
             PixelFormat::Rgb24
         } else if raw_planes.is_some() {
-            input.pixel_format.unwrap_or(PixelFormat::Yuv420p)
+            source_format
         } else {
             PixelFormat::Yuv420p
         });
@@ -295,7 +334,7 @@ impl Video {
         Ok((
             Self {
                 decoder,
-                h264: validated_externally(input, job) == Some(CodecId::H264),
+                h264: !internal && validated_externally(input, job) == Some(CodecId::H264),
                 hevc: validated_externally(input, job) == Some(CodecId::Hevc),
                 dual,
                 pending: false,

@@ -612,7 +612,20 @@ unsafe extern "C" fn avcodec_parameters_to_context(
 // 将 SPS 还原为 RBSP，并用实际解码器的解析逻辑检查未裁剪的宏块网格。
 // 容器和裁剪窗口都可能只声明一小块可见区域，参考帧仍会按完整的编码尺寸分配。
 fn check_sps(nal: &[u8]) -> Result<(), i32> {
-    parse_sps(nal).map(|_| ())
+    match parse_sps(nal) {
+        Err(ENOSYS) => high10_sequence(nal).map(|_| ()),
+        other => other.map(|_| ()),
+    }
+}
+
+fn high10_sequence(
+    nal: &[u8],
+) -> Result<(oxideav_h264::sps::Sps, crate::video::avc::Description), i32> {
+    let (sps, desc) = crate::video::avc::parse_sequence(nal).map_err(media_error)?;
+    if desc.format != PixelFormat::Yuv420p10 {
+        return Err(ENOSYS);
+    }
+    Ok((sps, desc))
 }
 
 pub(crate) fn parse_sps(nal: &[u8]) -> Result<rusty_h264_decoder::Sps, i32> {
