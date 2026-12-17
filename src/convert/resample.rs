@@ -6,6 +6,8 @@ use crate::avformat::{
     ChannelLayout,
     decoder::{AvFrame, av_frame_get_buffer},
 };
+mod filter;
+pub(crate) use filter::{FilterResampler, ResampleOptions};
 mod kernel;
 mod matrix;
 use kernel::Kernel;
@@ -236,6 +238,9 @@ impl Swr {
         };
     }
     fn init(&mut self) -> i32 {
+        self.init_with(Kernel::new)
+    }
+    fn init_with(&mut self, make: impl FnOnce(Format, Format) -> Result<Kernel, i32>) -> i32 {
         self.reset();
         let (a, b) = (self.input, self.output);
         if !a.complete() || !b.complete() || a.rate.max(b.rate) > 64 * a.rate.min(b.rate) {
@@ -256,7 +261,7 @@ impl Swr {
             };
         }
         if a.rate != b.rate {
-            self.filter = match Kernel::new(a, b) {
+            self.filter = match make(a, b) {
                 Ok(k) => Some(k),
                 Err(code) => return code,
             };
@@ -335,14 +340,13 @@ impl Swr {
                 .ptr
                 .wrapping_add(self.queue.start + self.queue.len);
             if self.filter.is_some() {
-                let mut input = Vec::new();
-                if input.try_reserve_exact(count).is_err() {
+                let Ok(mut input) = kernel::Samples::new(count) else {
                     return ENOMEM;
-                }
+                };
                 for i in 0..n as usize {
                     for ch in 0..b.channels {
                         // SAFETY: 仅取有效样本和输出声道。
-                        input.push(unsafe { self.mixed(src, i, ch) });
+                        input[i * b.channels + ch] = unsafe { self.mixed(src, i, ch) };
                     }
                 }
                 let Some(filter) = self.filter.as_mut() else {

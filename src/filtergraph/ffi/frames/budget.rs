@@ -105,47 +105,7 @@ impl Drop for Reservation {
     }
 }
 
-// 引用计数帧必须能在至少一个 AVBufferRef 中完整容纳平面，包括负行步幅。
-// 外部非引用计数帧由上层保证实际容量，这里仍校验行跨度、溢出与可见地址。
-pub(super) unsafe fn plane(
-    input: &AvFrame,
-    data: *mut u8,
-    stride: i32,
-    width: usize,
-    rows: usize,
-) -> Fallible<()> {
-    let pitch = stride.unsigned_abs() as usize;
-    if data.is_null() || crate::gpu::is_surface(data) || width == 0 || pitch < width || rows == 0 {
-        return Err(EINVAL);
-    }
-    let gap = (rows - 1).checked_mul(pitch).ok_or(EINVAL)?;
-    let size = gap.checked_add(width).ok_or(EINVAL)?;
-    let start = if stride < 0 {
-        data.addr().checked_sub(gap).ok_or(EINVAL)?
-    } else {
-        data.addr()
-    };
-    if size > crate::limits::memory_bytes() || start.checked_add(size).is_none() {
-        return Err(EINVAL);
-    }
-    if input.buf[0].is_null() {
-        return Ok(());
-    }
-    for &ptr in &input.buf {
-        // SAFETY: 调用方在提交期间持有所有非空缓冲引用，只读取它的公开区间。
-        if let Some(b) = unsafe { ptr.as_ref() }
-            && !b.data.is_null()
-            && !crate::gpu::is_surface(b.data)
-            && start
-                .checked_sub(b.data.addr())
-                .and_then(|n| n.checked_add(size))
-                .is_some_and(|n| n <= b.size)
-        {
-            return Ok(());
-        }
-    }
-    Err(EINVAL)
-}
+pub(super) use crate::convert::scale::frame_plane as plane;
 
 pub(super) unsafe fn video(input: &AvFrame) -> Fallible<()> {
     let (w, h) = (input.width as usize, input.height as usize);
@@ -167,7 +127,8 @@ pub(super) unsafe fn video(input: &AvFrame) -> Fallible<()> {
                 input.linesize[0],
                 w * if input.format == 2 { 3 } else { 4 },
                 h,
-            ),
+            )
+            .map(|_| ()),
             _ => Err(EINVAL),
         }
     }

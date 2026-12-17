@@ -1,11 +1,11 @@
 //! 按包转码音频，每次提交后立即取走可用的帧和包，避免攒下整条音轨。
 
 use crate::convert::AudioResampler;
+use crate::filtergraph::AudioGraph;
 use rff_codec::{CodecParams, CodecRegistry, Decoder, Encoder};
 use rff_codec_aac::rusty_aac::{self, AacEncoder, AacEncoderConfig};
 use rff_codec_mp3::rusty_mp3::{encode::lametag::DECODER_DELAY, header::FrameHeader};
 use rff_core::{AudioFrame, CodecId, Dictionary, Error, Frame, Packet, Rational, SampleFormat};
-use rff_filter::AudioFilterChain;
 use rff_format::Stream;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -85,7 +85,7 @@ pub(crate) fn mp3_window(path: &Path, window: (f64, Option<f64>)) -> (f64, Optio
 
 pub(crate) fn register(registry: &mut CodecRegistry) {
     rff_codec_pcm::register(registry);
-    rff_codec_aac::register(registry);
+    crate::aac::register(registry);
     rff_codec_mp3::register(registry);
     rff_codec_flac::register(registry);
     rff_codec_opus::register(registry);
@@ -95,7 +95,9 @@ pub(crate) fn register(registry: &mut CodecRegistry) {
 pub struct Audio {
     decoder: Box<dyn Decoder>,
     encoder: Output,
-    filters: AudioFilterChain,
+    filters: Option<AudioGraph>,
+    // 滤镜保留的时间戳可能不从零开始，不能混入编码器的已送采样计数。
+    pcm_offset: i64,
     resampler: Option<(u32, AudioResampler)>,
     window: (f64, Option<f64>),
     // 变采样时，输出侧裁剪必须等滤波器读到前后文再按输出采样索引执行。
@@ -159,14 +161,45 @@ impl Audio {
             CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => block_limit / 128,
             _ => block_limit,
         };
-        let filters =
-            AudioFilterChain::parse(options.get("af").unwrap_or("")).map_err(|e| e.to_string())?;
+        let decoded_format = match (input.codec_id, input.sample_format) {
+            (CodecId::Pcm | CodecId::Flac, Some(SampleFormat::S16 | SampleFormat::U8) | None) => {
+                SampleFormat::S16
+            }
+            _ => SampleFormat::F32,
+        };
+        let filters = options
+            .get("af")
+            .filter(|s| !s.is_empty())
+            .map(|spec| {
+                // 将输出约束交给图协商，避免中间 planar 或浮点格式多做一次量化。
+                let output;
+                let spec = if codec == CodecId::Pcm
+                    && options
+                        .get("sample_fmt")
+                        .is_none_or(|s| matches!(s, "s16" | "pcm_s16le"))
+                {
+                    output = format!("{spec},aformat=s16");
+                    &output
+                } else {
+                    spec
+                };
+                AudioGraph::new(
+                    spec,
+                    input.sample_rate,
+                    input.channels,
+                    decoded_format,
+                    Rational::new(1, input.sample_rate as i32),
+                    options.get("noauto") == Some("1"),
+                )
+            })
+            .transpose()?;
         let rate = output_rate(
             codec,
-            rate.or(filters.resample_target())
+            rate.or_else(|| filters.as_ref().map(|graph| graph.rate))
                 .unwrap_or(input.sample_rate),
         )?;
-        let channels = channels.unwrap_or(input.channels);
+        let channels =
+            channels.unwrap_or_else(|| filters.as_ref().map_or(input.channels, |g| g.channels));
         let max_channels = match codec {
             CodecId::Mp3 | CodecId::Opus => 2,
             CodecId::Aac => 6,
@@ -249,6 +282,7 @@ impl Audio {
                 decoder,
                 encoder,
                 filters,
+                pcm_offset: 0,
                 resampler: None,
                 window,
                 output_trim: None,
@@ -355,6 +389,14 @@ impl Audio {
         }
         if packet.is_none() {
             // 先排空滤波器尾部，再结束编码器，避免丢掉最后几十个采样。
+            if let Some(graph) = &mut self.filters
+                && !graph.ended()
+            {
+                let frames = graph.process(None)?;
+                for frame in frames {
+                    self.filtered(frame, &mut packets, &mut available)?;
+                }
+            }
             if let Some((_, mut rs)) = self.resampler.take() {
                 self.encode_trimmed(&rs.process(&[], true)?, &mut packets, &mut available)?;
             }
@@ -418,14 +460,45 @@ impl Audio {
         else {
             return Ok(());
         };
-        let Some(mut frame) = self
-            .filters
-            .apply(frame, Some((t - self.window.0).max(0.0)))
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(());
-        };
+        if let Some(graph) = &mut self.filters {
+            let mut frame = frame;
+            frame.pts = Some(((t - self.window.0).max(0.) * f64::from(rate)).round() as i64);
+            let frames = graph.process(Some(frame))?;
+            self.done |= graph.ended();
+            for frame in frames {
+                self.filtered(frame, packets, available)?;
+            }
+            Ok(())
+        } else {
+            self.filtered(frame, packets, available)
+        }
+    }
 
+    fn filtered(
+        &mut self,
+        mut frame: AudioFrame,
+        packets: &mut Vec<Packet>,
+        available: &mut usize,
+    ) -> Result<(), String> {
+        if let Some(graph) = &self.filters {
+            if graph.format != frame.format
+                || graph.channels != frame.channels
+                || graph.rate != frame.sample_rate
+            {
+                return Err("音频滤镜返回的格式与协商结果不一致".into());
+            }
+            if self.codec == CodecId::Pcm
+                && let Some(pts) = frame.pts
+                && (self.sent == 0 || self.rate == frame.sample_rate)
+            {
+                let value = crate::av_rescale(
+                    pts,
+                    i64::from(graph.time_base.num) * i64::from(self.rate),
+                    i64::from(graph.time_base.den),
+                );
+                self.pcm_offset = value.checked_sub(self.sent).ok_or("滤镜时间戳越界")?;
+            }
+        }
         let rate = frame.sample_rate;
         let stride = frame.channels as usize * frame.format.bytes_per_sample();
         if rate == 0
@@ -578,11 +651,23 @@ impl Audio {
                 .map_err(|e| e.to_string())?,
             Output::Other(enc) => {
                 let mut plane = Vec::with_capacity(samples.len() * self.format.bytes_per_sample());
-                for &s in samples {
+                // AAC 解码器输出平面浮点，原版按各声道的帧数取 16 的整倍数。
+                let group_end = if self.input_codec == CodecId::Aac
+                    && self.resampler.is_none()
+                    && self.filters.is_none()
+                {
+                    (count & !15) * usize::from(self.channels)
+                } else {
+                    0
+                };
+                for (i, &s) in samples.iter().enumerate() {
                     if self.format == SampleFormat::S16 {
-                        plane.extend_from_slice(
-                            &((s * 32768.0).round_ties_even() as i16).to_le_bytes(),
-                        );
+                        let value = if i < group_end {
+                            crate::aac::to_s16(s, self.channels)
+                        } else {
+                            (s * 32768.0).round_ties_even() as i16
+                        };
+                        plane.extend_from_slice(&value.to_le_bytes());
                     } else {
                         plane.extend_from_slice(&s.to_le_bytes());
                     }
@@ -659,6 +744,11 @@ impl Audio {
             packet.pts = Some(pts);
             packet.dts = Some(pts);
             self.written = pts + packet.duration;
+            if self.codec == CodecId::Pcm && self.pcm_offset != 0 {
+                let adjusted = pts.checked_add(self.pcm_offset).ok_or("音频包时间戳越界")?;
+                packet.pts = Some(adjusted);
+                packet.dts = Some(adjusted);
+            }
             packets.push(packet);
         }
         Ok(())
@@ -794,6 +884,11 @@ mod tests {
 
     #[test]
     fn resampling_preserves_exact_duration_with_tail() {
+        // 重采样工作区和 C 调用共用 av_max_alloc 配额，需和分配失败注入隔离。
+        crate::avutil::isolated(check_resampling);
+    }
+
+    fn check_resampling() {
         let mut opts = Dictionary::new();
         opts.set("af", "volume=0.5,aresample=24000");
         let (mut audio, out) = Audio::new(

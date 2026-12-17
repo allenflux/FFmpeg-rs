@@ -4,25 +4,45 @@ use rff_core::{Dictionary, MediaType};
 use rff_format::Stream;
 use std::{ffi::OsString, path::PathBuf};
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RawInput {
+    pub size: Option<(u32, u32)>,
+    pub fps: Option<(i32, i32)>,
+    pub format: Option<rff_core::PixelFormat>,
+    pub rate: Option<u32>,
+    pub channels: Option<u16>,
+}
+
 #[derive(Default)]
 pub(crate) struct Job {
     pub input: PathBuf,
     pub extra_input: Option<PathBuf>,
     pub output: PathBuf,
     pub input_fmt: Option<String>,
+    pub raw: RawInput,
     pub output_fmt: Option<String>,
+    pub bitexact: bool,
+    copy_ts: bool,
+    pub hash: Option<String>,
+    pub format_version: Option<u8>,
+    pub no_auto_convert: bool,
     pub video: Option<String>,
     pub audio: Option<String>,
     pub vopts: Dictionary,
     pub aopts: Dictionary,
     pub metadata: Dictionary,
     pub video_filter: String,
+    pub output_pixel_format: Option<String>,
+    pub sws_flags: Option<String>,
+    pub video_trim: Option<crate::video::vp9::Trim>,
+    pub video_bsf: Option<String>,
     pub complex: Option<crate::filtergraph::Graph>,
     pub hwaccel: Option<String>,
     pub hw_device: Option<String>,
     pub rate: Option<u32>,
     pub channels: Option<u16>,
     pub max_frames: Option<u64>,
+    pub audio_frames: Option<u64>,
     pub fps: Option<(i32, i32)>,
     pub start: f64,
     pub input_seek: bool,
@@ -100,8 +120,11 @@ impl Job {
                     input: job.input.clone(),
                     extra_input: job.extra_input.clone(),
                     input_fmt: job.input_fmt.clone(),
+                    video_trim: job.video_trim,
+                    raw: job.raw,
                     safe: job.safe,
                     quiet: job.quiet,
+                    no_auto_convert: job.no_auto_convert,
                     overwrite: job.overwrite,
                     input_seek: job.input_seek,
                     hwaccel: job.hwaccel.clone(),
@@ -125,6 +148,25 @@ impl Job {
                 "-i" if job.extra_input.is_none() => job.extra_input = Some(next()?.into()),
                 "-i" => return Err("当前最多支持两个输入".into()),
                 "-hide_banner" | "-nostdin" | "-nostats" | "-dn" => {}
+                "-copyts" => job.copy_ts = true,
+                "-bitexact" => job.bitexact = true,
+                "-hash" => job.hash = Some(value()?.into()),
+                "-format_version" => {
+                    let v = value()?.parse::<u8>()?;
+                    if !matches!(v, 1 | 2) {
+                        return Err("校验输出版本必须为 1 或 2".into());
+                    }
+                    job.format_version = Some(v);
+                }
+                "-auto_conversion_filters" => job.no_auto_convert = false,
+                "-noauto_conversion_filters" => job.no_auto_convert = true,
+                // 和 libavutil 共享可选的像素转换分派，禁用后走标量路径。
+                "-cpuflags" => crate::number::av_force_cpu_flags(match value()? {
+                    "all" => -1,
+                    "0" => 0,
+                    _ => return Err("不支持的 CPU 标志".into()),
+                }),
+                "-thread_type" if matches!(value()?, "frame+slice" | "slice+frame") => {}
                 "-sn" => job.no_subtitles = true,
                 "-c:s" | "-scodec" | "-codec:s" => job.subtitle = Some(value()?.into()),
                 "-safe" => {
@@ -210,6 +252,9 @@ impl Job {
                 }
                 "-profile:v" => job.vopts.set("profile", value()?),
                 "-crf" | "-qp" | "-g" | "-cq" | "-preset" => job.vopts.set(&key[1..], value()?),
+                "-r" | "-r:v" | "-framerate" if job.input.as_os_str().is_empty() => {
+                    job.raw.fps = Some(frame_rate(value()?)?);
+                }
                 "-r" | "-r:v" => job.fps = Some(frame_rate(value()?)?),
                 "-hwaccel" => job.hwaccel = Some(value()?.into()),
                 "-hwaccel_device" | "-gpu" => job.hw_device = Some(value()?.into()),
@@ -232,8 +277,10 @@ impl Job {
                         value()?.to_owned()
                     };
                     let spec = if job.extra_input.is_some()
-                        && (spec == "overlay" || spec.starts_with("overlay="))
-                    {
+                        && matches!(
+                            spec.split(['=', ',', '[']).next(),
+                            Some("overlay" | "hstack" | "vstack" | "xstack")
+                        ) {
                         format!("[0:v][1:v]{spec}")
                     } else {
                         spec
@@ -262,11 +309,53 @@ impl Job {
                     }
                     job.video_filter = chain.join(",");
                 }
+                "-s" | "-s:v" | "-video_size" if job.input.as_os_str().is_empty() => {
+                    let (w, h) = crate::avformat::video_size(value()?).ok_or("无效的裸视频尺寸")?;
+                    job.raw.size = Some((w as u32, h as u32));
+                }
+                "-pix_fmt" | "-pixel_format" if job.input.as_os_str().is_empty() => {
+                    job.raw.format = Some(
+                        rff_core::PixelFormat::from_name(value()?)
+                            .ok_or("不支持的裸视频像素格式")?,
+                    );
+                }
+                "-bsf:v" if job.input.as_os_str().is_empty() => {
+                    job.video_trim = Some(crate::video::vp9::Trim::parse(value()?)?);
+                }
+                "-bsf:v" => job.video_bsf = Some(value()?.to_owned()),
+                "-sws_flags" => job.sws_flags = Some(value()?.to_owned()),
                 "-s" | "-s:v" if job.complex.is_none() => {
                     job.video_filter = format!("scale={}", value()?.replace('x', ":"))
                 }
-                "-pix_fmt" if value()? == "yuv420p" => {}
+                "-pix_fmt" | "-pix_fmt:v" => {
+                    let fmt = value()?;
+                    if !matches!(
+                        fmt,
+                        "yuv420p"
+                            | "yuv422p"
+                            | "yuv440p"
+                            | "yuv444p"
+                            | "yuv420p10le"
+                            | "yuv422p10le"
+                            | "yuv440p10le"
+                            | "yuv444p10le"
+                            | "yuv420p12le"
+                            | "yuv422p12le"
+                            | "yuv440p12le"
+                            | "yuv444p12le"
+                    ) {
+                        return Err(format!("不支持的输出像素格式 {fmt}").into());
+                    }
+                    job.output_pixel_format = Some(fmt.to_owned());
+                }
                 "-frames:v" | "-vframes" => job.max_frames = Some(value()?.parse()?),
+                "-frames:a" | "-aframes" => job.audio_frames = Some(value()?.parse()?),
+                "-ar" | "-sample_rate" if job.input.as_os_str().is_empty() => {
+                    job.raw.rate = Some(value()?.parse()?)
+                }
+                "-ac" | "-channels" if job.input.as_os_str().is_empty() => {
+                    job.raw.channels = Some(value()?.parse()?)
+                }
                 "-ar" => job.rate = Some(value()?.parse()?),
                 "-ac" => job.channels = Some(value()?.parse()?),
                 "-af" | "-filter:a" => job.aopts.set("af", value()?),
@@ -308,8 +397,24 @@ impl Job {
     }
     fn validate(&mut self, duration: Option<f64>, never_overwrite: bool) -> Result<()> {
         let job = self;
+        if (job.raw.rate.is_some() || job.raw.channels.is_some())
+            && !matches!(
+                job.input_fmt.as_deref(),
+                Some("s16le" | "s24le" | "s32le" | "f32le" | "f64le" | "u8")
+            )
+        {
+            return Err("输入采样率或声道参数需要指定裸 PCM 格式".into());
+        }
+        if (job.raw.size.is_some() || job.raw.format.is_some() || job.raw.fps.is_some())
+            && job.input_fmt.as_deref() != Some("rawvideo")
+        {
+            return Err("裸视频参数需要在输入侧指定 -f rawvideo".into());
+        }
         if job.input.as_os_str().is_empty() || job.output.as_os_str().is_empty() {
             return Err("用法：ffmpeg [-ss 时间] -i 输入文件 [选项] 输出文件".into());
+        }
+        if job.copy_ts && job.input_fmt.as_deref() != Some("lavfi") {
+            return Err("-copyts 当前只支持合成输入".into());
         }
         if never_overwrite && job.overwrite {
             return Err("-y 与 -n 不能同时出现".into());

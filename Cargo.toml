@@ -61,6 +61,8 @@ rff-codec-flac = { version = "=0.9.9", default-features = false }
 rff-codec-opus = { version = "=0.3.33", default-features = false }
 rff-codec-vorbis = { version = "=0.9.9", default-features = false }
 rff-codec-vp9 = { version = "=0.9.9", default-features = false }
+rusty_flac = "=0.2.2"
+rusty_vp9 = "=0.3.0"
 rff-codec-gif = { version = "=0.9.9", default-features = false }
 rff-codec-webp = { version = "=0.2.37", default-features = false }
 rff-codec-avif = { version = "=0.9.9", default-features = false }
@@ -83,6 +85,10 @@ rff-format-ass = "=0.9.9"
 rff-format-hls = "=0.9.9"
 rff-io = "=0.9.9"
 rff-core = "=0.9.9"
+
+# AArch64 的 AAC 解码沿用原版 NEON 的合成与舍入顺序。
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+ffmpeg-aac-compat = { path = "src/aac-compat" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process", "thread", "fs", "mm"] }

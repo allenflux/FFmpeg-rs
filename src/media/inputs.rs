@@ -334,3 +334,62 @@ impl Demuxer for Framed {
         Ok(p)
     }
 }
+
+// Y4M 输入的像素比例在 A 字段。仅补充底层没有保留的头信息，不读取或缓存像素。
+struct Y4m {
+    inner: Box<dyn Demuxer>,
+    aspect: Option<(u32, u32)>,
+    default_rate: bool,
+    color_tag: Option<String>,
+}
+
+pub(super) fn y4m(inner: Box<dyn Demuxer>, head: &[u8]) -> Result<Box<dyn Demuxer>> {
+    let end = head
+        .iter()
+        .position(|&c| c == b'\n')
+        .ok_or("Y4M 文件头过长或不完整")?;
+    let mut aspect = None;
+    let mut default_rate = true;
+    let mut color_tag = None;
+    for token in std::str::from_utf8(&head[..end])?.split_ascii_whitespace() {
+        if let Some(value) = token.strip_prefix('A') {
+            let (n, d) = value.split_once(':').ok_or("无效的 Y4M 像素比例")?;
+            let (n, d) = (n.parse::<u32>()?, d.parse::<u32>()?);
+            if n > 0 && d > 0 {
+                let gcd = crate::av_gcd(n.into(), d.into()) as u32;
+                aspect = Some((n / gcd, d / gcd));
+            }
+        }
+        if token.starts_with('C') {
+            color_tag = Some(token.to_owned());
+        }
+        if let Some(value) = token.strip_prefix('F') {
+            default_rate = value == "0:0";
+        }
+    }
+    Ok(Box::new(Y4m {
+        inner,
+        aspect,
+        default_rate,
+        color_tag,
+    }))
+}
+impl Demuxer for Y4m {
+    fn read_header(&mut self) -> rff_core::Result<Vec<Stream>> {
+        let mut streams = self.inner.read_header()?;
+        if let [s] = &mut streams[..] {
+            s.pixel_aspect = self.aspect;
+            s.codec_string = self.color_tag.take();
+            if self.default_rate {
+                s.time_base = Rational::new(1, 25);
+            }
+        }
+        Ok(streams)
+    }
+    fn read_packet(&mut self) -> rff_core::Result<Packet> {
+        self.inner.read_packet()
+    }
+    fn set_discard(&mut self, mask: &[bool]) {
+        self.inner.set_discard(mask);
+    }
+}

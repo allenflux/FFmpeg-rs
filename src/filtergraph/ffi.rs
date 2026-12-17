@@ -20,6 +20,7 @@ use std::{
 
 mod commands;
 mod frames;
+pub(crate) use frames::audio::AudioGraph;
 const EMPTY_LAYOUT: ChannelLayout = ChannelLayout {
     order: 0,
     nb_channels: 0,
@@ -137,6 +138,54 @@ static FILTERS: &[Filter] = &[
         inputs: AUDIO.as_ptr(),
         outputs: AUDIO.as_ptr(),
         ..filter!("volume", "Adjust audio volume.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "atrim",
+            "Pick one continuous section from the input, drop the rest.",
+            1,
+            1,
+            8
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("asetpts", "Set PTS for the output audio frame.", 1, 1, 8)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "asetnsamples",
+            "Set the number of samples for each output audio frames.",
+            1,
+            1,
+            0x20000
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("asettb", "Set timebase for the audio output link.", 1, 1, 8)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("aresample", "Resample audio data.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "aformat",
+            "Convert the input audio to one of the specified formats.",
+            1,
+            1,
+            8
+        )
     },
     filter!("buffer", "Buffer video frames.", 0, 1, 0),
     filter!("buffersink", "Buffer video frames for retrieval.", 1, 0, 0),
@@ -311,6 +360,7 @@ struct RawGraph {
     pipeline: Option<Pipeline>,
     commands: VecDeque<commands::Command>,
     audio: bool,
+    audio_plan: frames::audio::Plan,
     audio_offset: i32,
     audio_peek: Option<frames::OwnedFrame>,
     source: *mut Context,
@@ -349,6 +399,7 @@ impl RawGraph {
         self.queue.clear();
         self.commands.clear();
         self.audio = false;
+        self.audio_plan = Default::default();
         self.audio_offset = 0;
         self.audio_peek = None;
         self.source = null_mut();
@@ -537,6 +588,9 @@ unsafe fn init(p: *mut Context, args: &str) -> Fallible<()> {
             }
         }
         "volume" => c.gain = frames::audio::gain(args)?,
+        "atrim" | "asetpts" | "asetnsamples" | "asettb" | "aresample" | "aformat" => {
+            frames::audio::validate(kind, args)?
+        }
         "buffer" => {
             c.params.parse(args)?;
             c.params.validate()?;

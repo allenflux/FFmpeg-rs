@@ -255,6 +255,17 @@ impl Options {
             }
             match name.as_ref() {
                 "-hide_banner" => {}
+                // 本实现没有原版构建字符串和按线程改变的探测结果，线程数仍受预算限制。
+                "-bitexact" => {}
+                "-threads" => {
+                    let n = next()?
+                        .to_string_lossy()
+                        .parse::<u32>()
+                        .map_err(|_| "无效的线程数")?;
+                    if n > 0 {
+                        crate::limits::av_cpu_force_count(n.min(i32::MAX as u32) as i32);
+                    }
+                }
                 "-loglevel" | "-v" => {
                     opts.quiet = matches!(next()?.to_string_lossy().as_ref(), "quiet" | "-8")
                 }

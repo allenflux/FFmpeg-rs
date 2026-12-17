@@ -3,6 +3,11 @@
 //! 只扫描输入新到的字节，跨包起始码通过保留的短前缀识别，避免重复扫描整个缓冲。
 use super::*;
 
+mod amr;
+mod vc1;
+const AMR_NB: i32 = 73728;
+const AMR_WB: i32 = 73729;
+const VC1: i32 = 70;
 const AAC: i32 = 86018;
 const COMPLETE: i32 = 1;
 const FETCHED: i32 = 4;
@@ -15,7 +20,15 @@ const fn entry(id: i32) -> Parser {
         ids: [id, 0, 0, 0, 0, 0, 0],
     }
 }
-static PARSERS: [Parser; 3] = [entry(H264), entry(HEVC), entry(AAC)];
+static PARSERS: [Parser; 5] = [
+    entry(H264),
+    entry(HEVC),
+    entry(AAC),
+    Parser {
+        ids: [AMR_NB, AMR_WB, 0, 0, 0, 0, 0],
+    },
+    entry(VC1),
+];
 
 #[repr(C)]
 pub(crate) struct Context {
@@ -74,6 +87,8 @@ struct Pending {
     eof: bool,
     duration_rem: i64,
     aac_count: i64,
+    amr: amr::State,
+    vc1: vc1::State,
 }
 
 #[unsafe(no_mangle)]
@@ -91,7 +106,7 @@ unsafe extern "C" fn av_parser_iterate(slot: *mut *mut c_void) -> *const Parser 
 }
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn av_parser_init(id: i32) -> *mut Context {
-    let Some(parser) = PARSERS.iter().find(|p| p.ids[0] == id) else {
+    let Some(parser) = PARSERS.iter().find(|p| id > 0 && p.ids.contains(&id)) else {
         return null_mut();
     };
     let ctx = av_mallocz(size_of::<Context>()).cast::<Context>();
@@ -110,7 +125,7 @@ pub(crate) extern "C" fn av_parser_init(id: i32) -> *mut Context {
         s.parser = parser;
         s.priv_data = pending.cast();
         s.fetch_timestamp = 1;
-        s.pict_type = 1;
+        s.pict_type = i32::from(id != VC1);
         s.key_frame = -1;
         s.dts_sync_point = i32::MIN;
         s.dts_ref_dts_delta = i32::MIN;
@@ -435,6 +450,13 @@ impl Pending {
         if self.eof && !data.is_empty() {
             return Err(EINVAL);
         }
+        let amr = matches!(c.codec_id, AMR_NB | AMR_WB);
+        if amr {
+            amr::prepare(c)?;
+            if s.flags & COMPLETE != 0 {
+                s.duration = amr::duration(c);
+            }
+        }
         let prev = self.buf.len();
         let limit = (crate::limits::memory_bytes() / 16).min(i32::MAX as usize - PADDING);
         let max = limit.saturating_sub(prev);
@@ -455,6 +477,10 @@ impl Pending {
             Some(data.len())
         } else if c.codec_id == AAC {
             aac_end(&self.buf, probe)?
+        } else if amr {
+            self.amr.end(prev, probe, c)
+        } else if c.codec_id == VC1 {
+            vc1::end(&self.buf, probe, &mut self.has_slice)
         } else {
             video_end(&self.buf, probe, c.codec_id == HEVC, &mut self.has_slice)
         };
@@ -471,6 +497,13 @@ impl Pending {
         let unit = &self.buf[..n];
         if c.codec_id == AAC {
             s.audio(c, unit, &mut self.duration_rem, &mut self.aac_count)?
+        } else if amr {
+            s.duration = amr::duration(c);
+            if !data.is_empty() && s.flags & COMPLETE == 0 {
+                self.amr.account(c, n);
+            }
+        } else if c.codec_id == VC1 {
+            self.vc1.observe(s, c, unit)?;
         } else {
             s.video(c, unit, &mut self.recovery)?;
         }
@@ -513,7 +546,11 @@ unsafe extern "C" fn av_parser_parse2(
         let (Some(s), Some(c)) = (p.as_mut(), ctx.as_mut()) else {
             return EINVAL;
         };
-        if len < 0 || len > 0 && buf.is_null() || (*s.parser).ids[0] != c.codec_id {
+        if len < 0
+            || len > 0 && buf.is_null()
+            || c.codec_id <= 0
+            || !(*s.parser).ids.contains(&c.codec_id)
+        {
             return EINVAL;
         }
         if s.flags & !(COMPLETE | FETCHED | 2 | 0x1000) != 0 {
@@ -538,6 +575,7 @@ unsafe extern "C" fn av_parser_parse2(
             result => {
                 state.buf.clear();
                 state.has_slice = false;
+                state.amr = amr::State::default();
                 s.fetch_timestamp = 1;
                 result.ok().and_then(Result::err).unwrap_or(INVALID)
             }

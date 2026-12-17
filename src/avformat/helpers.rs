@@ -180,6 +180,18 @@ unsafe extern "C" fn av_parse_video_size(
     let Ok(s) = unsafe { CStr::from_ptr(text) }.to_str() else {
         return EINVAL;
     };
+    let Some((w, h)) = video_size(s) else {
+        return EINVAL;
+    };
+    // SAFETY: 两个输出槽位已检查非空，调用者保证可写。
+    unsafe {
+        *width = w;
+        *height = h;
+    }
+    0
+}
+
+pub(crate) fn video_size(s: &str) -> Option<(i32, i32)> {
     let (w, h) = match s {
         "qcif" => (176, 144),
         "cif" => (352, 288),
@@ -196,22 +208,15 @@ unsafe extern "C" fn av_parse_video_size(
         "uhd2160" => (3840, 2160),
         "uhd4320" => (7680, 4320),
         _ => {
-            let Some((a, b)) = s.split_once(['x', 'X', ':']) else {
-                return EINVAL;
-            };
+            let (a, b) = s.split_once(['x', 'X', ':'])?;
             let (Ok(w), Ok(h)) = (a.parse(), b.parse()) else {
-                return EINVAL;
+                return None;
             };
             (w, h)
         }
     };
     if w <= 0 || h <= 0 {
-        return EINVAL;
+        return None;
     }
-    // SAFETY: 两个输出槽位已检查非空，调用者保证可写。
-    unsafe {
-        *width = w;
-        *height = h;
-    }
-    0
+    Some((w, h))
 }

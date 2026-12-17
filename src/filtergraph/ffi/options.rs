@@ -102,7 +102,45 @@ fn recognized(kind: &str, key: &str) -> bool {
         "split" => key == "outputs",
         "format" => key == "pix_fmts",
         "transpose" => key == "dir",
-        "setpts" | "select" => key == "expr",
+        "setpts" | "select" | "asetpts" => key == "expr",
+        "asettb" => matches!(key, "expr" | "tb"),
+        "asetnsamples" => matches!(key, "nb_out_samples" | "n" | "pad" | "p"),
+        "atrim" => matches!(
+            key,
+            "start"
+                | "starti"
+                | "end"
+                | "endi"
+                | "start_pts"
+                | "end_pts"
+                | "duration"
+                | "durationi"
+                | "start_sample"
+                | "end_sample"
+        ),
+        "aresample" => matches!(
+            key,
+            "sample_rate"
+                | "osr"
+                | "out_sample_rate"
+                | "osf"
+                | "out_sample_fmt"
+                | "ochl"
+                | "out_chlayout"
+                | "tsf"
+                | "internal_sample_fmt"
+                | "exact_rational"
+                | "linear_interp"
+                | "filter_size"
+                | "phase_shift"
+                | "async"
+                | "min_hard_comp"
+                | "first_pts"
+        ),
+        "aformat" => matches!(
+            key,
+            "sample_fmts" | "f" | "sample_rates" | "r" | "channel_layouts" | "cl"
+        ),
         "volume" => key == "volume",
         "thumbnail" => key == "n",
         "setrange" => key == "range",

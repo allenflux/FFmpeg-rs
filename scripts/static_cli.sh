@@ -16,9 +16,11 @@ for arch in "$@"; do
     mkdir -p "$dir"
     cp "target/$target/release/ffmpeg" "target/$target/release/ffprobe" COPYING.LGPLv2.1 "$dir/"
     for file in README.md NOTICE; do if test -f "$file"; then cp "$file" "$dir/"; fi; done
+    cp src/aac-compat/LICENSE "$dir"/LICENSE.aac-compat
+    cp src/aac-compat/NOTICE "$dir"/NOTICE.aac-compat
     if test -f rust/MAP.md; then
         mkdir -p "$dir/rust"
-        cp rust/MAP.md rust/VALIDATION.md rust/ENDURANCE.md rust/unreferenced-client-symbols.txt rust/exports.txt "$dir/rust/"
+        cp rust/MAP.md rust/FATE.md rust/fate-results.tsv rust/VALIDATION.md rust/ENDURANCE.md rust/unreferenced-client-symbols.txt rust/exports.txt "$dir/rust/"
     fi
     tar -czf "$dir.tar.gz" -C target "ffmpeg-rs-linux-$arch"
 done

@@ -1,0 +1,22 @@
+[package]
+name = "ffmpeg-aac-compat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+rff-codec-aac = "=1.1.37"
+rff-codec = "=0.9.9"
+rff-core = "=0.9.9"
+
+[features]
+default = ["simd"]
+simd = []
+
+[lints.clippy]
+# 沿用上游的数值表精度与标准定义的循环顺序。保留显式释放性能计时器的位置。
+excessive_precision = "allow"
+needless_range_loop = "allow"
+drop_non_drop = "allow"

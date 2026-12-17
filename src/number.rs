@@ -186,7 +186,7 @@ pub(crate) extern "C" fn av_get_cpu_flags() -> i32 {
     if f == -1 { detected() } else { f }
 }
 #[unsafe(no_mangle)]
-extern "C" fn av_force_cpu_flags(flags: i32) {
+pub(crate) extern "C" fn av_force_cpu_flags(flags: i32) {
     let f = if cfg!(target_arch = "x86_64") && flags & 0x6801cffe != 0 {
         flags | 1
     } else {

@@ -453,7 +453,16 @@ extern "C" fn avcodec_alloc_context3(codec: *const c_void) -> *mut CodecContext 
             c.profile = -99;
             c.level = -99;
             c.sample_fmt = -1;
-            c.gop_size = 12;
+            // 尚未收到完整帧的解析器会直接暴露默认值。AAC 编码器使用自动码率。
+            c.bit_rate = match c.codec_type {
+                0 if codec != encode::descriptor() => 200_000,
+                1 if audio::identify(codec) != Some((true, 86018)) => 128_000,
+                -1 => 128_000,
+                _ => 0,
+            };
+            if c.codec_type == 0 || codec.is_null() {
+                c.gop_size = 12;
+            }
         }
     }
     p

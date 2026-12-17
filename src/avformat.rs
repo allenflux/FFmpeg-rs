@@ -8,6 +8,7 @@ pub(crate) mod decoder;
 mod directory;
 mod extension;
 mod helpers;
+pub(crate) use helpers::video_size;
 mod mov;
 mod output;
 mod queues;

@@ -138,7 +138,7 @@ unsafe extern "C" fn av_crc_init(dst: *mut u32, le: i32, bits: u32, poly: u32, s
     }
     0
 }
-fn table(id: usize) -> Option<&'static [u32; 1024]> {
+pub(crate) fn table(id: usize) -> Option<&'static [u32; 1024]> {
     static TABLES: [OnceLock<[u32; 1024]>; 8] = [const { OnceLock::new() }; 8];
     let &(le, bits, poly) = [
         (false, 8, 7),
@@ -161,7 +161,7 @@ fn table(id: usize) -> Option<&'static [u32; 1024]> {
 extern "C" fn av_crc_get_table(id: i32) -> *const u32 {
     table(id as usize).map_or(ptr::null(), |t| t.as_ptr())
 }
-fn crc(tab: &[u32], mut v: u32, src: &[u8]) -> u32 {
+pub(crate) fn crc(tab: &[u32], mut v: u32, src: &[u8]) -> u32 {
     for &b in src {
         v = tab[(b ^ (v as u8)) as usize] ^ v >> 8
     }
@@ -175,7 +175,7 @@ unsafe extern "C" fn av_crc(tab: *const u32, v: u32, p: *const u8, n: usize) -> 
     // SAFETY: 只读取两种表长都有的前 256 项。
     unsafe { crc(std::slice::from_raw_parts(tab, 256), v, bytes(p, n)) }
 }
-fn adler(v: u32, data: &[u8]) -> u32 {
+pub(crate) fn adler(v: u32, data: &[u8]) -> u32 {
     let (mut a, mut b) = (v & 65535, v >> 16);
     for chunk in data.chunks(5552) {
         for &x in chunk {
@@ -298,6 +298,34 @@ digests! {
     S384:sha2::Sha384,11,c"SHA384",48;S512:sha2::Sha512,12,c"SHA512",64;
 }
 const _: () = assert!(!std::mem::needs_drop::<State>());
+
+// 与 av_hash_* 共用算法与名称。封装器只持有 Rust 对象，不经由裸指针接口。
+#[derive(Clone)]
+pub(crate) struct DigestState(State);
+
+impl DigestState {
+    pub(crate) fn new(name: &str) -> Option<Self> {
+        let id = ALGS
+            .iter()
+            .position(|(n, _)| n.to_bytes().eq_ignore_ascii_case(name.as_bytes()))?;
+        Some(Self(State::new(id)))
+    }
+    pub(crate) fn name(&self) -> &'static str {
+        ALGS[self.0.id()].0.to_str().unwrap_or_default()
+    }
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.0.update(data)
+    }
+    pub(crate) fn hex(&self) -> String {
+        use std::fmt::Write;
+        let len = ALGS[self.0.id()].1;
+        let mut s = String::with_capacity(len * 2);
+        for b in &self.0.finish()[..len] {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+}
 fn allocate<T>(v: T) -> *mut T {
     let p = av_mallocz(size_of::<T>()).cast::<T>();
     // SAFETY: 分配器提供 64 字节对齐，状态不含额外的堆指针。

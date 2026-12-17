@@ -69,9 +69,14 @@ pub(super) fn normalize(name: &str, args: &str, (iw, ih): Size) -> Result<String
     match name {
         "null" if args.is_empty() => Ok(String::new()),
         "scale" => {
-            let [w, h, flags] = parameters(args, ["w", "h", "flags"], ["iw", "ih", "bilinear"])?;
-            if !matches!(flags, "bilinear" | "fast_bilinear") {
-                return Err("当前仅支持双线性缩放".into());
+            let [w, h, flags] = parameters(args, ["w", "h", "flags"], ["iw", "ih", "bicubic"])?;
+            if !flags.split('+').all(|s| {
+                matches!(
+                    s,
+                    "bilinear" | "fast_bilinear" | "bicubic" | "neighbor" | "bitexact"
+                )
+            }) {
+                return Err("当前仅支持双线性、双三次与最近邻缩放".into());
             }
             let mut w = eval(w, &vars)?;
             let mut h = eval(h, &vars)?;
@@ -119,5 +124,117 @@ pub(super) fn normalize(name: &str, args: &str, (iw, ih): Size) -> Result<String
         )),
         _ if args.is_empty() => Ok(name.to_owned()),
         _ => Err(format!("不支持的 {name} 参数 {args}").into()),
+    }
+}
+
+// 叠加位置支持负坐标，超出画面的部分由合成器裁掉。表达式在配置时编译，
+// 每帧只更新 t、n 等变量；enable 的帧号从 0 开始，overlay 位置的帧号从 1 开始。
+pub(super) struct Position {
+    x: crate::eval::Formula,
+    y: crate::eval::Formula,
+    enable: Option<crate::eval::Formula>,
+    vars: [f64; 14],
+    tb: f64,
+    count: u64,
+    fixed: Option<(i32, i32)>,
+}
+
+impl Position {
+    pub fn new(args: &str, (w, h): Size, (ow, oh): Size, tb: f64) -> Result<Self> {
+        let [x, y, enable, mode] =
+            parameters(args, ["x", "y", "enable", "eval"], ["0", "0", "", "frame"])?;
+        let parse = |s: &str, names: &[&str]| {
+            crate::eval::Formula::compile(&s.trim_matches('\'').replace("\\,", ","), names)
+                .map_err(|_| format!("无效的 overlay 参数 {s}"))
+        };
+        let names = [
+            "W",
+            "H",
+            "w",
+            "h",
+            "main_w",
+            "main_h",
+            "overlay_w",
+            "overlay_h",
+            "hsub",
+            "vsub",
+            "n",
+            "t",
+            "x",
+            "y",
+        ];
+        let mut position = Self {
+            x: parse(x, &names)?,
+            y: parse(y, &names)?,
+            enable: (!enable.is_empty())
+                .then(|| parse(enable, &["n", "t", "w", "h"]))
+                .transpose()?,
+            vars: [
+                w as f64,
+                h as f64,
+                ow as f64,
+                oh as f64,
+                w as f64,
+                h as f64,
+                ow as f64,
+                oh as f64,
+                2.,
+                2.,
+                0.,
+                f64::NAN,
+                0.,
+                0.,
+            ],
+            tb,
+            count: 0,
+            fixed: None,
+        };
+        match mode {
+            "init" => position.fixed = Some(position.eval()?),
+            "frame" => {}
+            _ => return Err("overlay 的 eval 只能是 init 或 frame".into()),
+        }
+        Ok(position)
+    }
+
+    fn eval(&mut self) -> Result<(i32, i32)> {
+        // 允许 x 引用 y，按原版的 x → y → x 顺序求值。
+        self.vars[12] = self
+            .x
+            .evaluate(&self.vars)
+            .map_err(|_| "overlay 横坐标运算无效")?;
+        self.vars[13] = self
+            .y
+            .evaluate(&self.vars)
+            .map_err(|_| "overlay 纵坐标运算无效")?;
+        self.vars[12] = self
+            .x
+            .evaluate(&self.vars)
+            .map_err(|_| "overlay 横坐标运算无效")?;
+        Ok((self.vars[12] as i32 & !1, self.vars[13] as i32 & !1))
+    }
+
+    pub fn skip(&mut self) {
+        self.count = self.count.saturating_add(1);
+    }
+
+    pub fn at(&mut self, pts: i64) -> Result<Option<(i32, i32)>> {
+        let t = pts as f64 * self.tb;
+        let n = self.count;
+        self.skip();
+        if let Some(enable) = &mut self.enable
+            && enable
+                .evaluate(&[n as f64, t, self.vars[0], self.vars[1]])
+                .map_err(|_| "overlay 启用条件运算无效")?
+                == 0.
+        {
+            return Ok(None);
+        }
+        self.vars[10] = self.count as f64;
+        self.vars[11] = t;
+        match self.fixed {
+            Some(p) => Ok(Some(p)),
+            None => self.eval().map(Some),
+        }
     }
 }

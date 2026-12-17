@@ -13,7 +13,9 @@ cargo build --release --locked --target "$target" -j "${JOBS:-2}"
 scripts/compat_linux.sh "$src" "$dist/lib"
 cp "$src/ffmpeg" "$src/ffprobe" "$dist/bin/"
 cp NOTICE COPYING.LGPLv2.1 README.md "$dist/"
-cp rust/{exports.txt,linux-exports.txt,missing-exports.txt,MAP.md,VALIDATION.md,ENDURANCE.md,unreferenced-client-symbols.txt} "$dist/rust/"
+cp src/aac-compat/LICENSE "$dist"/LICENSE.aac-compat
+cp src/aac-compat/NOTICE "$dist"/NOTICE.aac-compat
+cp rust/{exports.txt,linux-exports.txt,missing-exports.txt,MAP.md,FATE.md,fate-results.tsv,VALIDATION.md,ENDURANCE.md,unreferenced-client-symbols.txt} "$dist/rust/"
 cp scripts/{check_imports.sh,abi_coverage.py,check_elf_abi.py} "$dist/scripts/"
 for f in "$dist"/bin/* "$dist"/lib/libffmpeg_rs.so; do
     "${READELF:-readelf}" -d "$f" > "$src/$(basename "$f").dynamic"
@@ -21,7 +23,7 @@ for f in "$dist"/bin/* "$dist"/lib/libffmpeg_rs.so; do
         echo "检测到额外的动态库依赖 $f" >&2; exit 1
     fi
 done
-tar -czf "target/dist/linux/ffmpeg-rs-lib-linux-$arch.tar.gz" -C "$dist" lib COPYING.LGPLv2.1 NOTICE README.md rust scripts
-tar -czf "target/dist/linux/ffmpeg-rs-gnu-linux-$arch.tar.gz" -C "$dist" bin lib COPYING.LGPLv2.1 NOTICE README.md rust scripts
+tar -czf "target/dist/linux/ffmpeg-rs-lib-linux-$arch.tar.gz" -C "$dist" lib COPYING.LGPLv2.1 NOTICE NOTICE.aac-compat LICENSE.aac-compat README.md rust scripts
+tar -czf "target/dist/linux/ffmpeg-rs-gnu-linux-$arch.tar.gz" -C "$dist" bin lib COPYING.LGPLv2.1 NOTICE NOTICE.aac-compat LICENSE.aac-compat README.md rust scripts
 scripts/static_cli.sh "$arch"
 cp "target/ffmpeg-rs-linux-$arch.tar.gz" target/dist/linux/

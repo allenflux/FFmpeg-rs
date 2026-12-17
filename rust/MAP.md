@@ -1,5 +1,7 @@
 # FFmpeg 9.1.git 迁移记录
 
+[非硬件 FATE 实测](FATE.md)区分原生辅助程序、Rust CLI 和公开 API。已验证的目标及未覆盖部分可在[逐项报告](fate-results.tsv)中查询。
+
 基准为 FFmpeg 提交 `a969c0ca8ab42e99afa652baf1b724a241893a39` 的一份 64 位 Linux 构建。项目提供 Rust 编写的命令行程序和动态库兼容接口。构建媒体处理程序时无需链接原版 FFmpeg。原版源码、头文件、动态库与 C 客户端只用于离线核对。
 
 **基准的 1,140 个导出名称已全部覆盖。** 这个数字包括数据对象和 46 个以 `avpriv_` 开头的私有符号。它不衡量编解码器、滤镜、协议、结构字段或参数组合的覆盖率。尚未用上层服务的完整调用和生产素材验证直接替换。
@@ -31,7 +33,7 @@ scripts/check_imports.sh /path/to/client
 
 - [名称检查](../scripts/abi_coverage.py)比较两份仓库清单。它不打开共享库文件。
 - [ELF 检查](../scripts/check_elf_abi.py)先核对原版 `lib` 目录与选定基准，再检查兼容版 `lib` 目录。脚本通过 `readelf` 检查默认符号版本、类型、绑定、可见性、数据对象大小和七个库的别名。可用环境变量 `READELF` 指定工具。此检查不执行目标文件，也无法检验函数签名和公开结构的字段偏移。
-- [64 个 C 客户端](../scripts/check_abi.sh)覆盖读写、定位、帧、包、编解码、图滤镜、索引、侧数据、转换及工具函数。Linux 下传入第二个参数会先链接原版动态库，再用兼容库加载这些客户端。仅传头文件目录时直接链接兼容库。
+- [66 个 C 客户端](../scripts/check_abi.sh)覆盖读写、定位、帧、包、编解码、图滤镜、索引、侧数据、转换及工具函数。Linux 下传入第二个参数会先链接原版动态库，再用兼容库加载这些客户端。仅传头文件目录时直接链接兼容库。
 - [8 个原版示例](../scripts/check_examples.sh)包括 `avio_list_dir`、`avio_read_callback`、`demux_decode`、`decode_filter_video`、`show_metadata`、`remux`、`scale_video` 和 `resample_audio`。脚本检查示例运行和指定输出是否非空。可设置 `REFERENCE_FFMPEG` 另行解码重封装结果。
 - [客户端导入检查](../scripts/check_imports.sh)适用于拟接入的具体程序。通过后仍要用独立进程对照返回值、数据内容和生命周期。运行时动态查找的名称及插件依赖需要单独验证。
 
@@ -42,12 +44,21 @@ scripts/check_imports.sh /path/to/client
 | libavutil | [内存](../src/avutil.rs)、[字典](../src/dict.rs)、[时间码](../src/timecode.rs)、[表达式](../src/eval.rs)、[工具函数](../src/utility.rs) | 处理对齐、长度溢出、重分配失败、字典所有权、时间换算、元数据和部分选项。内存计数只覆盖经过对应分配器的对象 |
 | libavcodec | [帧与解码](../src/avformat/decoder.rs)、[音频](../src/avformat/decoder/audio.rs)、[H.264 编码](../src/avformat/decoder/encode.rs)、[码流过滤](../src/avformat/decoder/bsf.rs) | 支持部分音视频编解码、解析、侧数据和 H.264、HEVC、AAC 的常用码流转换。能查到编解码器描述不保证可打开编解码器。未启用的[平台后端](../src/avformat/decoder/platform.rs)保留空值或不支持的返回值 |
 | libavformat | [输入](../src/avformat.rs)、[封装](../src/avformat/output.rs)、[自定义 AVIO](../src/avformat/avio.rs)、[扩展接口](../src/avformat/extension.rs) | 包括节目、流组、章节、流选择、MP4 索引、探测和部分 SDP 生成。私有 TS 解析器支持 188 字节包、单包内的 PAT 和 PMT 及常用 PES，最多 64 路。私有 DV 解析限 DV25 的 PAL 和 NTSC，音频限 16 位双声道 |
-| libavfilter | [视频图](../src/filtergraph.rs)、[C 接口](../src/filtergraph/ffi.rs)、[音频帧](../src/filtergraph/ffi/frames/audio.rs)、[运行时命令](../src/filtergraph/ffi/commands.rs) | 视频图支持分支、叠放、拼图、几何变换、drawbox、eq 和 boxblur 等。命令行限一路主视频、可选静态图与一路输出。C 音频图限线性链，支持交错或平面采样和音量调整。并非所有滤镜都支持运行时改参 |
-| libavdevice | [注册与控制](../src/avformat/extension/device.rs)、[私有注册表测试](../tests/private_device.c) | Linux 可枚举 ALSA 与视频设备节点，设备列表和双向消息可调用已注册后端。测试使用回调，不打开硬件。未内置采集和播放驱动，未实现多流未编码帧交织。私有测试需要原工程配置头，在预链接双跑中额外执行，不计入 64 个常规客户端 |
+| libavfilter | [视频图](../src/filtergraph.rs)、[C 接口](../src/filtergraph/ffi.rs)、[音频帧](../src/filtergraph/ffi/frames/audio.rs)、[运行时命令](../src/filtergraph/ffi/commands.rs) | 视频图支持分支、叠放、拼图、几何变换、drawbox、eq 和 boxblur 等。命令行可将两路视频按时间戳汇合一次，保留单路输出。C 音频图支持交错或平面采样以及裁剪、变更时基、分帧和异步重采样的线性链。并非所有滤镜都支持运行时改参 |
+| libavdevice | [注册与控制](../src/avformat/extension/device.rs)、[私有注册表测试](../tests/private_device.c) | Linux 可枚举 ALSA 与视频设备节点，设备列表和双向消息可调用已注册后端。测试使用回调，不打开硬件。未内置采集和播放驱动，未实现多流未编码帧交织。私有测试需要原工程配置头，在预链接双跑中额外执行，不计入 66 个常规客户端 |
 | libswresample | [重采样](../src/convert/resample.rs)、[声道矩阵](../src/convert/resample/matrix.rs)、[音频 FIFO](../src/audio_fifo.rs) | 支持常用整数与浮点、交错与平面格式、声道重混、延迟查询和排空。原版 `resample_audio` 示例的输出已逐字节对照。特殊声道布局和其他参数组合仍须测试 |
 | libswscale | [图像描述](../src/convert/image.rs)、[缩放与颜色转换](../src/convert/scale.rs)、[颜色空间](../src/convert/csp.rs) | 以常用 8 位软件像素格式为主，支持整帧和部分分片调用。像素格式有描述符不保证支持该格式的任意缩放、位深和色彩组合 |
 
 使用原提交的 64 位头文件。同一上下文需串行使用。对象应由同一实现分配、引用和释放。传入的缓冲区大小、平面步长及回调生命周期由调用者保证。兼容 `FILE *` 的 `av_hex_dump` 与 `av_pkt_dump2` 使用系统运行时的 `fwrite`。
+
+## 新增的可观察行为
+
+- [灰度转换](../src/convert/scale/gray.rs)在滤镜图与 sws_scale_frame 间共用色度重建和舍入逻辑。自动与标量分派均对照原版。
+- [双路视频](../src/filtergraph/dual.rs)在两路汇合前分别执行 select、setpts 和几何变换。overlay 可选择重复末帧、结束或让主画面通过。拼接支持按较短输入结束。
+- [VP9](../src/video/vp9.rs)校验每个子帧的尺寸。原始位深限不经变换的裸视频或校验输出。输入 trim 限单路 VP9 的 PTS 边界和预卷，超级帧拆并用于流复制。
+- [音频滤镜](../src/filtergraph/ffi/frames/audio/graph.rs)复用 C 入口的图实现。单输入、单输出、最多 8 声道。64 帧的队列已满且无法满足固定采样数读取时，返回 ENOMEM 并保留数据，允许缩小读取请求。暂不支持 amix。
+- [FLAC](../src/avformat/decoder/audio/flac.rs)按帧编码交错 S16，常量或原样子帧。STREAMINFO 的总采样数与 MD5 未回填。解码无 STREAMINFO 的独立帧需要头内提供位深，当前限 8、12、16 位。另补充 [AMR](../src/avformat/decoder/parser/amr.rs)、[VC-1](../src/avformat/decoder/parser/vc1.rs) 解析和 [HEVC](../src/avformat/decoder/bsf/hevc.rs) 参数集排序与去重。
+- [裸输入](../src/media/raw.rs)按显式参数分包，拒绝残缺的末帧。[校验输出](../src/media/checksum.rs)只保留每轨状态。AAC 在 AArch64 上使用[本地纯 Rust 解码子包](../src/aac-compat/NOTICE)，其余架构沿用上游实现。
 
 ## 命令行与媒体样本
 
@@ -72,7 +83,8 @@ scripts/check_imports.sh /path/to/client
 |---|---|---|
 | [数值函数 gate](../scripts/verify_migration.sh) | 1,160/1,160 | [7 个函数](avutil/src/port.rs)包括 `av_size_mult`、`av_gcd`、`av_rescale_rnd`、`av_rescale`、`av_compare_mod`、`av_log2` 和 `av_log2_16bit` |
 | [时间码 gate](../scripts/verify_timecode.sh) | 154/154 | [NTSC 丢帧校正](timecode/src/port.rs)仅覆盖 `av_timecode_adjust_ntsc_framenum2` |
-| [C 客户端回放](../scripts/verify_abi_migration.sh) | 62 组 | 使用同一份客户端源码分别链接原版与 Rust 版，比较进程退出状态和录制输出。跨调用的裸指针状态由客户端转换为可观察结果 |
+| [C 客户端回放](../scripts/verify_abi_migration.sh) | 64 组 | 使用同一份客户端源码分别链接原版与 Rust 版，比较进程退出状态和录制输出。跨调用的裸指针状态由客户端转换为可观察结果 |
+| [校验输出](../scripts/verify_checksums.py) | 22 组 | 单轨和双轨、图像裁剪、摘要算法及版本，录制成功后再分别回放 |
 | [命令行回放](playback) | 6 条 | 4 条 ffprobe 和 2 条 ffmpeg 命令 |
 
 函数级检查执行 bridge、record、build、diff、bench、shadow 和 gate。生成的对照代码仅在构建目录中使用。其余模块没有通过整套 FFmpeg 的逐函数 gate 或 FATE 验收。以下命令需要 rust-anything、原版源码和安装前缀。最后一项使用本项目 `target/release` 中的动态库。
@@ -94,7 +106,7 @@ RTX 5090 上使用独立测试构建，4 路并发完成 3,535 次 [CUDA 设备]
 
 ## 本轮行为核验
 
-- [预链接程序](../tests/prelinked.py)检查 Linux 动态库解析路径、退出码、标准输出和错误输出，仅将日志前缀中的地址归一化。加上设备注册用例后共 63 组，直接引用 1,128 个名称。见[未直接引用的名称](unreferenced-client-symbols.txt)。
+- [预链接程序](../tests/prelinked.py)检查 Linux 动态库解析路径、退出码、标准输出和错误输出，仅将日志前缀中的地址归一化。加上设备注册用例后共 65 组，直接引用 1,128 个名称。见[未直接引用的名称](unreferenced-client-symbols.txt)。
 - [媒体回放](../tests/media_behavior.py)包含 15 组 215 个场景，另有 30 组 PCM 数值对照。覆盖复制剪切、音轨提取、输出帧数限制、AAC 首尾、DASH 分段及索引。
 - [解码](../tests/abi_decode_behavior.c)、[定位](../tests/abi_seek_behavior.c)、[自定义 IO](../tests/abi_io_behavior.c)和[资源释放](../tests/abi_ownership.c)核对实际数据及调用状态。
 - [像素描述及布局](../tests/abi_pixels.c)覆盖 270 个条目，表由[离线脚本](../scripts/pixel_table.py)生成。描述符可用并不意味着可以在该格式上执行任意滤镜。

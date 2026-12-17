@@ -13,9 +13,11 @@ mkdir -p target/dist/{lib,bin}
 cp target/release/{ffmpeg,ffprobe} target/dist/bin/
 cp "target/release/libffmpeg_rs.$suffix" target/dist/lib/
 cp COPYING.LGPLv2.1 NOTICE README.md target/dist/
+cp src/aac-compat/LICENSE target/dist/LICENSE.aac-compat
+cp src/aac-compat/NOTICE target/dist/NOTICE.aac-compat
 mkdir -p target/dist/rust target/dist/scripts
 cp scripts/abi_coverage.py scripts/check_elf_abi.py scripts/check_imports.sh target/dist/scripts/
-cp rust/MAP.md rust/VALIDATION.md rust/ENDURANCE.md rust/unreferenced-client-symbols.txt rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
+cp rust/MAP.md rust/FATE.md rust/fate-results.tsv rust/VALIDATION.md rust/ENDURANCE.md rust/unreferenced-client-symbols.txt rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
 for name in avcodec avformat avutil avdevice avfilter swscale swresample; do
     ln -sf "libffmpeg_rs.$suffix" "target/dist/lib/lib$name.$suffix"
 done
@@ -23,5 +25,5 @@ if [[ "$suffix" = so ]]; then
     scripts/compat_linux.sh
     mkdir -p target/dist/linux
     tar -czf "target/dist/linux/ffmpeg-rs-lib-linux-$(uname -m).tar.gz" \
-        -C target/dist lib COPYING.LGPLv2.1 NOTICE README.md rust scripts
+        -C target/dist lib COPYING.LGPLv2.1 NOTICE NOTICE.aac-compat LICENSE.aac-compat README.md rust scripts
 fi

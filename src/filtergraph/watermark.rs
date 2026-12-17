@@ -85,24 +85,44 @@ pub(super) fn rgb_to_yuv(pixel: &[u8], full: bool) -> [u32; 3] {
 pub(super) fn composite(
     mut base: VideoFrame,
     over: &VideoFrame,
-    x: u32,
-    y: u32,
+    x: i32,
+    y: i32,
     range: ColorRange,
 ) -> Result<VideoFrame> {
-    if over.format != PixelFormat::Rgba {
-        return Ok(rff_filter::overlay(base, over, x, y)?);
+    if over.format != PixelFormat::Rgba && x >= 0 && y >= 0 {
+        return Ok(rff_filter::overlay(base, over, x as u32, y as u32)?);
     }
     if base.format != PixelFormat::Yuv420p {
-        return Err("RGBA 叠加需要 YUV420P 主视频".into());
+        return Err("RGBA 或负坐标叠加需要 YUV420P 主视频".into());
     }
-    let (src, stride) = rgba(over)?;
-    let (x, y) = ((x & !1) as usize, (y & !1) as usize);
+    let (x, y) = (x & !1, y & !1);
+    let (sx, sy) = (
+        x.saturating_neg().max(0) as usize,
+        y.saturating_neg().max(0) as usize,
+    );
+    let (x, y) = (x.max(0) as usize, y.max(0) as usize);
     let width = (base.width as usize)
         .saturating_sub(x)
-        .min(over.width as usize);
+        .min((over.width as usize).saturating_sub(sx));
     let height = (base.height as usize)
         .saturating_sub(y)
-        .min(over.height as usize);
+        .min((over.height as usize).saturating_sub(sy));
+    if width == 0 || height == 0 {
+        return Ok(base);
+    }
+    if over.format == PixelFormat::Yuv420p {
+        for i in 0..3 {
+            let div = if i == 0 { 1 } else { 2 };
+            let w = width.div_ceil(div);
+            for row in 0..height.div_ceil(div) {
+                let from = (sy / div + row) * over.strides[i] + sx / div;
+                let to = (y / div + row) * base.strides[i] + x / div;
+                base.planes[i][to..to + w].copy_from_slice(&over.planes[i][from..from + w]);
+            }
+        }
+        return Ok(base);
+    }
+    let (src, stride) = rgba(over)?;
     // 色度平面每 2×2 像素取一次加权平均，水印边界之外按完全透明处理。
     for row in (0..height).step_by(2) {
         for col in (0..width).step_by(2) {
@@ -110,7 +130,7 @@ pub(super) fn composite(
             let mut coverage = 0;
             for j in row..(row + 2).min(height) {
                 for i in col..(col + 2).min(width) {
-                    let pos = j * stride + 4 * i;
+                    let pos = (sy + j) * stride + 4 * (sx + i);
                     let alpha = src[pos + 3] as u32;
                     if alpha == 0 {
                         continue;

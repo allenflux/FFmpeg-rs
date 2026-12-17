@@ -2,7 +2,9 @@
 
 **当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
 
-**固定 Linux 基准的同名导出已达 1,140/1,140。** 两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 64 个 C ABI 客户端和 8 个原版示例的运行检查，其中 62 组客户端做了 rust-anything 录制回放。Linux ARM64 加入私有设备测试后，63 组程序先链接原版，再切换到 Rust 库运行，直接引用 1,128 个不同名称。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
+[非硬件 FATE 对照](rust/FATE.md)已纳入 6,891 项。原版全部通过，Rust 版仍有大量失败和未覆盖项。[逐项结果](rust/fate-results.tsv)区分了 Rust 命令行、链接 Rust 动态库的上游 API 程序和原生辅助程序。
+
+**固定 Linux 基准的同名导出已达 1,140/1,140。** 两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 66 个 C ABI 客户端和 8 个原版示例的运行检查，其中 64 组客户端做了 rust-anything 录制回放。Linux ARM64 加入私有设备测试后，65 组程序先链接原版，再切换到 Rust 库运行，直接引用 1,128 个不同名称。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
 
 **请勿覆盖系统动态库或将兼容库路径写入全局加载器配置。** 先按[移植清单](rust/MAP.md)核对业务需要的编解码器、设备和参数，再对照[验证结果和已知差异](rust/VALIDATION.md)在隔离进程里回放实际调用。
 
@@ -32,13 +34,14 @@ target/release/ffmpeg -y -i tests/fixtures/av.mp4 -t 1 -c:v vp9 -c:a libopus tar
 
 | 功能 | 当前可试用范围 | 重要边界 |
 |---|---|---|
-| 视频 | H.264、HEVC 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 限 AVIF 静态图 |
+| 视频 | H.264、HEVC、VP9 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 限 AVIF 静态图 |
 | 音频 | AAC-LC、MP3、PCM、FLAC、Opus、Vorbis，采样率与部分声道转换 | 各编码器的声道与采样率限制不同。WebM 和 MKV 的 Opus 编码按 48 kHz、单声道或立体声处理 |
 | 剪切与混流 | `-ss`、`-t`、`-to`、`-map`、双输入混流、`-shortest`、同参数本地 concat、多输出 | 复制受关键帧和音频包边界限制。精确裁剪建议重编码。多输出逐个重读本地文件并独立发布 |
-| 滤镜 | split、overlay 静态图水印、hstack、vstack、xstack、drawbox、eq、boxblur、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、aresample 等 | 命令行视频图接受一路主视频和可选静态图，只输出一路。C 音频图支持 abuffer、anull、volume 和 abuffersink。表达式与运行时命令有限，未支持 drawtext、字幕烧录或任意多路视频合成 |
+| 滤镜 | split、overlay 静态图与动态视频、hstack、vstack、xstack、drawbox、eq、boxblur、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、asetpts、asettb、asetnsamples、aformat、aresample 等 | 命令行支持两路视频一次汇合，单路视频输出。C 音频图限单输入单输出链，最多 8 声道。表达式与运行时命令有限，未支持 drawtext、字幕烧录或任意多路视频合成 |
 | 容器 | MP4/MOV、MKV/WebM、TS、FLV、AVI、WAV、Ogg、MP3、FLAC、裸 ADTS、图片、SRT/WebVTT 文本、null | FLV 限 H.264/AAC。AVI 音频限 pcm_s16le。HLS 与静态 DASH 输出仍在试验，DASH 限 H.264 和 AAC |
 | 输入输出 | 本地文件、stdin、部分标准输出、HTTP(S) 下载、TS 点播列表、受限 UDP 输入和 UDP/TS、RTMP/FLV 输出 | 网络默认关闭。流输入有落盘上限，需要结束才能开始处理。未实现持续直播、RTSP、SRT 传输和通用 DASH 输入 |
 | 设备 | Linux 设备节点枚举、设备列表与已注册后端的控制回调 | 未内置摄像头采集和音频播放驱动，未支持多路未编码帧交织写入 |
+| 校验 | framecrc、framehash、framemd5、streamhash、hash、md5、crc | 逐包或逐流计算，编码参数、时间基和封装选项仅支持部分组合 |
 | 探测 | 时长、流、包、帧、区间、计数、章节、TS 节目和部分旋转/HDR 字段 | 支持 default、JSON、CSV 和 compact 的子集。长 TS 时长按首尾估算，时间戳不连续时可能不准 |
 
 ### DASH 和 WebM 的已知差异
@@ -54,6 +57,18 @@ WebM 和 MKV 的 Opus 编码会写入起始延迟并排空末端音频。1 秒 V
 ## HTTPS 依赖
 
 `rff-io 0.9.9` 依赖旧系列的 TLS 提供方。[本地兼容层](src/tls-provider/lib.rs)只重新导出 `rustls-rustcrypto 0.1.0-pre.0` 的 `provider()`。这是预发布版本，使用 `rsa 0.10.0` 和 `rustls-webpki 0.103.17`。根证书与服务器名称仍由原来的客户端配置验证。构建时保留仓库根目录的 Cargo 补丁及锁文件。[本地 HTTPS 回归](tests/tls_client.py)需要支持 TLS 1.3 的 Python 和 OpenSSL 命令，仅在回环地址监听。作为其他 Rust 工作区的路径依赖时，最外层工作区需采用相同的 Cargo 补丁，核对最终依赖树。
+
+### 双视频叠加和逐帧验证
+
+以下命令可以直接使用仓库中的短片。第二路缩放后在 0.5 到 1.5 秒间移动。替换第二个输入即可使用其他视频。
+
+```sh
+target/release/ffmpeg -v error -i tests/fixtures/av.mp4 -i tests/fixtures/av.mp4 \
+  -filter_complex "[1:v]scale=64:32[fg];[0:v][fg]overlay=x='t*10-6':y='H-h':enable='between(t,0.5,1.5)'[v]" \
+  -map '[v]' -an -c:v rawvideo -f framecrc -
+```
+
+`lavfi` 输入目前支持单路 `sine`。没有指定源时长时要给出输出时长、音频帧数或可结束的 `atrim`。对这类无限源，最多读取一天或一百万个输入包，先触及上限时若仍未结束会报错。服务端建议始终设置源时长和作业超时。
 
 ## 服务器限额
 
@@ -133,9 +148,11 @@ python3 tests/probe_compare.py --reference /path/to/original/ffprobe --candidate
 python3 tests/stability.py --reference-probe /path/to/original/ffprobe --generator /path/to/reference/ffmpeg
 python3 tests/tls_client.py --probe target/release/ffprobe
 python3 tests/media_behavior.py --baseline /path/to/original --bin-dir target/release --rust-anything
+python3 tests/gray_compare.py --reference /path/to/original --lib target/release
+python3 scripts/verify_checksums.py --reference /path/to/original/bin/ffmpeg
 python3 tests/containers.py --reference /path/to/reference/ffmpeg --probe /path/to/reference/ffprobe
 ```
 
-rust-anything 已完成 7 个数值函数的 1,160/1,160 条 gate 对照和 NTSC 时间码调整函数的 154/154 条 gate 对照。另有 62 组 C 客户端及 15 组媒体场景的进程级回放。复测命令与边界见[迁移记录](rust/MAP.md)。
+rust-anything 已完成 7 个数值函数的 1,160/1,160 条 gate 对照和 NTSC 时间码调整函数的 154/154 条 gate 对照。另有 64 组 C 客户端、22 组校验输出及 15 组媒体场景的进程级回放。复测命令与边界见[迁移记录](rust/MAP.md)。
 
 [并发压测记录](rust/ENDURANCE.md)列出每个构建的任务数、耗时分位数、内存峰值及 OOM 计数。具体通过项和未验证项见 [VALIDATION.md](rust/VALIDATION.md)。代码按 [LGPL 2.1 或更新版](COPYING.LGPLv2.1) 提供，依赖和来源见 [NOTICE](NOTICE) 与 Cargo.lock。

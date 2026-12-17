@@ -335,3 +335,42 @@ impl Segments {
         Ok(())
     }
 }
+
+// 管道不能回填 RIFF 长度。用未知长度标记逐包发送，不在内存中积累整个 WAV。
+pub(super) fn wave_pipe(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_core::Result<()> {
+    let mask: u32 = match s.channels {
+        1 => 4,
+        2 => 3,
+        3 => 11,
+        4 => 0x107,
+        5 => 0x37,
+        6 => 0x3f,
+        7 => 0x70f,
+        8 => 0x63f,
+        _ => return Err(Error::unsupported("WAV 管道需要 1 到 8 声道")),
+    };
+    let ext = s.sample_rate > 48000 || s.channels > 2;
+    let align = 2 * s.channels;
+    let bytes = s
+        .sample_rate
+        .checked_mul(u32::from(align))
+        .ok_or_else(|| Error::invalid("WAV 字节率过大"))?;
+    w.write_all(b"RIFF\xff\xff\xff\xffWAVEfmt ")?;
+    w.write_all(&(if ext { 40_u32 } else { 16 }).to_le_bytes())?;
+    w.write_all(&(if ext { 0xfffe_u16 } else { 1 }).to_le_bytes())?;
+    w.write_all(&s.channels.to_le_bytes())?;
+    w.write_all(&s.sample_rate.to_le_bytes())?;
+    w.write_all(&bytes.to_le_bytes())?;
+    w.write_all(&align.to_le_bytes())?;
+    w.write_all(&16_u16.to_le_bytes())?;
+    if ext {
+        w.write_all(&[22, 0, 16, 0])?;
+        w.write_all(&mask.to_le_bytes())?;
+        w.write_all(&[1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113])?;
+    }
+    if !exact {
+        w.write_all(b"LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.21.102\0")?;
+    }
+    w.write_all(b"data\xff\xff\xff\xff")?;
+    Ok(())
+}

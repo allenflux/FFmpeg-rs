@@ -13,9 +13,9 @@ mod display;
 pub(crate) mod image;
 pub(crate) mod layout;
 mod resample;
-pub(crate) use resample::{AudioResampler, audio_matrix};
+pub(crate) use resample::{AudioResampler, FilterResampler, ResampleOptions, audio_matrix};
 pub(crate) mod sample;
-mod scale;
+pub(crate) mod scale;
 mod vector;
 
 pub(crate) fn scale_format(fmt: i32) -> bool {

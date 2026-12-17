@@ -1,7 +1,7 @@
 use super::*;
 pub(super) mod audio;
 mod budget;
-mod gray;
+use crate::convert::scale::gray;
 use budget::Reservation;
 pub(super) struct OwnedFrame {
     pub(super) ptr: *mut AvFrame,
@@ -134,53 +134,64 @@ unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible
         }
         g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
         let output = OwnedFrame::queued(bytes, input)?;
-        let Some(video) = pipeline.apply(input.to_video()?).map_err(|_| EINVAL)? else {
-            g.failed = 0;
-            if flags & 8 == 0 && !input.buf[0].is_null() {
-                av_frame_unref(frame)
-            }
-            return Ok(());
-        };
-        let pts = video.pts.unwrap_or(i64::MIN);
-        let f = output.ptr.as_mut().ok_or(ENOMEM)?;
         let link = &*(*g.sink).incoming[0];
+        let f = output.ptr.as_mut().ok_or(ENOMEM)?;
+        let limited = if input.color_range != 0 {
+            input.color_range == 1
+        } else {
+            src.color_range != 2
+        };
         if link.format == 8 {
             f.width = w as i32;
             f.height = h as i32;
             f.format = 8;
-            let ret = crate::avformat::decoder::av_frame_get_buffer(output.ptr, 0);
+            let ret = crate::avformat::decoder::av_frame_get_buffer(f, 0);
             if ret < 0 {
                 return Err(ret);
             }
-            let f = &mut *output.ptr;
-            let limited = if input.color_range != 0 {
-                input.color_range == 1
-            } else {
-                src.color_range != 2
-            };
-            // 仅对 YUV420P 源直连灰度接收端模拟自动转换。显式滤镜图的
-            // 颜色矩阵可能已经变化，不能把最初的矩阵再次套到滤镜输出上。
-            let convert = if src.format == 0 && g.contexts.len() == 2 {
-                let space = if input.colorspace == 2 {
-                    src.colorspace
-                } else {
-                    input.colorspace
-                };
-                gray::Gray::new(space, limited, w, h)
-            } else {
-                gray::Gray::Luma { limited }
-            };
-            for y in 0..h as usize {
-                // SAFETY: av_frame_get_buffer 已为每行分配至少 width 字节。
-                let dst = std::slice::from_raw_parts_mut(
-                    f.data[0].add(y * f.linesize[0] as usize),
-                    w as usize,
-                );
-                convert.row(&video, y, dst)?;
-            }
-        } else {
-            f.fill(video)?
         }
+        let pts = if link.format == 8 && src.format == 0 && g.contexts.len() == 2 {
+            // 直连时只需要一次转换，不复制输入到额外的 YUV 帧。颜色属性按帧优先。
+            let space = if input.colorspace == 2 {
+                src.colorspace
+            } else {
+                input.colorspace
+            };
+            let location = if input.chroma_location == 0 {
+                src.chroma_location
+            } else {
+                input.chroma_location
+            };
+            gray::convert(input, f, space, limited, location)?;
+            input.pts
+        } else {
+            let Some(video) = pipeline.apply(input.to_video()?).map_err(|_| EINVAL)? else {
+                g.failed = 0;
+                if flags & 8 == 0 && !input.buf[0].is_null() {
+                    av_frame_unref(frame)
+                }
+                return Ok(());
+            };
+            let pts = video.pts.unwrap_or(i64::MIN);
+            if link.format == 8 {
+                // 显式滤镜图的颜色矩阵可能已变化。不将源矩阵再次套到滤镜输出上。
+                let stride = *video.strides.first().ok_or(EINVAL)?;
+                let plane = video.planes.first().ok_or(EINVAL)?;
+                for y in 0..h as usize {
+                    let start = y.checked_mul(stride).ok_or(EINVAL)?;
+                    let end = start.checked_add(w as usize).ok_or(EINVAL)?;
+                    let row = plane.get(start..end).ok_or(EINVAL)?;
+                    let dst = std::slice::from_raw_parts_mut(
+                        f.data[0].add(y * f.linesize[0] as usize),
+                        w as usize,
+                    );
+                    gray::expand_luma(row, dst, limited);
+                }
+            } else {
+                f.fill(video)?
+            }
+            pts
+        };
         let code = crate::avformat::decoder::av_frame_copy_props(output.ptr, frame);
         if code < 0 {
             return Err(code);

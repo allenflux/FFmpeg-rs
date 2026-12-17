@@ -4,6 +4,8 @@ use crate::{limits, media::Result, options::Job};
 use rff_codec::{CodecParams, CodecRegistry, Decoder, Encoder};
 use rff_core::{CodecId, Error, Frame, Packet, PixelFormat, Rational};
 use rff_format::Stream;
+mod dual;
+pub(crate) mod vp9;
 
 pub(crate) fn register_images(registry: &mut CodecRegistry) {
     rff_codec_png::register(registry);
@@ -30,6 +32,12 @@ pub struct Video {
     // VP9 后端只接收像素，输出顺序号，不能直接当作容器时间戳。
     vp9_pts: Option<std::collections::VecDeque<i64>>,
     filters: Pipeline,
+    dual: Option<Box<dual::Dual>>,
+    pub pending: bool,
+    raw_vp9: Option<vp9::Raw>,
+    vp9_guard: Option<vp9::Guard>,
+    trim: Option<vp9::Trim>,
+    fps_pending: Option<rff_core::VideoFrame>,
     tb: Rational,
     input_tb: Rational,
     fps: Option<(i32, i32)>,
@@ -61,41 +69,75 @@ fn validate_h264(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn open_decoder(input: &Stream, job: &Job, registry: &CodecRegistry) -> Result<Box<dyn Decoder>> {
+    check_size((input.width, input.height))?;
+    let h264 = input.codec_id == CodecId::H264;
+    let hevc = input.codec_id == CodecId::Hevc;
+    if hevc && !input.extradata.is_empty() {
+        if input.extradata[0] == 1 {
+            let cfg = rff_format::hvc::parse_hvcc(&input.extradata).ok_or("HEVC 配置无效")?;
+            crate::avformat::decoder::check_hevc(&cfg.headers_annexb)
+                .map_err(|_| "HEVC 参数超出限制")?;
+        } else {
+            crate::avformat::decoder::check_hevc(&input.extradata)
+                .map_err(|_| "HEVC 参数超出限制")?;
+        }
+    }
+    if h264 && !input.extradata.is_empty() {
+        if input.extradata[0] == 1 {
+            let avcc = rff_format::avc::parse_avcc(&input.extradata).ok_or("无效 avcC 数据")?;
+            if !avcc.headers_annexb.is_empty() {
+                validate_h264(&avcc.headers_annexb)?;
+            }
+        } else {
+            validate_h264(&input.extradata)?;
+        }
+    }
+    let device = job.hw_device.as_deref().unwrap_or("0").parse::<u16>()? as i32;
+    let mut decoder = match job.hwaccel.as_deref() {
+        Some("cuda" | "nvdec" | "cuvid") => crate::gpu::decoder(input.codec_id, device)?,
+        Some("auto") => crate::gpu::decoder(input.codec_id, device)
+            .or_else(|_| registry.find_decoder(input.codec_id))?,
+        None | Some("none") => registry.find_decoder(input.codec_id)?,
+        Some(other) => return Err(format!("不支持硬件解码方式 {other}").into()),
+    };
+    decoder.configure(&CodecParams {
+        codec_id: input.codec_id,
+        width: input.width,
+        height: input.height,
+        pixel_format: input.pixel_format,
+        extradata: input.extradata.clone(),
+        ..Default::default()
+    })?;
+    Ok(decoder)
+}
+
+fn validate_packet(h264: bool, hevc: bool, p: &Packet) -> Result<()> {
+    if p.data.len() > limits::memory_bytes() / 8 {
+        return Err("视频单包超过内存预算".into());
+    }
+    if h264 {
+        validate_h264(&p.data)?;
+    }
+    if hevc {
+        crate::avformat::decoder::check_hevc(&p.data).map_err(|_| "HEVC 参数超出限制")?;
+    }
+    Ok(())
+}
+
 impl Video {
-    pub fn new(input: &Stream, index: usize, codec: CodecId, job: &Job) -> Result<(Self, Stream)> {
-        check_size((input.width, input.height))?;
-        let h264 = input.codec_id == CodecId::H264;
-        let hevc = input.codec_id == CodecId::Hevc;
-        if hevc && !input.extradata.is_empty() {
-            if input.extradata[0] == 1 {
-                let cfg = rff_format::hvc::parse_hvcc(&input.extradata).ok_or("HEVC 配置无效")?;
-                crate::avformat::decoder::check_hevc(&cfg.headers_annexb)
-                    .map_err(|_| "HEVC 参数超出限制")?;
-            } else {
-                crate::avformat::decoder::check_hevc(&input.extradata)
-                    .map_err(|_| "HEVC 参数超出限制")?;
-            }
-        }
-        if h264 && !input.extradata.is_empty() {
-            if input.extradata[0] == 1 {
-                let avcc = rff_format::avc::parse_avcc(&input.extradata).ok_or("无效 avcC 数据")?;
-                if !avcc.headers_annexb.is_empty() {
-                    validate_h264(&avcc.headers_annexb)?;
-                }
-            } else {
-                validate_h264(&input.extradata)?;
-            }
-        }
+    pub fn new(
+        input: &Stream,
+        index: usize,
+        codec: CodecId,
+        job: &Job,
+        raw: bool,
+    ) -> Result<(Self, Stream)> {
+        let raw_vp9 = vp9::Raw::new(input, codec, job, raw)?;
         let mut registry = CodecRegistry::new();
         register(&mut registry);
+        let decoder = open_decoder(input, job, &registry)?;
         let device = job.hw_device.as_deref().unwrap_or("0").parse::<u16>()? as i32;
-        let mut decoder = match job.hwaccel.as_deref() {
-            Some("cuda" | "nvdec" | "cuvid") => crate::gpu::decoder(input.codec_id, device)?,
-            Some("auto") => crate::gpu::decoder(input.codec_id, device)
-                .or_else(|_| registry.find_decoder(input.codec_id))?,
-            None | Some("none") => registry.find_decoder(input.codec_id)?,
-            Some(other) => return Err(format!("不支持硬件解码方式 {other}").into()),
-        };
         let mut encoder = if matches!(job.video.as_deref(), Some("h264_nvenc" | "hevc_nvenc")) {
             let fps = job
                 .fps
@@ -111,50 +153,62 @@ impl Video {
         } else {
             registry.find_encoder(codec)?
         };
-        decoder.configure(&CodecParams {
-            codec_id: input.codec_id,
-            width: input.width,
-            height: input.height,
-            pixel_format: input.pixel_format,
-            extradata: input.extradata.clone(),
-            ..Default::default()
-        })?;
         encoder.configure(&job.vopts)?;
         encoder.set_color_range(input.color_range);
+        let resize;
+        let spec = if let Some(flags) = &job.sws_flags {
+            if job.complex.is_some()
+                || !job.video_filter.starts_with("scale=")
+                || job.video_filter.contains([',', ';'])
+                || job.video_filter.contains("flags=")
+                || !flags
+                    .split('+')
+                    .all(|v| matches!(v, "bitexact" | "bicubic" | "bilinear" | "neighbor"))
+            {
+                return Err("-sws_flags 只支持单个 scale 的缩放选项".into());
+            }
+            resize = format!("{}:flags={flags}", job.video_filter);
+            &resize
+        } else if job.video_filter.is_empty() {
+            "null"
+        } else {
+            &job.video_filter
+        };
         let simple;
         let graph = if let Some(graph) = &job.complex {
             graph
         } else {
-            simple = Graph::parse(
-                if job.video_filter.is_empty() {
-                    "null"
-                } else {
-                    &job.video_filter
-                },
-                "0:v",
-            )?;
+            simple = Graph::parse(spec, "0:v")?;
             &simple
         };
-        let overlay = if graph.image {
-            let path = job
-                .extra_input
-                .as_deref()
-                .ok_or("滤镜图引用了缺失的第二个输入")?;
-            Some(crate::media::load_overlay(path)?)
+        let (dual, filters, tb, aspect) = if graph.image {
+            let (dual, filters) = dual::Dual::open(input, graph, job, &registry, codec)?;
+            let (tb, aspect) = (dual.output_tb, dual.aspect);
+            (Some(Box::new(dual)), filters, tb, aspect)
         } else {
-            None
+            let filters = Pipeline::compile(
+                graph,
+                (input.width, input.height),
+                input.pixel_format.unwrap_or(PixelFormat::Yuv420p),
+                input,
+                true,
+                None,
+                input.time_base.as_f64(),
+            )?;
+            let aspect = filters.aspect(
+                graph,
+                input.pixel_aspect.or_else(|| {
+                    input
+                        .codec_string
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("V_"))
+                        .then_some((1, 1))
+                }),
+            );
+            (None, filters, input.time_base, aspect)
         };
-        let filters = Pipeline::compile(
-            graph,
-            (input.width, input.height),
-            input.pixel_format.unwrap_or(PixelFormat::Yuv420p),
-            input.color_range,
-            true,
-            overlay,
-            input.time_base.as_f64(),
-        )?;
         let (w, h) = filters.size;
-        if (w | h) & 1 != 0 {
+        if raw_vp9.is_none() && (w | h) & 1 != 0 {
             return Err("yuv420p 输出宽高必须为偶数".into());
         }
         let mut output = Stream::new(index, codec);
@@ -174,7 +228,14 @@ impl Video {
         output.color_range = input.color_range;
         output.color = input.color;
         output.display_matrix = input.display_matrix;
-        let tb = input.time_base;
+        // Matroska 未指定 DisplayWidth/Height 时默认等于像素尺寸。
+        output.pixel_aspect = aspect.or_else(|| {
+            input
+                .codec_string
+                .as_deref()
+                .is_some_and(|name| name.starts_with("V_"))
+                .then_some((1, 1))
+        });
         output.time_base = match job.fps {
             Some((n, d)) if codec == CodecId::RawVideo => Rational::new(d, n),
             Some((n, _)) => Rational::new(1, n),
@@ -189,8 +250,14 @@ impl Video {
         Ok((
             Self {
                 decoder,
-                h264,
-                hevc,
+                h264: input.codec_id == CodecId::H264,
+                hevc: input.codec_id == CodecId::Hevc,
+                dual,
+                pending: false,
+                raw_vp9,
+                vp9_guard: (input.codec_id == CodecId::Vp9).then(vp9::Guard::default),
+                trim: job.video_trim,
+                fps_pending: None,
                 encoder,
                 vp9_pts: (codec == CodecId::Vp9).then(std::collections::VecDeque::new),
                 filters,
@@ -234,33 +301,63 @@ impl Video {
     }
 
     pub fn process(&mut self, packet: Option<&Packet>) -> Result<Vec<Packet>> {
-        let mut out = vec![];
         if let Some(p) = packet {
             if self.done {
-                return Ok(out);
+                return Ok(vec![]);
             }
-            if p.duration > 0 {
+            if let Some(trim) = self.trim {
+                let t = p.pts.ok_or("trim 需要输入显示时间戳")?;
+                if t >= trim.end {
+                    self.done = true;
+                    return Ok(vec![]);
+                }
+                if t < trim.start && !trim.preroll {
+                    return Ok(vec![]);
+                }
+            }
+            if self.dual.is_none() && p.duration > 0 {
                 self.frame_duration = p.duration;
             }
-            if self.h264 {
-                validate_h264(&p.data)?;
-            }
-            if self.hevc {
-                crate::avformat::decoder::check_hevc(&p.data).map_err(|_| "HEVC 参数超出限制")?;
+            validate_packet(self.h264, self.hevc, p)?;
+            if let Some(guard) = &mut self.vp9_guard {
+                guard.check(&p.data)?;
             }
             self.decoder.send_packet(p)?;
         } else {
             self.decoder.flush();
         }
+        self.resume(packet.is_none())
+    }
+
+    pub fn resume(&mut self, flushing: bool) -> Result<Vec<Packet>> {
+        let mut out = vec![];
+        self.pending = false;
         while !self.done {
-            let mut frame = match self.decoder.receive_frame() {
-                Ok(Frame::Video(v)) => v,
-                Ok(_) => return Err("视频解码器返回了非视频帧".into()),
-                Err(Error::Again | Error::Eof) => break,
-                Err(e) => return Err(e.into()),
+            let (mut frame, front) = if let Some(dual) = &mut self.dual {
+                match dual.next(&mut *self.decoder, flushing)? {
+                    dual::Event::Again => break,
+                    dual::Event::Eof => {
+                        self.done = true;
+                        break;
+                    }
+                    dual::Event::Pair(base, front, duration) => {
+                        self.frame_duration = duration;
+                        (base, front)
+                    }
+                }
+            } else {
+                (
+                    match self.decoder.receive_frame() {
+                        Ok(Frame::Video(v)) => v,
+                        Ok(_) => return Err("视频解码器返回了非视频帧".into()),
+                        Err(Error::Again | Error::Eof) => break,
+                        Err(e) => return Err(e.into()),
+                    },
+                    None,
+                )
             };
             let timestamp = frame.pts.ok_or("视频缺少显示时间戳")?;
-            if timestamp < self.start {
+            if timestamp < self.start || self.trim.is_some_and(|trim| timestamp < trim.start) {
                 continue;
             }
             if self.end.is_some_and(|end| timestamp >= end) || self.frames >= self.limit {
@@ -272,18 +369,56 @@ impl Video {
                     .checked_sub(self.start)
                     .ok_or("视频起始时间戳溢出")?,
             );
-            if let Some(rendered) = self.filters.apply(frame)? {
-                self.encode_filtered(rendered, &mut out)?;
+            if let Some(raw) = &mut self.raw_vp9 {
+                out.push(raw.packet(frame, self.index, self.tb, self.frame_duration)?);
+                self.frames += 1;
+                self.done = self.frames >= self.limit;
+                if !self.done {
+                    self.pending = true;
+                    return Ok(out);
+                }
+                break;
+            }
+            let rendered = if self.dual.is_some() {
+                self.filters.join(frame, front)?
+            } else {
+                self.filters.apply(frame)?
+            };
+            if let Some(rendered) = rendered {
+                if self.dual.is_some() && self.fps.is_some() {
+                    // 两路帧率不同，只有看到下一帧才能确定当前画面的结束时间。
+                    let pts = rendered.pts.ok_or("合成帧缺少时间戳")?;
+                    if let Some(last) = self.fps_pending.replace(rendered) {
+                        self.frame_duration = pts
+                            .checked_sub(last.pts.ok_or("合成帧缺少时间戳")?)
+                            .ok_or("合成帧间隔溢出")?;
+                        self.encode_filtered(last, &mut out)?;
+                    }
+                } else {
+                    self.encode_filtered(rendered, &mut out)?;
+                }
             }
             self.done = self.frames >= self.limit;
+            if self.dual.is_some() && !out.is_empty() && !self.done {
+                self.pending = true;
+                return Ok(out);
+            }
         }
-        if (packet.is_none() || self.done)
+        if (flushing || self.done)
             && self.frames < self.limit
             && let Some(frame) = self.filters.flush()?
         {
             self.encode_filtered(frame, &mut out)?;
         }
-        if packet.is_none() {
+        if (flushing || self.done)
+            && self.frames < self.limit
+            && let Some(last) = self.fps_pending.take()
+            && let Some(dual) = &self.dual
+        {
+            self.frame_duration = dual.tail_duration;
+            self.encode_filtered(last, &mut out)?;
+        }
+        if flushing {
             self.encoder.flush();
             self.drain(&mut out)?;
             if self.vp9_pts.as_ref().is_some_and(|q| !q.is_empty()) {
@@ -311,7 +446,7 @@ impl Video {
                     tick,
                     i64::from(self.input_tb.num) * i64::from(n),
                     i64::from(self.input_tb.den) * i64::from(d),
-                    3,
+                    if self.dual.is_some() { 5 } else { 3 },
                 )
             };
             let first = slot(timestamp);

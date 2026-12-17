@@ -694,6 +694,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ffmpeg-aac-compat"
+version = "0.1.0"
+dependencies = [
+ "rff-codec",
+ "rff-codec-aac",
+ "rff-core",
+]
+
+[[package]]
 name = "ffmpeg-rs"
 version = "0.1.0"
 dependencies = [
@@ -702,6 +711,7 @@ dependencies = [
  "cast5",
  "des",
  "errno",
+ "ffmpeg-aac-compat",
  "getrandom 0.3.4",
  "md-5",
  "mini-cuda",
@@ -752,11 +762,13 @@ dependencies = [
  "ripemd",
  "rustfft",
  "rustix",
+ "rusty_flac",
  "rusty_h264-common",
  "rusty_h264-decoder",
  "rusty_h264-encoder",
  "rusty_h265",
  "rusty_nvenc",
+ "rusty_vp9",
  "serde_json",
  "sha1",
  "sha2 0.10.9",

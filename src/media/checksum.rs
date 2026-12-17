@@ -1,0 +1,333 @@
+//! 按包流式计算校验值。每轨只保存摘要、字节计数和时间基，不缓存整段媒体。
+use super::{Channel, Job, Mode, Result};
+use crate::hashes::{DigestState, adler};
+use rff_core::{CodecId, Error, MediaType, Packet, Rational, SampleFormat};
+use rff_format::{Muxer, Stream};
+use std::io::Write;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Kind {
+    FrameCrc,
+    FrameHash,
+    StreamHash,
+    Hash,
+    Crc,
+    Raw,
+}
+
+impl Kind {
+    pub(super) fn parse(fmt: &str) -> Option<Self> {
+        Some(match fmt {
+            "framecrc" => Self::FrameCrc,
+            "framehash" | "framemd5" => Self::FrameHash,
+            "streamhash" => Self::StreamHash,
+            "hash" | "md5" => Self::Hash,
+            "crc" => Self::Crc,
+            "rawvideo" => Self::Raw,
+            _ => return None,
+        })
+    }
+}
+
+struct Track {
+    tb: Rational,
+    raw: bool,
+    origin: Option<i64>,
+    fallback_duration: i64,
+    letter: char,
+    size: u64,
+    hash: DigestState,
+}
+
+pub(super) struct Output {
+    writer: Box<dyn Write + Send>,
+    kind: Kind,
+    exact: bool,
+    version: u8,
+    hash: DigestState,
+    crc: u32,
+    tracks: Vec<Track>,
+}
+
+// 解码后原始帧的时间基通常是帧周期。流复制和显式多输入时间轴保留各自的时间基。
+fn period(channel: &Channel, input: &Stream, job: &Job, declared: Option<Rational>) -> Rational {
+    let tb = channel.output.time_base;
+    if !matches!(channel.mode, Mode::Video(_))
+        || channel.output.codec_id != CodecId::RawVideo
+        || job.fps.is_some()
+        || job.extra_input.is_some()
+    {
+        return tb;
+    }
+    if let Some(period) = declared {
+        return period;
+    }
+    if let (Some(n), Some(d)) = (input.nb_frames, input.duration)
+        && n > 0
+        && d > 0
+        && let Ok(n) = i64::try_from(n)
+        && let Some(num) = d.checked_mul(i64::from(tb.num))
+        && let Some(den) = n.checked_mul(i64::from(tb.den))
+    {
+        let gcd = crate::av_gcd(num, den);
+        if let (Ok(a), Ok(b)) = (i32::try_from(num / gcd), i32::try_from(den / gcd)) {
+            return Rational::new(a, b);
+        }
+    }
+    tb
+}
+
+impl Output {
+    pub(super) fn new(
+        writer: Box<dyn Write + Send>,
+        fmt: &str,
+        kind: Kind,
+        job: &Job,
+        inputs: &[Stream],
+        channels: &[Channel],
+        periods: &[Option<Rational>],
+    ) -> Result<Self> {
+        let default = if matches!(fmt, "md5" | "framemd5") {
+            "md5"
+        } else {
+            "sha256"
+        };
+        let hash =
+            DigestState::new(job.hash.as_deref().unwrap_or(default)).ok_or("不支持该摘要算法")?;
+        if kind == Kind::Raw
+            && (channels.len() != 1 || channels[0].output.media_type != MediaType::Video)
+        {
+            return Err("裸视频输出必须恰有一条视频轨".into());
+        }
+        let tracks = channels
+            .iter()
+            .map(|ch| Track {
+                tb: period(
+                    ch,
+                    &inputs[ch.source],
+                    job,
+                    periods.get(ch.source).copied().flatten(),
+                ),
+                raw: ch.output.codec_id == CodecId::RawVideo,
+                fallback_duration: if ch.output.codec_id == CodecId::Vp9 {
+                    periods
+                        .get(ch.source)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |period| scale(1, period, ch.output.time_base))
+                } else {
+                    0
+                },
+                origin: if channels.len() == 1
+                    && job.extra_input.is_none()
+                    && job.video_filter.is_empty()
+                    && job.video_trim.is_none()
+                    && ch.output.codec_id == CodecId::RawVideo
+                    && job.start == 0.
+                    && inputs[ch.source].codec_string.as_deref() == Some("V_VP9")
+                {
+                    None
+                } else {
+                    Some(0)
+                },
+                letter: if ch.output.media_type == MediaType::Audio {
+                    'a'
+                } else {
+                    'v'
+                },
+                size: 0,
+                hash: hash.clone(),
+            })
+            .collect();
+        Ok(Self {
+            writer,
+            kind,
+            exact: job.bitexact,
+            version: job.format_version.unwrap_or(2),
+            hash,
+            crc: 1,
+            tracks,
+        })
+    }
+}
+
+fn layout(n: u16) -> String {
+    match n {
+        1 => "mono",
+        2 => "stereo",
+        3 => "2.1",
+        4 => "4.0",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        8 => "7.1",
+        _ => return format!("{n} channels"),
+    }
+    .into()
+}
+
+fn scale(value: i64, src: Rational, dst: Rational) -> i64 {
+    let n = i128::from(value) * i128::from(src.num) * i128::from(dst.den);
+    let d = i128::from(src.den) * i128::from(dst.num);
+    if d <= 0 {
+        return value;
+    }
+    let q = (n + n.signum() * (d / 2)) / d;
+    i64::try_from(q).unwrap_or(i64::MIN)
+}
+
+impl Muxer for Output {
+    fn write_header(&mut self, streams: &[Stream]) -> rff_core::Result<()> {
+        let w = &mut self.writer;
+        match self.kind {
+            Kind::FrameHash | Kind::StreamHash => {
+                if self.kind == Kind::StreamHash && self.version == 1 {
+                    return Ok(());
+                }
+                let label = if self.kind == Kind::FrameHash {
+                    "frame"
+                } else {
+                    "stream"
+                };
+                writeln!(
+                    w,
+                    "#format: {label} checksums\n#version: {}\n#hash: {}",
+                    self.version,
+                    self.hash.name()
+                )?;
+            }
+            Kind::FrameCrc => {}
+            _ => return Ok(()),
+        }
+        for (i, s) in streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.extradata.is_empty())
+        {
+            if self.kind == Kind::FrameCrc {
+                writeln!(
+                    w,
+                    "#extradata {i}: {:8}, 0x{:08x}",
+                    s.extradata.len(),
+                    adler(0, &s.extradata)
+                )?;
+            } else {
+                let mut h = self.hash.clone();
+                h.update(&s.extradata);
+                writeln!(w, "#extradata {i}, {:31}, {}", s.extradata.len(), h.hex())?;
+            }
+        }
+        if !self.exact {
+            writeln!(w, "#software: Lavf63.21.102")?;
+        }
+        for (i, (s, track)) in streams.iter().zip(&self.tracks).enumerate() {
+            let codec = match s.codec_id {
+                CodecId::Pcm => match s.sample_format {
+                    Some(SampleFormat::F32) => "pcm_f32le",
+                    _ => "pcm_s16le",
+                },
+                CodecId::Jpeg => "mjpeg",
+                other => other.name(),
+            };
+            let media = if track.letter == 'a' {
+                "audio"
+            } else {
+                "video"
+            };
+            writeln!(
+                w,
+                "#tb {i}: {}/{}\n#media_type {i}: {media}\n#codec_id {i}: {codec}",
+                track.tb.num, track.tb.den
+            )?;
+            if track.letter == 'a' {
+                writeln!(
+                    w,
+                    "#sample_rate {i}: {}\n#channel_layout_name {i}: {}",
+                    s.sample_rate,
+                    layout(s.channels)
+                )?;
+            } else {
+                let (a, b) = s.pixel_aspect.unwrap_or((0, 1));
+                writeln!(
+                    w,
+                    "#dimensions {i}: {}x{}\n#sar {i}: {a}/{b}",
+                    s.width, s.height
+                )?;
+            }
+        }
+        if self.kind == Kind::FrameHash {
+            writeln!(w, "#stream#, dts,        pts, duration,     size, hash")?;
+        } else if self.kind == Kind::StreamHash {
+            writeln!(w, "#stream#, size, hash")?;
+        }
+        Ok(())
+    }
+    fn write_packet(&mut self, p: &Packet) -> rff_core::Result<()> {
+        let i = p.stream_index;
+        let track = self
+            .tracks
+            .get_mut(i)
+            .ok_or_else(|| Error::invalid("校验输出轨号越界"))?;
+        let w = &mut self.writer;
+        match self.kind {
+            Kind::Raw => w.write_all(&p.data)?,
+            Kind::Crc => self.crc = adler(self.crc, &p.data),
+            Kind::Hash => self.hash.update(&p.data),
+            Kind::StreamHash => {
+                track.hash.update(&p.data);
+                track.size = track
+                    .size
+                    .checked_add(p.data.len() as u64)
+                    .ok_or_else(|| Error::invalid("输出大小溢出"))?;
+            }
+            Kind::FrameCrc | Kind::FrameHash => {
+                let ticks = |v| scale(v, p.time_base, track.tb);
+                let origin = *track.origin.get_or_insert(p.pts.or(p.dts).unwrap_or(0));
+                let normalize = |t: i64| ticks(t.saturating_sub(origin));
+                let pts = p.pts.map(normalize).unwrap_or(i64::MIN);
+                let dts = p.dts.map(normalize).unwrap_or(pts);
+                let duration = if p.duration <= 0 && track.fallback_duration > 0 {
+                    track.fallback_duration
+                } else {
+                    ticks(p.duration).max(i64::from(track.raw))
+                };
+                write!(
+                    w,
+                    "{i}, {dts:10}, {pts:10}, {duration:8}, {:8}, ",
+                    p.data.len()
+                )?;
+                if self.kind == Kind::FrameCrc {
+                    write!(w, "0x{:08x}", adler(0, &p.data))?;
+                    if !track.raw && !p.flags.keyframe {
+                        write!(w, ", F=0x0")?;
+                    }
+                    writeln!(w)?;
+                } else {
+                    let mut h = self.hash.clone();
+                    h.update(&p.data);
+                    writeln!(w, "{}", h.hex())?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn write_trailer(&mut self) -> rff_core::Result<()> {
+        let w = &mut self.writer;
+        match self.kind {
+            Kind::Crc => writeln!(w, "CRC=0x{:08x}", self.crc)?,
+            Kind::Hash => writeln!(w, "{}={}", self.hash.name(), self.hash.hex())?,
+            Kind::StreamHash => {
+                for (i, t) in self.tracks.iter().enumerate() {
+                    if self.version == 1 {
+                        writeln!(w, "{i},{},{}={}", t.letter, t.hash.name(), t.hash.hex())?;
+                    } else {
+                        writeln!(w, "{i}, {:11}, {}", t.size, t.hash.hex())?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        w.flush()?;
+        Ok(())
+    }
+}

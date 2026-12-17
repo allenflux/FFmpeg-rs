@@ -263,7 +263,7 @@ impl Reader {
         rff_codec_vp9::register(&mut reg);
         crate::video::register_images(&mut reg);
         rff_codec_pcm::register(&mut reg);
-        rff_codec_aac::register(&mut reg);
+        crate::aac::register(&mut reg);
         rff_codec_mp3::register(&mut reg);
         rff_codec_flac::register(&mut reg);
         rff_codec_opus::register(&mut reg);

@@ -1,4 +1,4 @@
-//! 视频源、可选静态图和单输出的滤镜图。命令行与 libavfilter 共享连线、尺寸校验和逐帧执行。
+//! 一到两路视频源和单输出的滤镜图。命令行与 libavfilter 共享连线、尺寸校验和逐帧执行。
 //! 显式 split 的各分支引用同一帧，只有实际需要修改时才复制像素。
 
 use crate::{limits, media::Result};
@@ -7,9 +7,12 @@ use rff_filter::FilterChain;
 use std::{collections::BTreeMap, rc::Rc};
 
 mod ffi;
-pub(crate) use ffi::names;
+pub(crate) use ffi::{AudioGraph, names};
+mod dual;
+pub(crate) use dual::SyncOptions;
 mod effects;
 mod geometry;
+mod scale;
 mod temporal;
 pub(crate) use temporal::split;
 mod watermark;
@@ -68,7 +71,8 @@ fn arity(name: &str, args: &str) -> Result<(usize, usize)> {
         "xstack" => (effects::stack_count(args)?, 1),
         "drawbox" | "eq" | "boxblur" => (1, 1),
         "overlay" => (2, 1),
-        "hstack" | "vstack" => (count("inputs=")?, 1),
+        "hstack" | "vstack" => (dual::stack_inputs(args)?, 1),
+        "atrim" | "asetpts" | "asetnsamples" | "asettb" | "aresample" | "aformat" => (1, 1),
         "anull" | "volume" | "null" | "scale" | "crop" | "pad" | "hflip" | "vflip"
         | "transpose" | "format" | "negate" | "gray" | "grayscale" | "setrange" | "fade"
         | "setpts" | "select" | "fps" | "thumbnail" => (1, 1),
@@ -189,7 +193,7 @@ impl Graph {
         }
         let sink = sink.ok_or("找不到滤镜输出")?;
         if uses[0] == 0 || (image && uses[1] != 1) {
-            return Err("滤镜图需要主视频和有效的图片输入".into());
+            return Err("滤镜图缺少视频输入或重复使用了副路".into());
         }
         Ok(Self {
             input,
@@ -213,7 +217,9 @@ enum Operation {
     Thumbnail(temporal::Thumbnail),
     Split,
     Overlay(u32, u32, ColorRange),
+    Motion(Box<geometry::Position>, ColorRange),
     ScaleRgba(Size),
+    Scale(Box<scale::Scale>),
     Stack { pad: FilterChain, horizontal: bool },
 }
 
@@ -229,7 +235,6 @@ pub(crate) struct Pipeline {
     sink: usize,
     pub size: Size,
     dimensions: Vec<(Size, PixelFormat)>,
-    image: Option<(usize, Rc<VideoFrame>)>,
 }
 
 fn frame_bytes(size: Size) -> Result<usize> {
@@ -237,16 +242,40 @@ fn frame_bytes(size: Size) -> Result<usize> {
     Ok(size.0 as usize * size.1 as usize * 4)
 }
 
+// MPEG-2 和常见 AVC/HEVC 的色度样本在左侧，JPEG 在中心。
+// 像素格式本身无法区分这两种位置，因此也保留输入的颜色信息。
+pub(crate) struct Sampling {
+    range: ColorRange,
+    left: bool,
+}
+impl From<ColorRange> for Sampling {
+    fn from(range: ColorRange) -> Self {
+        Self { range, left: false }
+    }
+}
+impl From<&rff_format::Stream> for Sampling {
+    fn from(s: &rff_format::Stream) -> Self {
+        Self {
+            range: s.color_range,
+            left: matches!(
+                s.codec_id,
+                rff_core::CodecId::H264 | rff_core::CodecId::Hevc
+            ) || s.codec_string.as_deref() == Some("C420mpeg2"),
+        }
+    }
+}
+
 impl Pipeline {
     pub fn compile(
         graph: &Graph,
         size: Size,
         format: PixelFormat,
-        range: ColorRange,
+        sampling: impl Into<Sampling>,
         force_yuv: bool,
-        overlay: Option<VideoFrame>,
+        second: Option<(Size, PixelFormat)>,
         tb: f64,
     ) -> Result<Self> {
+        let Sampling { range, left } = sampling.into();
         let mut steps = vec![];
         let linear = !graph.image
             && graph
@@ -256,14 +285,12 @@ impl Pipeline {
         let mut sampling = false;
         let mut dimensions = vec![(size, format)];
         let mut live = frame_bytes(size)?;
-        if graph.image != overlay.is_some() {
-            return Err("滤镜图的第二路输入应为静态图片".into());
+        if graph.image != second.is_some() {
+            return Err("滤镜图与输入路数不符".into());
         }
-        let mut image = overlay.map(|v| (1, Rc::new(v)));
-        if let Some((_, v)) = &image {
-            let dims = (v.width, v.height);
+        if let Some((dims, format)) = second {
             live += frame_bytes(dims)?;
-            dimensions.push((dims, v.format));
+            dimensions.push((dims, format));
         }
         let mut uses = graph.uses.clone();
         let mut remaining = uses.clone();
@@ -275,7 +302,7 @@ impl Pipeline {
                 .collect::<Vec<_>>();
             let (first, mut fmt) = inputs[0];
             let (name, args) = node.filter.split_once('=').unwrap_or((&node.filter, ""));
-            let (mut op, dims) = match name {
+            let (op, dims) = match name {
                 "split" => (Operation::Split, first),
                 "drawbox" | "eq" | "boxblur" => (
                     Operation::Pixel(effects::PixelEffect::new(
@@ -315,8 +342,13 @@ impl Pipeline {
                     {
                         return Err("overlay 需要相同的像素格式".into());
                     }
-                    let (x, y) = geometry::overlay(args, first, inputs[1].0)?;
-                    (Operation::Overlay(x, y, range), first)
+                    if graph.image && node.inputs == [0, 1] {
+                        let pos = geometry::Position::new(args, first, inputs[1].0, tb)?;
+                        (Operation::Motion(Box::new(pos), range), first)
+                    } else {
+                        let (x, y) = geometry::overlay(args, first, inputs[1].0)?;
+                        (Operation::Overlay(x, y, range), first)
+                    }
                 }
                 "hstack" | "vstack" => {
                     let horizontal = name == "hstack";
@@ -354,7 +386,23 @@ impl Pipeline {
                     let mut chain = FilterChain::parse(&spec)?;
                     chain.set_source_color_range(range);
                     let dims = chain.output_dims(first.0, first.1);
-                    if name == "scale" && fmt == PixelFormat::Rgba {
+                    if name == "scale"
+                        && matches!(
+                            fmt,
+                            PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv444p
+                        )
+                        && (first != dims || args.contains("flags="))
+                        && !args.contains("fast_bilinear")
+                    {
+                        let [_, _, flags] = geometry::parameters(
+                            args,
+                            ["w", "h", "flags"],
+                            ["iw", "ih", "bicubic"],
+                        )?;
+                        let scale = scale::Scale::new(first, dims, fmt, flags, left)?;
+                        live = live.checked_add(scale.bytes()).ok_or("缩放内存计算溢出")?;
+                        (Operation::Scale(Box::new(scale)), dims)
+                    } else if name == "scale" && fmt == PixelFormat::Rgba {
                         (Operation::ScaleRgba(dims), dims)
                     } else {
                         (Operation::Filter(chain), dims)
@@ -374,21 +422,6 @@ impl Pipeline {
                 remaining[slot] -= 1;
                 if remaining[slot] == 0 {
                     live -= frame_bytes(dimensions[slot].0)?;
-                }
-            }
-            // 水印上游仅有静态输入时只执行一次，后续视频帧共享处理过的图片。
-            if let Some((slot, picture)) = &image
-                && node.inputs == [*slot]
-                && node.outputs.len() == 1
-            {
-                let converted = match &mut op {
-                    Operation::Filter(f) => Some(f.apply((**picture).clone())?),
-                    Operation::ScaleRgba(target) => Some(watermark::scale(picture, *target)?),
-                    _ => None,
-                };
-                if let Some(v) = converted {
-                    image = Some((node.outputs[0], Rc::new(v)));
-                    continue;
                 }
             }
             steps.push(Step {
@@ -418,15 +451,46 @@ impl Pipeline {
             sink,
             size,
             dimensions,
-            image,
         })
     }
 
     pub fn apply(&mut self, frame: VideoFrame) -> Result<Option<VideoFrame>> {
         if self.dimensions[0].0 != (frame.width, frame.height) {
-            return Err("视频尺寸在滤镜配置后改变".into());
+            // VP9 允许码流内改变分辨率。只有独占输入的首个缩放节点能在
+            // 不改变下游尺寸的情况下重配；先按新尺寸检查预算。
+            if self.uses[0] != 1 {
+                return Err("分支图输入尺寸变化".into());
+            }
+            let Some(Step {
+                op: Operation::Scale(scale),
+                ..
+            }) = self.steps.first_mut()
+            else {
+                return Err("视频尺寸在滤镜配置后改变".into());
+            };
+            let src = (frame.width, frame.height);
+            scale.reconfigure(src)?;
+            self.dimensions[0].0 = src;
         }
-        self.run(0, 0, Rc::new(frame))
+        // 4:4:0 视频在部分解码后端被标为 4:4:4，不能将半高色度平面传给全高转换器。
+        if matches!(
+            frame.format,
+            PixelFormat::Yuv444p | PixelFormat::Yuv444p10 | PixelFormat::Yuv444p12
+        ) && (0..3).any(|i| {
+            frame
+                .strides
+                .get(i)
+                .zip(frame.planes.get(i))
+                .is_none_or(|(&stride, p)| {
+                    stride < frame.width as usize * frame.format.bytes_per_sample()
+                        || stride
+                            .checked_mul(frame.height as usize)
+                            .is_none_or(|n| n > p.len())
+                })
+        }) {
+            return Err("当前滤镜不能处理 4:4:0 或长度不足的视频平面".into());
+        }
+        self.run(0, 0, Rc::new(frame), None)
     }
 
     pub fn flush(&mut self) -> Result<Option<VideoFrame>> {
@@ -436,7 +500,7 @@ impl Pipeline {
                     return Ok(None);
                 };
                 let slot = step.outputs[0];
-                return self.run(i + 1, slot, frame);
+                return self.run(i + 1, slot, frame, None);
             }
         }
         Ok(None)
@@ -447,12 +511,13 @@ impl Pipeline {
         start: usize,
         slot: usize,
         frame: Rc<VideoFrame>,
+        second: Option<Rc<VideoFrame>>,
     ) -> Result<Option<VideoFrame>> {
         let mut uses = self.uses.clone();
         let mut frames = vec![None; uses.len()];
         frames[slot] = Some(frame);
-        if let Some((slot, picture)) = &self.image {
-            frames[*slot] = Some(picture.clone());
+        if let Some(picture) = second {
+            frames[1] = Some(picture);
         }
         for step in &mut self.steps[start..] {
             let mut input = step
@@ -486,14 +551,30 @@ impl Pipeline {
                     Some(v) => v,
                     None => return Ok(None),
                 },
+                Operation::Scale(scale) => Rc::new(scale.apply(&first)?),
                 Operation::ScaleRgba(size) => Rc::new(watermark::scale(&first, *size)?),
+                Operation::Motion(pos, range) => {
+                    match pos.at(first.pts.ok_or("overlay 缺少时间戳")?)? {
+                        Some((x, y)) => {
+                            let over = input.next().ok_or("overlay 缺少前景")?;
+                            Rc::new(watermark::composite(
+                                Rc::unwrap_or_clone(first),
+                                &over,
+                                x,
+                                y,
+                                *range,
+                            )?)
+                        }
+                        None => first,
+                    }
+                }
                 Operation::Overlay(x, y, range) => {
                     let over = input.next().ok_or("overlay 缺少前景")?;
                     Rc::new(watermark::composite(
                         Rc::unwrap_or_clone(first),
                         &over,
-                        *x,
-                        *y,
+                        *x as i32,
+                        *y as i32,
                         *range,
                     )?)
                 }

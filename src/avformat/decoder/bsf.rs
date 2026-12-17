@@ -2,6 +2,7 @@
 //! 压缩包过滤。只登记能真正处理的过滤器。一次缓存一个输入包，输出阶段才做格式转换。
 //! 这些过滤器均为一进一出，串联时共用一个包，不随链长累积排队的媒体数据。
 mod graph;
+mod hevc;
 use super::*;
 
 const AAC: i32 = 86018;
@@ -90,6 +91,7 @@ struct Bsf {
     first: bool,
     prefix: usize,
     replacement: Option<avc::AvcConfig>,
+    hevc: Option<hevc::Config>,
     children: Vec<*mut Bsf>,
 }
 #[cfg(target_pointer_width = "64")]
@@ -155,6 +157,7 @@ unsafe extern "C" fn av_bsf_alloc(filter: *const Filter, slot: *mut *mut Bsf) ->
             first: true,
             prefix: 0,
             replacement: None,
+            hevc: None,
             children: Vec::new(),
         });
         if (*p).input.is_null() || (*p).output.is_null() {
@@ -240,9 +243,21 @@ impl Bsf {
                         if n < 2 || data[0] >> 3 == 0 {
                             return Err(INVALID);
                         }
-                    } else if !data.starts_with(START) && !data.starts_with(&START[1..]) {
-                        let cfg = configuration(data, params.codec_id == HEVC)?;
-                        let bytes = cfg.headers_annexb;
+                    } else if !data.starts_with(START)
+                        && !data.starts_with(&START[1..])
+                        && (params.codec_id != HEVC || n >= 23)
+                    {
+                        let avc;
+                        let bytes = if params.codec_id == HEVC {
+                            &self.hevc.insert(hevc::Config::parse(data)?).headers
+                        } else {
+                            if data[0] != 1 {
+                                return Err(INVALID);
+                            }
+                            avc = avc::parse_avcc(data).ok_or(INVALID)?;
+                            self.prefix = avc.nal_len;
+                            &avc.headers_annexb
+                        };
                         let out = av_mallocz(bytes.len() + PADDING).cast::<u8>();
                         if out.is_null() {
                             return Err(ENOMEM);
@@ -251,7 +266,6 @@ impl Bsf {
                         av_free(params.extradata.cast());
                         params.extradata = out;
                         params.extradata_size = bytes.len() as i32;
-                        self.prefix = cfg.nal_len;
                     }
                 }
             }
@@ -296,33 +310,47 @@ impl Bsf {
                 let mut size = 0;
                 let extra = packet::av_packet_get_side_data(p, NEW_EXTRA, &mut size);
                 // 包带有新配置时立即切换长度字段，保持公开的初始输出参数不变。
-                let hevc = params.codec_id == HEVC;
-                if !extra.is_null() && size > 0 && *extra == 1 {
+                let is_hevc = params.codec_id == HEVC;
+                let update = if extra.is_null() || size == 0 {
+                    false
+                } else if is_hevc {
+                    size >= 23 && hevc::is_hvcc(std::slice::from_raw_parts(extra, 3))
+                } else {
+                    *extra == 1
+                };
+                if update {
                     extra_size(size.try_into().map_err(|_| ENOMEM)?)?;
-                    self.replacement = Some(configuration(
-                        std::slice::from_raw_parts(extra, size),
-                        hevc,
-                    )?);
+                    let bytes = std::slice::from_raw_parts(extra, size);
+                    if is_hevc {
+                        self.hevc = Some(hevc::Config::parse(bytes)?);
+                    } else {
+                        self.replacement = Some(avc::parse_avcc(bytes).ok_or(INVALID)?);
+                    }
                     packet::av_packet_side_data_remove(
                         p.side_data.cast(),
                         &mut p.side_data_elems,
                         NEW_EXTRA,
                     );
                 }
-                let (prefix, headers) = if let Some(cfg) = &self.replacement {
-                    (cfg.nal_len, cfg.headers_annexb.as_slice())
+                let out = if is_hevc {
+                    let Some(cfg) = &mut self.hevc else {
+                        return Ok(());
+                    };
+                    cfg.convert(data)?
+                } else if let Some(cfg) = &self.replacement {
+                    h264(data, cfg.nal_len, &cfg.headers_annexb)?
                 } else if self.prefix == 0 {
                     return Ok(());
                 } else {
-                    (
+                    h264(
+                        data,
                         self.prefix,
                         std::slice::from_raw_parts(
                             params.extradata,
                             params.extradata_size as usize,
                         ),
-                    )
+                    )?
                 };
-                let out = video(data, prefix, headers, hevc)?;
                 let mut next = Packet::blank();
                 check(av_new_packet(&mut next, out.len() as i32))?;
                 ptr::copy_nonoverlapping(out.as_ptr(), next.data, out.len());
@@ -339,48 +367,6 @@ impl Bsf {
 unsafe fn params_copy(dst: *mut Parameters, src: *const Parameters) -> Result<(), i32> {
     // SAFETY: 输入和输出为链中不同过滤器拥有的独立对象。
     unsafe { check(params::avcodec_parameters_copy(dst, src)) }
-}
-
-// 解码器只需参数集，码流抽取还需保留 hvcC 内的前后缀 SEI。
-fn configuration(data: &[u8], hevc: bool) -> Result<avc::AvcConfig, i32> {
-    if data.first() != Some(&1) {
-        return Err(INVALID);
-    }
-    if !hevc {
-        return avc::parse_avcc(data).ok_or(INVALID);
-    }
-    let (head, mut tail) = data.split_at_checked(23).ok_or(INVALID)?;
-    let mut headers = Vec::new();
-    let mut count = 0usize;
-    for _ in 0..head[22] {
-        let (entry, rest) = tail.split_at_checked(3).ok_or(INVALID)?;
-        let kind = entry[0] & 63;
-        if !matches!(kind, 32..=34 | 39 | 40) {
-            return Err(INVALID);
-        }
-        let n = u16::from_be_bytes([entry[1], entry[2]]) as usize;
-        count += n;
-        if count > 4096 {
-            return Err(ENOMEM);
-        }
-        tail = rest;
-        for _ in 0..n {
-            let (len, rest) = tail.split_at_checked(2).ok_or(INVALID)?;
-            let size = u16::from_be_bytes([len[0], len[1]]) as usize;
-            let (nal, rest) = rest.split_at_checked(size).ok_or(INVALID)?;
-            if nal.len() < 2 || nal[0] >> 1 & 63 != kind {
-                return Err(INVALID);
-            }
-            headers.try_reserve(size + 4).map_err(|_| ENOMEM)?;
-            headers.extend_from_slice(START);
-            headers.extend_from_slice(nal);
-            tail = rest;
-        }
-    }
-    Ok(avc::AvcConfig {
-        nal_len: usize::from(head[21] & 3) + 1,
-        headers_annexb: headers,
-    })
 }
 
 fn adts(data: &[u8]) -> Result<(usize, [u8; 2]), i32> {
@@ -405,7 +391,7 @@ fn adts(data: &[u8]) -> Result<(usize, [u8; 2]), i32> {
     ))
 }
 
-fn video(mut input: &[u8], prefix: usize, headers: &[u8], hevc: bool) -> Result<Vec<u8>, i32> {
+fn h264(mut input: &[u8], prefix: usize, headers: &[u8]) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
     let limit = (crate::limits::memory_bytes() / 16).min(i32::MAX as usize - PADDING - 1);
     if !matches!(prefix, 1..=4) || input.is_empty() {
@@ -427,23 +413,12 @@ fn video(mut input: &[u8], prefix: usize, headers: &[u8], hevc: bool) -> Result<
         if units > 4096 {
             return Err(ENOMEM);
         }
-        if n == 0 && !hevc {
+        if n == 0 {
             continue;
         }
-        if n <= usize::from(hevc) {
-            return Err(INVALID);
-        }
-        let kind = if hevc { nal[0] >> 1 & 63 } else { nal[0] & 31 };
-        let ps = if hevc {
-            matches!(kind, 32..=34)
-        } else {
-            matches!(kind, 7 | 8)
-        };
-        let key = if hevc {
-            matches!(kind, 16..=23)
-        } else {
-            kind == 5 || (kind == 6 && nal.get(1) == Some(&0))
-        };
+        let kind = nal[0] & 31;
+        let ps = matches!(kind, 7 | 8);
+        let key = kind == 5 || (kind == 6 && nal.get(1) == Some(&0));
         if ps {
             seen |= 1u64 << kind;
         }
@@ -457,7 +432,7 @@ fn video(mut input: &[u8], prefix: usize, headers: &[u8], hevc: bool) -> Result<
                 out.extend_from_slice(headers)
             } else {
                 for h in avc::split_annexb(headers) {
-                    let ty = if hevc { h[0] >> 1 & 63 } else { h[0] & 31 };
+                    let ty = h[0] & 31;
                     if (seen >> ty) & 1 == 0 {
                         out.extend_from_slice(START);
                         out.extend_from_slice(h)
@@ -470,7 +445,7 @@ fn video(mut input: &[u8], prefix: usize, headers: &[u8], hevc: bool) -> Result<
             return Err(ENOMEM);
         }
         out.try_reserve(n + 4).map_err(|_| ENOMEM)?;
-        let code = if hevc || out.is_empty() || ps {
+        let code = if out.is_empty() || ps {
             START
         } else {
             &START[1..]
@@ -704,10 +679,10 @@ mod tests {
     #[test]
     fn length_prefix_and_adts_must_fit_packet() {
         let h = [0, 0, 0, 1, 0x67, 0x80, 0, 0, 0, 1, 0x68, 0x80];
-        assert_eq!(video(&[0, 3, 0x65, 0x80], 2, &h, false), Err(INVALID));
+        assert_eq!(h264(&[0, 3, 0x65, 0x80], 2, &h), Err(INVALID));
         let mut expected = h.to_vec();
         expected.extend_from_slice(&[0, 0, 1, 0x65, 0x80]);
-        assert_eq!(video(&[0, 2, 0x65, 0x80], 2, &h, false), Ok(expected));
+        assert_eq!(h264(&[0, 2, 0x65, 0x80], 2, &h), Ok(expected));
         assert_eq!(
             adts(&[255, 241, 80, 128, 1, 31, 252, 42]),
             Ok((7, [0x12, 0x10]))

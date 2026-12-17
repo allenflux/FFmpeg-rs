@@ -1,0 +1,25 @@
+ffmpeg-aac-compat
+本子包基于 Apache License 2.0 分发，随包附带上游原文 LICENSE。
+上游作者为 Mata Network <https://www.mata.network>。
+仓库 https://github.com/Remade-With-Rust/remade_ffmpeg_rs
+
+rusty_aac 2.3.0
+来源 crates/rusty_aac
+上游版本 d4757c57d40f627004749d29f116f00b724b9f45
+crates.io 源包 SHA-256 4acb2ed3ca485ac7d9e141756f5d9a010ab351635a99ab49980f9e411c5686ed
+
+rff-codec-aac 1.1.37
+来源 crates/rff-codec-aac
+上游版本 1b9bf914884ce1eb74338b2ab911d62b0ea5d03c
+crates.io 源包 SHA-256 7b3e3f222464dc205fbe792b10854ecef3544429d4a6ee19ab237f959ce34ccf
+
+FFmpeg-rs 修改说明
+保留 rusty_aac 的私有解码模块、标准表、声道状态和 SBR/PS 合成。
+删去编码器、LATM、实验模块、性能测量和部分测试。原包有完整测试。
+公开的配置、码流读位、布局、错误、解码结果类型和编码器继续使用上游包。
+lib.rs、bits.rs、decode/mod.rs、ics.rs 和 sbr/mod.rs 改为复用这些公开入口。
+register.rs 依照 rff-codec-aac 接口注册单帧缓冲的解码器，复用原编码器。
+imdct.rs 是本项目的 Rust 实现。修改 dsp.rs、decode/channel.rs、
+decode/tools.rs 和 decode/synth.rs，按 ARM64 的运算顺序计算长短窗、
+噪声能量、时域噪声整形和重叠相加。
+所有源文件均随本项目在本地构建。无取回脚本或对 Cargo 缓存的修改。

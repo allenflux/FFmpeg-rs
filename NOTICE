@@ -21,3 +21,16 @@ libavutil/blowfish.c，Copyright (c) 2012 Samuel Pitoiset。
 Copyright (c) 2009 Michael Niedermayer。
 日志兼容消息来自同一基准的 libavutil/log.c，Copyright (c) 2003 Michel Bardiaux。
 HTTPS 使用 rustls-rustcrypto 0.1.0-pre.0。src/tls-provider 仅向 rff-io 重新导出其 provider 函数。
+
+音频信号源参考 libavfilter/asrc_sine.c，Copyright (c) 2013 Nicolas George。
+重采样参考 libswresample/resample.c，Copyright (c) 2004-2012 Michael Niedermayer，
+贝塞尔函数 Copyright (c) 2006 Xiaogang Zhang。
+灰度转换参考 libswscale/yuv2rgb.c 与 libswscale/output.c，
+Copyright (c) 2009 Konstantin Shishkov，Copyright (c) 2001-2012 Michael Niedermayer。
+ARM64 的 AAC 解码子包基于 rusty_aac 2.3.0 和 rff-codec-aac 1.1.37，
+修改和许可详见源码 src/aac-compat/NOTICE 与 LICENSE，发行包文件为
+NOTICE.aac-compat 和 LICENSE.aac-compat。
+按帧 FLAC 编码参考 libavcodec/flacenc.c，Copyright (c) 2006 Justin Ruggles。
+AMR 与 VC-1 解析参考 libavcodec/amr_parser.c 及 vc1_parser.c，
+Copyright (c) 2021 Paul B Mahol，Copyright (c) 2006-2007 Konstantin Shishkov。
+HEVC 码流转换参考 libavcodec/bsf/hevc_mp4toannexb.c，Copyright (c) 2015 Anton Khirnov。

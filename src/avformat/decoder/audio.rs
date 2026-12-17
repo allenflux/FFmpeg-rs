@@ -6,6 +6,8 @@ use crate::convert::layout::{av_channel_layout_check, av_channel_layout_default}
 use rff_codec_aac::rusty_aac::{self, AacEncoder, AacEncoderConfig};
 
 const AAC: i32 = 86018;
+mod flac;
+const FLAC: i32 = 86028;
 const MP3: i32 = 86017;
 const FLTP: i32 = 8;
 const AAC_LEN: i32 = 1024;
@@ -28,7 +30,7 @@ const fn entry(name: &'static CStr, id: i32, capabilities: i32) -> Codec {
 // 编码和解码描述符的地址分别作为 C ABI 里的不透明身份，不向上层暴露 Rust 枚举。
 macro_rules! pcm_codecs {
     ($($n:literal => $id:literal),* $(,)?) => {
-        static ENCODERS: &[Codec]=&[entry(c"aac",AAC,32|64),$(entry($n,$id,1<<16),)*];
+        static ENCODERS: &[Codec]=&[entry(c"aac",AAC,32|64),entry(c"flac",FLAC,64),$(entry($n,$id,1<<16),)*];
         static DECODERS: &[Codec]=&[entry(c"aac",AAC,0),$(entry($n,$id,0),)*
             entry(c"mp3float",MP3,0),entry(c"mp2float",86016,0),entry(c"mp1float",86058,0),
             entry(c"opus",86076,0),entry(c"vorbis",86021,0),entry(c"flac",86028,0)];
@@ -91,7 +93,8 @@ fn formats(id: i32, encode: bool) -> &'static [i32] {
         65544 | 65545 | 65548 | 65549 => &[2, -1],
         65557 => &[3, -1],
         65559 => &[4, -1],
-        86028 => &[1, FLTP, -1],
+        FLAC if encode => &[1, -1],
+        FLAC => &[1, FLTP, -1],
         _ => &[FLTP, -1],
     }
 }
@@ -119,7 +122,7 @@ pub(super) fn supported(id: i32, encode: bool, kind: i32) -> Result<(*const c_vo
             96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
             7350, 0,
         ],
-        2 if pcm_spec(id).is_some() => return Ok((ptr::null(), 0)),
+        2 if id == FLAC || pcm_spec(id).is_some() => return Ok((ptr::null(), 0)),
         3 => formats(id, encode),
         _ => return Err(ENOSYS),
     };
@@ -277,6 +280,7 @@ impl Trim {
 struct Read {
     id: i32,
     codec: Option<Box<dyn Decoder>>,
+    bare_flac: bool,
     pending: Option<Decoded>,
     trim: Trim,
     time: Timing,
@@ -286,13 +290,14 @@ struct Read {
 impl Read {
     fn new(c: &CodecContext) -> Result<Self, i32> {
         let id = c.codec_id;
-        let codec = if pcm_spec(id).is_some() {
+        let bare_flac = id == FLAC && c.extradata_size == 0;
+        let codec = if pcm_spec(id).is_some() || bare_flac {
             None
         } else {
             let kind = from_codec_id(id).ok_or(ENOSYS)?;
             let mut registry = CodecRegistry::new();
             match kind {
-                CodecId::Aac => rff_codec_aac::register(&mut registry),
+                CodecId::Aac => crate::aac::register(&mut registry),
                 CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => {
                     rff_codec_mp3::register(&mut registry)
                 }
@@ -331,6 +336,7 @@ impl Read {
         Ok(Self {
             id,
             codec,
+            bare_flac,
             pending: None,
             trim: Trim {
                 manual: c.flags2 & (1 << 29) != 0,
@@ -435,7 +441,9 @@ impl Read {
         }
         // SAFETY: 发送过程中输入包至少含 size 个可读字节，后端仅取得副本。
         let bytes = unsafe { std::slice::from_raw_parts(p.data, p.size as usize) };
-        if let Some(codec) = &mut self.codec {
+        if self.bare_flac {
+            self.pending = Some(flac::decode(bytes, rate, p.pts)?);
+        } else if let Some(codec) = &mut self.codec {
             // FLAC 的容器包只允许一个独立帧，避免适配器在一个包内展开整个文件。
             if self.id == 86028
                 && (bytes.starts_with(b"fLaC")
@@ -563,6 +571,7 @@ struct Compressed {
 }
 
 struct Write {
+    flac: Option<flac::Encoder>,
     id: i32,
     aac: Option<Box<AacEncoder>>,
     pending: Option<Compressed>,
@@ -638,6 +647,11 @@ impl Write {
             None
         };
         Ok(Self {
+            flac: if id == FLAC {
+                Some(flac::Encoder::new(c)?)
+            } else {
+                None
+            },
             id,
             aac,
             pending: None,
@@ -709,7 +723,26 @@ impl Write {
         }
         let n = f.nb_samples as usize;
         let ch = c.layout.nb_channels as usize;
-        if let Some(codec) = &mut self.aac {
+        if let Some(codec) = &mut self.flac {
+            let size = n.checked_mul(ch * 2).ok_or(ENOMEM)?;
+            if n > codec.block
+                || f.data[0].is_null()
+                || f.linesize[0] < 0
+                || (f.linesize[0] as usize) < size
+            {
+                return Err(EINVAL);
+            }
+            // SAFETY: 已核对交错 S16 格式、声道数、块长和行距，输入仅在调用内借用。
+            let data = unsafe { std::slice::from_raw_parts(f.data[0], size) };
+            self.pending = Some(Compressed {
+                bytes: codec.packet(data, n, ch)?,
+                skip: 0,
+                discard: 0,
+                pts: f.pts,
+                duration: ticks(n as i64, c.rate, c.tb),
+            });
+            self.short_frame = n < codec.block;
+        } else if let Some(codec) = &mut self.aac {
             if f.nb_samples > AAC_LEN || self.timing.len() >= 8 {
                 return Err(EINVAL);
             }
@@ -919,10 +952,13 @@ mod tests {
     #[test]
     fn pcm_roundtrip_respects_byte_order_and_signedness() {
         let bytes: Vec<u8> = (0..96).map(|n| (n * 57) as u8).collect();
-        for c in ENCODERS.iter().skip(1) {
+        let mut count = 0;
+        for c in ENCODERS.iter().filter(|c| pcm_spec(c.id).is_some()) {
             let decoded = pcm(c.id, &bytes, false).unwrap();
             assert_eq!(pcm(c.id, &decoded, true).unwrap(), bytes);
+            count += 1;
         }
+        assert_eq!(count, 10);
         assert_eq!(
             pcm(65540, &[0, 127, 128, 255], false).unwrap(),
             [128, 255, 0, 127]

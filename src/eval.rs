@@ -8,6 +8,7 @@ use std::{
     ptr,
 };
 mod calendar;
+pub(crate) use calendar::duration;
 mod expression;
 mod number;
 mod scan;

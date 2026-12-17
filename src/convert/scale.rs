@@ -4,6 +4,8 @@
 use super::{image::*, *};
 use crate::avformat::decoder::{AvFrame, av_frame_get_buffer};
 
+pub(crate) mod gray;
+
 const DEFAULT: f64 = 123456.;
 const BT601: [i32; 4] = [104597, 132201, 25675, 53279];
 const BT709: [i32; 4] = [117489, 138438, 13975, 34925];
@@ -453,6 +455,48 @@ impl Color {
             ]
         }
     }
+}
+
+// 引用计数帧必须能在至少一个 AVBufferRef 中完整容纳平面，包括负行步幅。
+// 外部非引用计数帧由上层保证实际容量，这里仍校验行跨度、溢出与可见地址。
+pub(crate) unsafe fn frame_plane(
+    input: &AvFrame,
+    data: *mut u8,
+    stride: i32,
+    width: usize,
+    rows: usize,
+) -> Result<std::ops::Range<usize>, i32> {
+    let pitch = stride.unsigned_abs() as usize;
+    if data.is_null() || crate::gpu::is_surface(data) || width == 0 || pitch < width || rows == 0 {
+        return Err(EINVAL);
+    }
+    let gap = (rows - 1).checked_mul(pitch).ok_or(EINVAL)?;
+    let size = gap.checked_add(width).ok_or(EINVAL)?;
+    let start = if stride < 0 {
+        data.addr().checked_sub(gap).ok_or(EINVAL)?
+    } else {
+        data.addr()
+    };
+    if size > crate::limits::memory_bytes() || start.checked_add(size).is_none() {
+        return Err(EINVAL);
+    }
+    if input.buf[0].is_null() {
+        return Ok(start..start + size);
+    }
+    for &ptr in &input.buf {
+        // SAFETY: 调用方在提交期间持有所有非空缓冲引用，只读取它的公开区间。
+        if let Some(b) = unsafe { ptr.as_ref() }
+            && !b.data.is_null()
+            && !crate::gpu::is_surface(b.data)
+            && start
+                .checked_sub(b.data.addr())
+                .and_then(|n| n.checked_add(size))
+                .is_some_and(|n| n <= b.size)
+        {
+            return Ok(start..start + size);
+        }
+    }
+    Err(EINVAL)
 }
 
 struct Surface {
@@ -990,6 +1034,31 @@ unsafe extern "C" fn sws_scale_frame(p: *mut Sws, dst: *mut AvFrame, src: *const
         }
         let s = &*p;
         let o = s.opt;
+        // 动态上下文按输入帧的元数据进行等尺寸自动转换。显式配置的
+        // 旧接口仍使用自己的颜色系数、色度位置和缩放算法。
+        if !s.initialized
+            && o.sf == 0
+            && o.df == 8
+            && o.sw == o.dw
+            && o.sh == o.dh
+            && matches!(o.flags, 0 | 4)
+            && o.mode() == 2
+            && o.chroma() == 2
+            && o.params == [DEFAULT; 2]
+            && o.src_v_chr_pos == -513
+            && o.src_h_chr_pos == -513
+            && ((*src).flags | (*dst).flags) & 8 == 0
+        {
+            let src = &*src;
+            return gray::convert(
+                src,
+                &mut *dst,
+                src.colorspace,
+                src.color_range != 2,
+                src.chroma_location,
+            )
+            .map_or_else(|e| e, |()| 0);
+        }
         let Some(a) = Surface::new(
             o.sf,
             o.sw,

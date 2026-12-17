@@ -1,6 +1,29 @@
 //! 音频源支持交错和平面采样。采样读取可跨多帧，预览不消耗任何数据。
 //! 使用图的帧队列和统一预算，避免消费者停滞时无界积压。
 use super::*;
+mod chunks;
+mod graph;
+pub(crate) use graph::AudioGraph;
+mod plan;
+mod time;
+pub(in crate::filtergraph::ffi) use plan::{Plan, validate};
+
+fn options(
+    kind: &str,
+    args: &str,
+    mut accept: impl FnMut(&str, &str) -> Fallible<()>,
+) -> Fallible<()> {
+    let keys = parse::segment::keys(kind);
+    for (i, part) in args.split(':').filter(|v| !v.is_empty()).enumerate() {
+        let (key, value) = if let Some(kv) = part.split_once('=') {
+            kv
+        } else {
+            (*keys.get(i).ok_or(EINVAL)?, part)
+        };
+        accept(key, value)?;
+    }
+    Ok(())
+}
 use crate::avformat::decoder::{av_frame_copy_props, av_frame_get_buffer};
 use crate::convert::{layout::*, sample::*};
 fn checked(n: i32) -> Fallible<()> {
@@ -89,7 +112,8 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
 ) -> Fallible<()> {
     // SAFETY: 配置入口已检查连线和节点完整性，且本次仅允许单链。
     unsafe {
-        let p = (*source).params;
+        let mut p = (*source).params;
+        let mut plan = Plan::default();
         let mut node = source;
         for _ in 0..g.contexts.len() {
             if node == sink {
@@ -112,10 +136,9 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
             if node == sink {
                 break;
             }
-            if !matches!(
-                (audio, (*(*node).filter).kind),
-                (true, "anull" | "volume") | (false, "null")
-            ) {
+            if audio {
+                p = plan.add(node, p, g.no_auto_convert)?;
+            } else if (*(*node).filter).kind != "null" {
                 return Err(EINVAL);
             }
         }
@@ -133,6 +156,10 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
         }
         g.source = source;
         g.sink = sink;
+        if audio {
+            (*sink).params = p;
+            g.audio_plan = plan;
+        }
         g.audio = audio;
         Ok(())
     }
@@ -248,17 +275,15 @@ pub(super) unsafe fn submit(g: &mut RawGraph, frame: *mut AvFrame, flags: i32) -
             p.format,
         ))?;
         (*output.ptr).duration = ticks(p, input.nb_samples);
-        let mut current = g.source;
-        while current != g.sink {
-            current = (*(*current).outgoing[0]).dst;
-            if (*(*current).filter).kind == "volume" {
-                amplify(&mut *output.ptr, (*current).gain)?
-            }
-        }
         g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
-        g.queue.push_back(output);
+        if let Some(result) = g.audio_plan.process(output)? {
+            g.queue.push_back(result);
+        }
         if flags & 4 != 0 || g.contexts.len() == 2 {
             g.ready = g.queue.len();
+            if g.audio_plan.ended {
+                g.eof = true;
+            }
         }
         g.failed = 0;
         if flags & 8 == 0 && !input.buf[0].is_null() {
@@ -307,33 +332,55 @@ pub(super) unsafe fn read(
         if let Some(output) = g.audio_peek.take() {
             return deliver(g, output, frame, flags);
         }
-        let ready = if flags & 2 != 0 {
-            g.ready
-        } else {
-            g.queue.len()
-        };
-        if ready == 0 && !g.queue.is_empty() {
-            return Err(AGAIN);
+        let request = flags & 2 == 0;
+        if request && g.audio_plan.ended {
+            g.eof = true
         }
-        let available = g
+        let mut ready = if request { g.queue.len() } else { g.ready };
+        let mut available = g
             .queue
             .iter()
             .take(ready)
-            .map(|f| (*f.ptr).nb_samples as i64)
+            .map(|f| i64::from((*f.ptr).nb_samples))
             .sum::<i64>()
             - i64::from(g.audio_offset);
-        if available == 0 && g.eof {
+        // 尾部仍可能经过多级滤波。只在读取需要更多样本时排空，保留图级队列上限。
+        while request && available < i64::from(n.max(1)) && !g.audio_plan.drained() {
+            if g.queue.len() >= 64 || g.queued() >= g.queue_limit() {
+                break;
+            }
+            g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
+            let pending = g.audio_plan.pull(g.eof)?;
+            g.eof |= g.audio_plan.ended;
+            let Some(result) = pending else {
+                break;
+            };
+            available += i64::from((*result.ptr).nb_samples);
+            g.queue.push_back(result);
+            ready += 1;
+            g.ready = ready;
+        }
+        let drained = g.eof && g.audio_plan.drained() && ready == g.queue.len();
+        if available == 0 && drained {
             return Err(EOF);
         }
-        if available == 0 || (available < i64::from(n) && (!g.eof || ready < g.queue.len())) {
-            if flags & 2 == 0 {
+        if available == 0 || (available < i64::from(n) && !drained) {
+            if request {
+                // 容量耗尽且请求仍未满足时，继续送帧和取帧都不会有进展。
+                // 不移动已有样本，允许调用者缩小读取长度后重试。
+                if g.queue.len() >= 64 || g.queued() >= g.queue_limit() {
+                    return Err(ENOMEM);
+                }
+                if n > 0 {
+                    sample_bytes((*g.sink).params, n)?;
+                }
                 g.ready = ready;
-                g.failed = g.failed.saturating_add(1)
+                g.failed = g.failed.saturating_add(1);
             }
             return Err(AGAIN);
         }
         let first = g.queue.front().ok_or(AGAIN)?.ptr;
-        let p = (*g.source).params;
+        let p = (*g.sink).params;
         let n = if n == 0 {
             (*first).nb_samples - g.audio_offset
         } else {
