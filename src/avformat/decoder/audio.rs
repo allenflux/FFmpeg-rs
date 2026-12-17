@@ -18,8 +18,9 @@ const fn entry(name: &'static CStr, id: i32, capabilities: i32) -> Codec {
         media_type: 1,
         capabilities,
         max_lowres: 0,
+        skip_frame_fill_param: false,
         priv_class: ptr::null(),
-        profiles: ptr::null(),
+        profiles: catalog::profiles(id),
         wrapper_name: ptr::null(),
     }
 }

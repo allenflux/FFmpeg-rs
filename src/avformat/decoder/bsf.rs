@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 压缩包过滤。只登记能真正处理的过滤器。一次缓存一个输入包，输出阶段才做格式转换。
 //! 这些过滤器均为一进一出，串联时共用一个包，不随链长累积排队的媒体数据。
+mod graph;
 use super::*;
 
 const AAC: i32 = 86018;
@@ -28,11 +29,13 @@ const fn descriptor(name: &'static CStr, ids: &'static [i32]) -> Filter {
         class: ptr::null(),
     }
 }
-static FILTERS: [Filter; 4] = [
+static FILTERS: [Filter; 6] = [
     descriptor(c"null", &[]),
     descriptor(c"h264_mp4toannexb", &[H264, 0]),
     descriptor(c"hevc_mp4toannexb", &[HEVC, 0]),
     descriptor(c"aac_adtstoasc", &[AAC, 0]),
+    descriptor(c"source", &[]),
+    descriptor(c"sink", &[]),
 ];
 static CHAIN: Filter = descriptor(c"bsf_list", &[]);
 
@@ -127,6 +130,9 @@ unsafe extern "C" fn av_bsf_iterate(opaque: *mut *mut c_void) -> *const Filter {
 unsafe extern "C" fn av_bsf_alloc(filter: *const Filter, slot: *mut *mut Bsf) -> i32 {
     if slot.is_null() || !(FILTERS.iter().any(|f| ptr::eq(f, filter)) || ptr::eq(filter, &CHAIN)) {
         return EINVAL;
+    }
+    if ptr::eq(filter, &FILTERS[4]) || ptr::eq(filter, &FILTERS[5]) {
+        return if cfg!(target_os = "macos") { -45 } else { -95 };
     }
     let mut p = av_mallocz(size_of::<Bsf>()).cast::<Bsf>();
     if p.is_null() {

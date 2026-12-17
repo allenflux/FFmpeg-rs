@@ -70,7 +70,7 @@ extern "C" fn av_log2_16bit(v: u32) -> i32 {
 const INVALID: Q = Q { num: 0, den: 0 };
 
 /// 返回最接近输入的有界分数和精确标记。达到上限时比较最后一个收敛分数和半收敛分数。
-fn reduce(num: i128, den: i128, max: i64) -> (Q, bool) {
+pub(crate) fn reduce(num: i128, den: i128, max: i64) -> (Q, bool) {
     if max <= 0 {
         return (INVALID, false);
     }
@@ -115,7 +115,7 @@ fn reduce(num: i128, den: i128, max: i64) -> (Q, bool) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_reduce(
+pub(crate) unsafe extern "C" fn av_reduce(
     out_num: *mut i32,
     out_den: *mut i32,
     num: i64,
@@ -163,7 +163,7 @@ extern "C" fn av_sub_q(a: Q, b: Q) -> Q {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn av_d2q(value: f64, max: i32) -> Q {
+pub(crate) extern "C" fn av_d2q(value: f64, max: i32) -> Q {
     if value.is_nan() {
         return INVALID;
     }

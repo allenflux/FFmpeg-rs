@@ -88,7 +88,7 @@ const _: () = {
 impl Default for SwsOptions {
     fn default() -> Self {
         Self {
-            class: null(),
+            class: sws_get_class().cast(),
             opaque: null_mut(),
             flags: 4,
             params: [DEFAULT; 2],
@@ -163,6 +163,7 @@ struct Sws {
     input: [i32; 4],
     output: [i32; 4],
     stage: Option<Stage>,
+    slices: Option<Slices>,
 }
 struct Stage {
     shape: [i32; 6],
@@ -192,7 +193,15 @@ extern "C" fn sws_alloc_context() -> *mut Sws {
                 input: BT601,
                 output: BT601,
                 stage: None,
+                slices: None,
             });
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if active.try_reserve(1).is_err() {
+                ptr::drop_in_place(p);
+                av_free(p.cast());
+                return null_mut();
+            }
+            active.insert(p.addr());
         }
     }
     p
@@ -202,6 +211,10 @@ unsafe extern "C" fn sws_freeContext(p: *mut Sws) {
     if !p.is_null() {
         // SAFETY: 指针来自 sws_alloc_context，调用方交回其独占所有权。
         unsafe {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p.addr());
             ptr::drop_in_place(p);
             av_free(p.cast());
         }
@@ -629,6 +642,16 @@ impl Kernel {
 }
 
 fn render(src: &Surface, dst: &Surface, o: SwsOptions, input: [i32; 4], output: [i32; 4]) {
+    render_rows(src, dst, o, input, output, 0..dst.h)
+}
+fn render_rows(
+    src: &Surface,
+    dst: &Surface,
+    o: SwsOptions,
+    input: [i32; 4],
+    output: [i32; 4],
+    rows: std::ops::Range<i32>,
+) {
     let main = Kernel {
         mode: o.mode(),
         params: o.params,
@@ -647,7 +670,8 @@ fn render(src: &Surface, dst: &Surface, o: SwsOptions, input: [i32; 4], output: 
             let (cw, chh) = dst.shape(ch);
             let sub = !dst.rgb() && matches!(ch, 1 | 2);
             let k = if sub { chroma } else { main };
-            for y in 0..chh {
+            let sy = if sub { dst.desc.sy } else { 0 };
+            for y in (rows.start >> sy)..ceil(rows.end, sy) {
                 for x in 0..cw {
                     let mut value = src.sample(k, ch, x, y, cw, chh);
                     if !dst.rgb() && ch != 3 && from.full != to.full {
@@ -669,7 +693,7 @@ fn render(src: &Surface, dst: &Surface, o: SwsOptions, input: [i32; 4], output: 
     // 以一个目标色度块为单位计算，奇数边界只平均实际存在的像素。
     let bw = 1 << dst.desc.sx;
     let bh = 1 << dst.desc.sy;
-    for row in (0..h).step_by(bh as usize) {
+    for row in rows.step_by(bh as usize) {
         for col in (0..w).step_by(bw as usize) {
             let mut us = 0.;
             let mut vs = 0.;
@@ -914,4 +938,248 @@ unsafe extern "C" fn sws_scale_frame(p: *mut Sws, dst: *mut AvFrame, src: *const
         render(&a, &b, o, s.input, s.output);
     }
     0
+}
+
+use crate::avformat::decoder::{av_frame_alloc, av_frame_free, av_frame_ref, av_frame_unref};
+use std::{
+    collections::HashSet,
+    sync::{LazyLock, Mutex},
+};
+static ACTIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
+
+#[unsafe(no_mangle)]
+extern "C" fn sws_test_primaries(id: i32, _out: i32) -> i32 {
+    i32::from(matches!(id, 1 | 2 | 4..=22 | 256))
+}
+#[unsafe(no_mangle)]
+extern "C" fn sws_test_transfer(id: i32, _out: i32) -> i32 {
+    i32::from(matches!(id,1|2|4..=8|11..=18))
+}
+
+// 切片接口要求保留帧引用。使用行标记支持乱序通知，各片段不得重叠。
+struct Slices {
+    src: *mut AvFrame,
+    dst: *mut AvFrame,
+    rows: Vec<bool>,
+    pending: usize,
+    shape: [i32; 6],
+}
+impl Drop for Slices {
+    fn drop(&mut self) {
+        // SAFETY: 两个帧头只由本对象持有，缓冲区引用计数随帧头归还。
+        unsafe {
+            av_frame_free(&mut self.src);
+            av_frame_free(&mut self.dst)
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sws_frame_start(p: *mut Sws, dst: *mut AvFrame, src: *const AvFrame) -> i32 {
+    // SAFETY: 对上下文和目标帧有独占访问权，源帧在本次调用期间只读。
+    unsafe {
+        let Some(s) = p.as_mut() else { return EINVAL };
+        let o = s.opt;
+        if !s.initialized
+            || !o.valid()
+            || s.slices.is_some()
+            || src.is_null()
+            || dst.is_null()
+            || ptr::eq(src, dst)
+            || ((*src).width, (*src).height, (*src).format) != (o.sw, o.sh, o.sf)
+        {
+            return EINVAL;
+        }
+        let mut set = Slices {
+            src: av_frame_alloc(),
+            dst: av_frame_alloc(),
+            rows: vec![],
+            pending: o.sh as usize,
+            shape: o.shape(),
+        };
+        if set.src.is_null()
+            || set.dst.is_null()
+            || set.pending > crate::limits::memory_bytes() / 128
+            || set.rows.try_reserve_exact(set.pending).is_err()
+        {
+            return ENOMEM;
+        }
+        set.rows.resize(set.pending, false);
+        let ret = av_frame_ref(set.src, src);
+        if ret < 0 {
+            return ret;
+        }
+        let allocate = (*dst).buf[0].is_null();
+        if allocate {
+            (*dst).width = o.dw;
+            (*dst).height = o.dh;
+            (*dst).format = o.df;
+            let ret = av_frame_get_buffer(dst, 0);
+            if ret < 0 {
+                return ret;
+            }
+        } else if ((*dst).width, (*dst).height, (*dst).format) != (o.dw, o.dh, o.df) {
+            return EINVAL;
+        }
+        let ret = av_frame_ref(set.dst, dst);
+        if ret < 0 {
+            if allocate {
+                av_frame_unref(dst)
+            }
+            return ret;
+        }
+        s.slices = Some(set);
+        0
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sws_frame_end(p: *mut Sws) {
+    // SAFETY: 释放上下文持有的帧引用，调用方自己的引用不受影响。
+    if let Some(s) = unsafe { p.as_mut() } {
+        s.slices = None
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sws_send_slice(p: *mut Sws, start: u32, height: u32) -> i32 {
+    // SAFETY: 当前上下文由调用方独占，所有行索引均经切片边界检查。
+    let Some(set) = unsafe { p.as_mut() }.and_then(|s| s.slices.as_mut()) else {
+        return EINVAL;
+    };
+    let Some(rows) = set
+        .rows
+        .get_mut(start as usize..start.saturating_add(height) as usize)
+    else {
+        return EINVAL;
+    };
+    if rows.is_empty() || rows.contains(&true) {
+        return EINVAL;
+    }
+    set.pending -= rows.len();
+    rows.fill(true);
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sws_receive_slice_alignment(p: *const Sws) -> u32 {
+    // SAFETY: 仅读取当前上下文的目标格式。
+    unsafe { p.as_ref() }
+        .and_then(|s| descriptor(s.opt.df))
+        .map_or(0, |d| 1 << d.sy)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sws_receive_slice(p: *mut Sws, start: u32, height: u32) -> i32 {
+    // SAFETY: 上下文持有已验证尺寸的输入和输出帧引用，渲染期间不释放。
+    unsafe {
+        let align = sws_receive_slice_alignment(p);
+        let Some(s) = p.as_ref() else { return EINVAL };
+        let Some(set) = s.slices.as_ref() else {
+            return EINVAL;
+        };
+        let o = s.opt;
+        if set.pending != 0 {
+            return if cfg!(target_os = "macos") { -35 } else { -11 };
+        }
+        let end = start.saturating_add(height);
+        if !o.valid()
+            || o.shape() != set.shape
+            || align == 0
+            || height == 0
+            || end > o.dh as u32
+            || !start.is_multiple_of(align)
+            || (end != o.dh as u32 && !height.is_multiple_of(align))
+        {
+            return EINVAL;
+        }
+        let (src, dst) = (&*set.src, &*set.dst);
+        let Some(a) = Surface::new(
+            o.sf,
+            o.sw,
+            o.sh,
+            src.data.as_ptr().cast(),
+            src.linesize.as_ptr(),
+        ) else {
+            return EINVAL;
+        };
+        let Some(b) = Surface::new(
+            o.df,
+            o.dw,
+            o.dh,
+            dst.data.as_ptr().cast(),
+            dst.linesize.as_ptr(),
+        ) else {
+            return EINVAL;
+        };
+        render_rows(&a, &b, o, s.input, s.output, start as i32..end as i32);
+        height as i32
+    }
+}
+
+pub(super) unsafe fn option(
+    obj: *mut c_void,
+    name: *const c_char,
+    value: Option<&str>,
+) -> Result<String, i32> {
+    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if !active.contains(&obj.addr()) {
+        return Err(-i32::from_le_bytes(*b"\xf8OPT"));
+    }
+    if name.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: 仅解引用已注册的对象，调用方串行修改且名称零终止。
+    unsafe {
+        let s = &mut *obj.cast::<Sws>();
+        if value.is_some() && (s.slices.is_some() || s.stage.is_some()) {
+            return Err(EINVAL);
+        }
+        let o = &mut s.opt;
+        let key = CStr::from_ptr(name).to_bytes();
+        if matches!(key, b"flags" | b"sws_flags") {
+            if let Some(v) = value {
+                o.flags = match v {
+                    "fast_bilinear" => 1,
+                    "bilinear" => 2,
+                    "bicubic" => 4,
+                    "neighbor" | "point" => 16,
+                    "area" => 32,
+                    "lanczos" => 512,
+                    _ => v.parse().map_err(|_| EINVAL)?,
+                }
+            }
+            return Ok(o.flags.to_string());
+        }
+        let target = match key {
+            b"srcw" => &mut o.sw,
+            b"srch" => &mut o.sh,
+            b"dstw" => &mut o.dw,
+            b"dsth" => &mut o.dh,
+            b"src_format" => &mut o.sf,
+            b"dst_format" => &mut o.df,
+            b"src_range" => &mut o.src_range,
+            b"dst_range" => &mut o.dst_range,
+            b"threads" => &mut o.threads,
+            b"gamma" => &mut o.gamma,
+            _ => return Err(-i32::from_le_bytes(*b"\xf8OPT")),
+        };
+        let pixel = key.ends_with(b"_format");
+        if let Some(v) = value {
+            let new = if pixel {
+                let id = v.parse().unwrap_or_else(|_| {
+                    std::ffi::CString::new(v).map_or(-1, |s| av_get_pix_fmt(s.as_ptr()))
+                });
+                descriptor(id).ok_or(EINVAL)?;
+                id
+            } else {
+                v.parse().map_err(|_| EINVAL)?
+            };
+            *target = new;
+        }
+        if pixel {
+            let p = av_get_pix_fmt_name(*target);
+            if p.is_null() {
+                return Err(EINVAL);
+            }
+            Ok(CStr::from_ptr(p).to_string_lossy().into_owned())
+        } else {
+            Ok(target.to_string())
+        }
+    }
 }

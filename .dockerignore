@@ -11,5 +11,8 @@
 !rust/avutil/
 !rust/avutil/src/
 !rust/avutil/src/port.rs
+!rust/timecode/
+!rust/timecode/src/
+!rust/timecode/src/port.rs
 !scripts/
 !scripts/static_cli.sh

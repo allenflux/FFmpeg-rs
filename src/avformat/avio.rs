@@ -1,5 +1,7 @@
 //! 同步文件、动态内存和调用方回调共用 AVIO 入口。回调和缓冲区由上层持有。
 //! 使用回调时，上层应在解除输入/输出上下文之后释放 AVIOContext。
+#[path = "extension/io.rs"]
+pub(super) mod extra;
 use super::*;
 use std::io::{Cursor, Write};
 
@@ -10,6 +12,8 @@ enum Storage {
     File(File),
     Memory(Cursor<Vec<u8>>),
     Callback,
+    Socket(std::net::TcpStream),
+    Listener(std::net::TcpListener),
 }
 
 #[repr(C)]
@@ -32,18 +36,20 @@ pub(super) struct Avio {
     checksum: usize,
     checksum_ptr: *mut u8,
     update: *const c_void,
-    pause: *const c_void,
-    read_seek: *const c_void,
+    pause: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+    read_seek: Option<unsafe extern "C" fn(*mut c_void, i32, i64, i32) -> i64>,
     seekable: i32,
     direct: i32,
     white: *mut c_char,
     black: *mut c_char,
-    write_type: *const c_void,
+    write_type: Option<unsafe extern "C" fn(*mut c_void, *const u8, i32, i32, i64) -> i32>,
     ignore: i32,
     ptr_max: *mut u8,
     read_bytes: i64,
     written_bytes: i64,
     storage: Storage,
+    replay: Vec<u8>,
+    marker: (i32, i64),
 }
 const _: () = assert!(std::mem::offset_of!(Avio, storage) == 208);
 impl Avio {
@@ -54,6 +60,8 @@ impl Avio {
             let p = io.as_mut_ptr();
             p.cast::<u8>().write_bytes(0, 208);
             ptr::addr_of_mut!((*p).storage).write(storage);
+            ptr::addr_of_mut!((*p).replay).write(Vec::new());
+            ptr::addr_of_mut!((*p).marker).write((3, NOPTS));
             (*p).write_flag = i32::from(write);
             (*p).seekable = 1;
             Box::into_raw(io.assume_init())
@@ -62,6 +70,7 @@ impl Avio {
     fn size(&mut self) -> io::Result<u64> {
         match &self.storage {
             Storage::File(f) => Ok(f.metadata()?.len()),
+            Storage::Socket(_) | Storage::Listener(_) => Err(io::ErrorKind::Unsupported.into()),
             Storage::Memory(c) => Ok(c.get_ref().len() as u64),
             Storage::Callback => {
                 let seek = self.seek.ok_or(io::ErrorKind::Unsupported)?;
@@ -84,14 +93,25 @@ impl Avio {
 }
 impl Read for Avio {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.write_flag != 0 {
+        if self.write_flag != 0 && !matches!(self.storage, Storage::Socket(_)) {
             return Err(self.fail(EINVAL));
         }
         if buf.is_empty() {
             return Ok(0);
         }
+        if !self.replay.is_empty() {
+            let n = buf.len().min(self.replay.len());
+            for b in &mut buf[..n] {
+                *b = self.replay.pop().unwrap_or(0)
+            }
+            self.pos = self.pos.saturating_add(n as i64);
+            self.eof = 0;
+            return Ok(n);
+        }
         let n = match &mut self.storage {
             Storage::File(f) => f.read(buf)?,
+            Storage::Socket(s) => s.read(buf)?,
+            Storage::Listener(_) => return Err(io::ErrorKind::Unsupported.into()),
             Storage::Memory(c) => c.read(buf)?,
             Storage::Callback => {
                 let Some(read) = self.read_packet else {
@@ -115,11 +135,13 @@ impl Read for Avio {
 }
 impl Write for Avio {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.write_flag == 0 {
+        if self.write_flag == 0 && !matches!(self.storage, Storage::Socket(_)) {
             return Err(self.fail(EINVAL));
         }
         let n = match &mut self.storage {
             Storage::File(f) => f.write(buf)?,
+            Storage::Socket(s) => s.write(buf)?,
+            Storage::Listener(_) => return Err(io::ErrorKind::Unsupported.into()),
             Storage::Memory(c) => {
                 let end = c.position().saturating_add(buf.len() as u64);
                 if end > (crate::limits::memory_bytes() / 4).min(i32::MAX as usize) as u64 {
@@ -131,12 +153,19 @@ impl Write for Avio {
                 c.write(buf)?
             }
             Storage::Callback => {
-                let Some(write) = self.write_packet else {
-                    return Err(self.fail(EINVAL));
-                };
                 let len = buf.len().min(i32::MAX as usize) as i32;
                 // SAFETY: 回调仅临时读取源切片，长度不超过 i32 上限。
-                match unsafe { write(self.opaque, buf.as_ptr(), len) } {
+                match unsafe {
+                    if let Some(typed) = self.write_type {
+                        let (kind, ts) = self.marker;
+                        self.marker = (if matches!(kind, 1 | 2) { 3 } else { kind }, NOPTS);
+                        typed(self.opaque, buf.as_ptr(), len, kind, ts)
+                    } else if let Some(write) = self.write_packet {
+                        write(self.opaque, buf.as_ptr(), len)
+                    } else {
+                        return Err(self.fail(EINVAL));
+                    }
+                } {
                     n if n < 0 => return Err(self.fail(n)),
                     n if n > len || n == 0 && len != 0 => return Err(self.fail(INVALID)),
                     n => n as usize,
@@ -161,6 +190,9 @@ impl Seek for Avio {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let pos = match &mut self.storage {
             Storage::File(f) => f.seek(to)?,
+            Storage::Socket(_) | Storage::Listener(_) => {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
             Storage::Memory(c) => c.seek(to)?,
             Storage::Callback => {
                 let (off, kind) = match to {
@@ -297,6 +329,13 @@ unsafe extern "C" fn avio_open(pp: *mut *mut Avio, url: *const c_char, flags: i3
         if url.is_null() || flags & 3 == 0 {
             return EINVAL;
         }
+        if CStr::from_ptr(url)
+            .to_bytes()
+            .windows(3)
+            .any(|s| s == b"://")
+        {
+            return extra::network(pp, url, flags, null_mut());
+        }
         let url = CStr::from_ptr(url).to_bytes();
         let url = url.strip_prefix(b"file:").unwrap_or(url);
         if url.windows(3).any(|s| s == b"://") {
@@ -340,7 +379,12 @@ unsafe extern "C" fn avio_open2(
         }
     }
     // SAFETY: 与 avio_open 的参数契约相同。
-    unsafe { avio_open(pp, url, flags) }
+    unsafe {
+        if !url.is_null() && CStr::from_ptr(url).to_bytes().starts_with(b"tcp://") {
+            return extra::network(pp, url, flags, _opts);
+        }
+        avio_open(pp, url, flags)
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_close(p: *mut Avio) -> i32 {

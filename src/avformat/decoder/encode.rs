@@ -13,6 +13,7 @@ static ENCODER: Codec = Codec {
     id: H264,
     capabilities: 0,
     max_lowres: 0,
+    skip_frame_fill_param: false,
     priv_class: ptr::null(),
     profiles: ptr::null(),
     wrapper_name: ptr::null(),
@@ -27,6 +28,10 @@ extern "C" fn avcodec_find_encoder(id: i32) -> *const c_void {
     if id == H264 {
         descriptor()
     } else {
+        let sub = subtitle::by_id(id, true);
+        if !sub.is_null() {
+            return sub;
+        }
         audio::by_id(id, true)
     }
 }
@@ -41,6 +46,10 @@ unsafe extern "C" fn avcodec_find_encoder_by_name(name: *const c_char) -> *const
     match name.to_bytes() {
         b"h264" | b"libx264" => descriptor(),
         _ => {
+            let sub = subtitle::by_name(name, true);
+            if !sub.is_null() {
+                return sub;
+            }
             let encoder = audio::by_name(name, true);
             if encoder.is_null() {
                 hardware::find(name, true)
@@ -56,7 +65,9 @@ extern "C" fn av_codec_is_encoder(codec: *const c_void) -> i32 {
     i32::from(
         codec == descriptor()
             || matches!(
-                hardware::identify(codec).or_else(|| audio::identify(codec)),
+                hardware::identify(codec)
+                    .or_else(|| audio::identify(codec))
+                    .or_else(|| subtitle::identify(codec)),
                 Some((true, _))
             ),
     )
@@ -67,7 +78,9 @@ extern "C" fn av_codec_is_decoder(codec: *const c_void) -> i32 {
         codec == avcodec_find_decoder(H264)
             || codec == avcodec_find_decoder(HEVC)
             || matches!(
-                hardware::identify(codec).or_else(|| audio::identify(codec)),
+                hardware::identify(codec)
+                    .or_else(|| audio::identify(codec))
+                    .or_else(|| subtitle::identify(codec)),
                 Some((false, _))
             ),
     )
@@ -86,7 +99,8 @@ unsafe extern "C" fn av_codec_iterate(opaque: *mut *mut c_void) -> *const c_void
     ]
     .into_iter()
     .chain(hardware::entries())
-    .chain(audio::entries());
+    .chain(audio::entries())
+    .chain(subtitle::entries());
     if !state.is_null() {
         all.find(|&p| ptr::eq(p, *state));
     }
@@ -523,4 +537,28 @@ unsafe extern "C" fn avcodec_receive_packet(ctx: *mut CodecContext, pkt: *mut Pa
         state.pending = None;
         Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avcodec_encode_reconfigure(
+    p: *mut CodecContext,
+    opts: *mut *mut crate::dict::Dict,
+) -> i32 {
+    // SAFETY: 上下文由本库分配，字典只读验证，失败时不消耗任何选项。
+    unsafe {
+        if opts.is_null()
+            || (*opts).is_null()
+            || avcodec_is_open(p) == 0
+            || av_codec_is_encoder((*p).codec) == 0
+        {
+            return EINVAL;
+        }
+        let codec = &*(*p).codec.cast::<Codec>();
+        // 当前编码器均未声明 AV_CODEC_CAP_ENCODER_RECONF，不能以静默忽略参数代替重配。
+        if codec.capabilities & 4 == 0 {
+            return ENOSYS;
+        }
+        // 与原接口相同，若描述符声明可重配而实现中没有处理器，属于后端内部错误。
+        -i32::from_le_bytes(*b"BUG!")
+    }
 }

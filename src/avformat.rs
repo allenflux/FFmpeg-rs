@@ -6,8 +6,10 @@
 mod avio;
 pub(crate) mod decoder;
 mod directory;
+mod extension;
 mod helpers;
 mod output;
+mod queues;
 mod seek;
 use crate::avutil::{av_free, av_mallocz};
 use rff_core::{CodecId, Error, MediaType, PixelFormat, SampleFormat};
@@ -398,6 +400,7 @@ struct AvStream {
     event_flags: i32,
     r_frame_rate: Ratio,
     pts_wrap_bits: i32,
+    aux: Option<Box<extension::StreamState>>,
 }
 
 #[repr(C)]
@@ -432,19 +435,25 @@ struct Context {
     // 从 packet_size 到 recursion_limit 的未实现字段，完整预留上游公开布局。
     pre_flags: [u8; 8],
     flags: i32,
-    pre_metadata: [u8; 60],
+    pre_metadata: [u8; 32],
+    nb_programs: u32,
+    programs: *mut *mut extension::Program,
+    codecs: [u8; 16],
     metadata: *mut crate::dict::Dict,
-    reserved: [u8; 284],
+    reserved: [u8; 224],
+    control: Option<unsafe extern "C" fn(*mut Context, i32, *mut c_void, usize) -> i32>,
+    reserved_end: [u8; 52],
     seek_flags: i32,
     // 以下为私有状态，不能使用 sizeof(AVFormatContext) 在调用方分配。
     input: Option<Input>,
     output: Option<output::Output>,
+    extra: extension::Extras,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<BufferRef>() == 24 && size_of::<Packet>() == 104);
-    assert!(size_of::<Parameters>() == 184 && size_of::<AvStream>() == 216);
+    assert!(size_of::<Parameters>() == 184 && std::mem::offset_of!(AvStream, aux) == 216);
     assert!(size_of::<InputFormat>() == 56);
     assert!(std::mem::offset_of!(Context, seek_flags) == 484);
     assert!(std::mem::offset_of!(Context, input) == 488);
@@ -462,7 +471,6 @@ struct Input {
     budget: Arc<AtomicUsize>,
     tracks: Vec<Track>,
     pointers: Vec<*mut AvStream>,
-    url: CString,
     name: CString,
     long_name: CString,
     format: InputFormat,
@@ -516,7 +524,7 @@ macro_rules! codecs {
                 65557 => c"pcm_f32le",
                 65559 => c"pcm_f64le",
                 0 => c"none",
-                _ => c"unknown_codec",
+                _ => decoder::catalog::name(id),
             }.as_ptr()
         }
     }
@@ -623,6 +631,7 @@ fn track(mut s: Stream) -> Result<Track, i32> {
         },
         _ => ZERO,
     };
+    st.av_class = extension::av_stream_get_class();
     st.index = s.index.try_into().map_err(|_| INVALID)?;
     st.id = st.index;
     st.time_base = Ratio {
@@ -876,7 +885,7 @@ fn check_index(file: &mut (impl Read + Seek), len: u64) -> io::Result<()> {
 
 impl Context {
     fn open(&mut self, url: &CStr, forced: Option<&str>) -> Result<(), i32> {
-        if self.input.is_some() || self.output.is_some() {
+        if self.input.is_some() || self.output.is_some() || self.nb_streams != 0 {
             return Err(ENOSYS);
         }
         #[cfg(unix)]
@@ -990,7 +999,11 @@ impl Context {
             tracks.push(t);
         }
         // 从此不再向 tracks 追加元素，直到关闭上下文，所有 C 指针的地址保持不变。
+        let mut index_budget = (crate::limits::memory_bytes() / 64).min(16 << 20);
         for t in &mut tracks {
+            if let Some(idx) = demux.sample_index() {
+                extension::load_index(&mut t.stream, idx, &mut index_budget)
+            }
             if !t.extra.is_empty() {
                 t.params.extradata = t.extra.as_mut_ptr();
             }
@@ -1010,16 +1023,24 @@ impl Context {
             budget,
             tracks,
             pointers,
-            url: url.to_owned(),
             name: CString::new(name).map_err(|_| INVALID)?,
             long_name: CString::new(fmt.long_name).map_err(|_| INVALID)?,
             format,
             _owned_io: owned,
         });
         input.format.name = input.name.as_ptr();
+        input.format.codec_tag = extension::codec_tags(fmt.name);
         input.format.long_name = input.long_name.as_ptr();
         self.iformat = &input.format;
-        self.url = input.url.as_ptr().cast_mut();
+        // SAFETY: 公开 URL 的所有权属于上下文，允许调用方通过 av_freep 和 av_strdup 替换。
+        unsafe {
+            let owned = crate::avutil::av_strdup(url.as_ptr());
+            if owned.is_null() {
+                return Err(ENOMEM);
+            }
+            av_free(self.url.cast());
+            self.url = owned;
+        }
         self.nb_streams = input.pointers.len() as u32;
         self.streams = input.pointers.as_mut_ptr();
         self.duration = duration;
@@ -1042,6 +1063,8 @@ extern "C" fn avformat_alloc_context() -> *mut Context {
         unsafe {
             ptr::addr_of_mut!((*p).input).write(None);
             ptr::addr_of_mut!((*p).output).write(None);
+            ptr::addr_of_mut!((*p).extra).write(extension::Extras::default());
+            (*p).av_class = extension::avformat_get_class();
             (*p).duration = NOPTS;
             (*p).start_time = NOPTS;
         }
@@ -1054,6 +1077,8 @@ unsafe extern "C" fn avformat_free_context(p: *mut Context) {
     if !p.is_null() {
         // SAFETY: p 来自本模块，先析构文件、轨道和字符串，再释放整个分配。
         unsafe {
+            extension::release(&mut *p);
+            av_free((*p).url.cast());
             crate::dict::av_dict_free(&mut (*p).metadata);
             ptr::drop_in_place(p);
             av_free(p.cast());
@@ -1226,6 +1251,10 @@ unsafe extern "C" fn av_read_frame(p: *mut Context, pkt: *mut Packet) -> i32 {
     };
     // SAFETY: 输出包已在上面写入有效的空值。
     let pkt = unsafe { &mut *pkt };
+    if let Some(pic) = c.extra.pictures.pop_front() {
+        *pkt = pic;
+        return 0;
+    }
     match catch_unwind(AssertUnwindSafe(|| input.next(pkt))) {
         Ok(Ok(())) => 0,
         Ok(Err(code)) => code,

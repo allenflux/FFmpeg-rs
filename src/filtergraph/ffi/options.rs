@@ -1,13 +1,15 @@
 //! av_opt_* 同时服务滤镜和重采样上下文，各模块先核对登记地址再读写对象。
 use super::*;
+mod generic;
 use crate::dict::{Dict, av_dict_iterate, av_dict_set};
+pub(super) use generic::av_opt_set_dict2 as apply_dict;
 use std::{
     collections::HashSet,
     sync::{LazyLock, Mutex},
 };
 
 static ACTIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
-const NOT_FOUND: i32 = -i32::from_le_bytes(*b"\xf8OPT");
+pub(super) const NOT_FOUND: i32 = -i32::from_le_bytes(*b"\xf8OPT");
 
 pub(super) fn track(p: *mut Context) {
     ACTIVE
@@ -17,6 +19,9 @@ pub(super) fn track(p: *mut Context) {
 }
 impl Drop for Context {
     fn drop(&mut self) {
+        // SAFETY: 硬件池引用由源端独占，图与其连线均已解除关联。
+        unsafe { av_buffer_unref((&raw mut self.params.hardware).cast()) }
+
         ACTIVE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -25,16 +30,27 @@ impl Drop for Context {
 }
 
 pub(super) fn pixel(s: &str) -> Fallible<i32> {
-    match s {
-        "gray" | "gray8" | "8" => Ok(8),
-        _ => match s.parse::<i32>() {
-            Ok(n) if PIXELS.iter().any(|p| p.0 == n) => Ok(n),
-            _ => pixel_id(PixelFormat::from_name(s).ok_or(EINVAL)?),
-        },
+    if let Ok(n) = s.parse::<i32>()
+        && (n == -1 || !crate::convert::image::av_get_pix_fmt_name(n).is_null())
+    {
+        return Ok(n);
     }
+    let name = CString::new(s).map_err(|_| EINVAL)?;
+    // SAFETY: 像素格式名称的临时缓冲区在查询期间有效。
+    let n = unsafe { crate::convert::image::av_get_pix_fmt(name.as_ptr()) };
+    if n < 0 { Err(EINVAL) } else { Ok(n) }
 }
 fn recognized(kind: &str, key: &str) -> bool {
     match kind {
+        "abuffer" => matches!(
+            key,
+            "time_base"
+                | "sample_rate"
+                | "sample_fmt"
+                | "channel_layout"
+                | "ch_layout"
+                | "channels"
+        ),
         "buffer" => matches!(
             key,
             "video_size"
@@ -52,14 +68,37 @@ fn recognized(kind: &str, key: &str) -> bool {
                 | "range"
         ),
         "buffersink" => matches!(key, "pixel_formats" | "pix_fmts"),
-        "scale" => matches!(key, "w" | "h" | "width" | "height"),
+        "scale" => matches!(key, "w" | "h" | "width" | "height" | "flags"),
         "crop" | "pad" => matches!(key, "w" | "h" | "x" | "y" | "width" | "height"),
         "overlay" => matches!(key, "x" | "y"),
         "hstack" | "vstack" => key == "inputs",
+        "xstack" => matches!(key, "inputs" | "layout" | "grid" | "fill" | "shortest"),
+        "eq" => matches!(
+            key,
+            "brightness" | "contrast" | "saturation" | "gamma" | "enable"
+        ),
+        "boxblur" => matches!(
+            key,
+            "lr" | "lp"
+                | "cr"
+                | "cp"
+                | "luma_radius"
+                | "luma_power"
+                | "chroma_radius"
+                | "chroma_power"
+                | "enable"
+        ),
+        "drawbox" => matches!(
+            key,
+            "x" | "y" | "w" | "h" | "color" | "c" | "thickness" | "t" | "enable"
+        ),
         "split" => key == "outputs",
         "format" => key == "pix_fmts",
         "transpose" => key == "dir",
-        "setpts" => key == "expr",
+        "setpts" | "select" => key == "expr",
+        "volume" => key == "volume",
+        "thumbnail" => key == "n",
+        "setrange" => key == "range",
         "fade" => matches!(
             key,
             "t" | "type"
@@ -76,14 +115,19 @@ fn recognized(kind: &str, key: &str) -> bool {
     }
 }
 
-unsafe fn set(obj: *mut c_void, name: *const c_char, value: &str) -> Fallible<()> {
+unsafe fn set(obj: *mut c_void, name: *const c_char, value: &str, flags: i32) -> Fallible<()> {
     if !ACTIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&obj.addr())
     {
         // SAFETY: 重采样模块也会核对注册表，未知对象不会被强制解释成具体结构。
-        return unsafe { crate::convert::set_option(obj, name, value) };
+        return unsafe {
+            match crate::convert::set_option(obj, name, value) {
+                Err(NOT_FOUND) => generic::set(obj, name, value, flags),
+                result => result,
+            }
+        };
     }
     // SAFETY: 注册表只保存本库分配的滤镜上下文。调用者负责对同一个图串行访问。
     let c = unsafe { &mut *obj.cast::<Context>() };
@@ -125,30 +169,35 @@ unsafe extern "C" fn av_opt_set(
     obj: *mut c_void,
     name: *const c_char,
     value: *const c_char,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
     // SAFETY: 传入的键值为 C 字符串，set 仅写入登记的有效对象。
-    status(|| unsafe { set(obj, name, text(value)?) })
+    status(|| unsafe {
+        if value.is_null() {
+            return generic::nullable(obj, name, flags, true).map(|_| ());
+        }
+        set(obj, name, text(value)?, flags)
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_int(
     obj: *mut c_void,
     name: *const c_char,
     value: i64,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
     // SAFETY: 键名以 NUL 结尾，set 在借用期间完成数值复制。
-    status(|| unsafe { set(obj, name, &value.to_string()) })
+    status(|| unsafe { set(obj, name, &value.to_string(), flags) })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_q(
     obj: *mut c_void,
     name: *const c_char,
     q: Ratio,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
     // SAFETY: 有效键名和独占对象传入统一的选项写入函数。
-    status(|| unsafe { set(obj, name, &format!("{}/{}", q.num, q.den)) })
+    status(|| unsafe { set(obj, name, &format!("{}/{}", q.num, q.den), flags) })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_image_size(
@@ -156,10 +205,10 @@ unsafe extern "C" fn av_opt_set_image_size(
     name: *const c_char,
     w: i32,
     h: i32,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
     // SAFETY: set 对临时尺寸字符串只做复制，不保存该字符串的地址。
-    status(|| unsafe { set(obj, name, &format!("{w}x{h}")) })
+    status(|| unsafe { set(obj, name, &format!("{w}x{h}"), flags) })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_pixel_fmt(
@@ -186,13 +235,13 @@ unsafe extern "C" fn av_opt_set_double(
     obj: *mut c_void,
     name: *const c_char,
     value: f64,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
     if !value.is_finite() {
         return EINVAL;
     }
     // SAFETY: 数值会在临时字符串释放前写入独占的滤镜对象。
-    status(|| unsafe { set(obj, name, &value.to_string()) })
+    status(|| unsafe { set(obj, name, &value.to_string(), flags) })
 }
 
 #[unsafe(no_mangle)]
@@ -203,7 +252,7 @@ unsafe extern "C" fn avfilter_init_dict(ctx: *mut Context, dict: *mut *mut Dict)
         if !dict.is_null() {
             let mut prev = ptr::null();
             while let Some(entry) = av_dict_iterate(*dict, prev).as_ref() {
-                match set(ctx.cast(), entry.key, text(entry.value)?) {
+                match set(ctx.cast(), entry.key, text(entry.value)?, 1) {
                     Ok(()) => consumed.push(CStr::from_ptr(entry.key).to_owned()),
                     Err(NOT_FOUND) => {}
                     Err(e) => return Err(e),
@@ -223,14 +272,19 @@ unsafe extern "C" fn avfilter_init_dict(ctx: *mut Context, dict: *mut *mut Dict)
     })
 }
 
-unsafe fn get(obj: *const c_void, name: *const c_char) -> Fallible<String> {
+unsafe fn get(obj: *const c_void, name: *const c_char, flags: i32) -> Fallible<String> {
     if !ACTIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&obj.addr())
     {
         // SAFETY: 查询仅在对象已登记且调用方保证存活期间借用对象和键名。
-        return unsafe { crate::convert::get_option(obj, name) };
+        return unsafe {
+            match crate::convert::get_option(obj, name) {
+                Err(NOT_FOUND) => generic::get(obj, name, flags),
+                result => result,
+            }
+        };
     }
     // SAFETY: 只有本库创建且尚未释放的滤镜能进入此分支。
     let c = unsafe { &*obj.cast::<Context>() };
@@ -288,7 +342,7 @@ unsafe fn get(obj: *const c_void, name: *const c_char) -> Fallible<String> {
 unsafe extern "C" fn av_opt_get(
     obj: *const c_void,
     name: *const c_char,
-    _flags: i32,
+    flags: i32,
     out: *mut *mut u8,
 ) -> i32 {
     // SAFETY: 调用方提供可写指针槽。成功时交还可用 av_free 释放的新字符串。
@@ -297,7 +351,10 @@ unsafe extern "C" fn av_opt_get(
             return Err(EINVAL);
         }
         *out = null_mut();
-        let value = CString::new(get(obj, name)?).map_err(|_| EINVAL)?;
+        if flags & 4 != 0 && generic::nullable(obj, name, flags, false) == Ok(true) {
+            return Ok(());
+        }
+        let value = CString::new(get(obj, name, flags)?).map_err(|_| EINVAL)?;
         *out = av_strdup(value.as_ptr()).cast();
         if (*out).is_null() {
             return Err(ENOMEM);
@@ -311,7 +368,7 @@ macro_rules! getter {
         unsafe extern "C" fn $fn_name(
             obj: *const c_void,
             name: *const c_char,
-            _flags: i32,
+            flags: i32,
             out: *mut $ty,
         ) -> i32 {
             // SAFETY: 目标由调用者按返回类型分配，解析成功才写入。
@@ -319,7 +376,12 @@ macro_rules! getter {
                 if out.is_null() {
                     return Err(EINVAL);
                 }
-                let value = get(obj, name)?;
+                let value =
+                    if matches!(stringify!($fn_name), "av_opt_get_int" | "av_opt_get_double") {
+                        generic::numeric(obj, name, flags).or_else(|_| get(obj, name, flags))?
+                    } else {
+                        get(obj, name, flags)?
+                    };
                 out.write(($parse)(&value)?);
                 Ok(())
             })
@@ -340,7 +402,7 @@ getter!(av_opt_get_double, f64, |s: &str| s
 unsafe extern "C" fn av_opt_get_image_size(
     obj: *const c_void,
     name: *const c_char,
-    _flags: i32,
+    flags: i32,
     w: *mut i32,
     h: *mut i32,
 ) -> i32 {
@@ -349,7 +411,7 @@ unsafe extern "C" fn av_opt_get_image_size(
         if w.is_null() || h.is_null() {
             return Err(EINVAL);
         }
-        let value = get(obj, name)?;
+        let value = get(obj, name, flags)?;
         let (width, height) = value.split_once('x').ok_or(EINVAL)?;
         w.write(width.parse().map_err(|_| EINVAL)?);
         h.write(height.parse().map_err(|_| EINVAL)?);
@@ -365,6 +427,14 @@ unsafe extern "C" fn av_opt_set_bin(
     size: i32,
     flags: i32,
 ) -> i32 {
+    if !ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&obj.addr())
+    {
+        // SAFETY: 调用者按 size 提供二进制数据，通用接口先核实选项类型。
+        return status(|| unsafe { generic::set_binary(obj, name, value, size, flags) });
+    }
     // 兼容旧版 av_opt_set_int_list 指定单一接收端像素格式。
     if value.is_null()
         || size != 4

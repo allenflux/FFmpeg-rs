@@ -32,7 +32,7 @@ macro_rules! format_entry {
                 long_name: $desc.as_ptr(),
                 flags: 0,
                 extensions: $ext.as_ptr(),
-                codec_tag: ptr::null(),
+                codec_tag: extension::codec_tags($name),
                 priv_class: ptr::null(),
                 mime_type: $mime.as_ptr(),
             },
@@ -45,7 +45,7 @@ macro_rules! format_entry {
                 video: $v,
                 subtitle: 0,
                 flags: $flags,
-                codec_tag: ptr::null(),
+                codec_tag: extension::codec_tags($name),
                 class: ptr::null(),
             },
         }
@@ -200,10 +200,16 @@ unsafe extern "C" fn av_guess_format(
     mime: *const c_char,
 ) -> *const OutputFormat {
     // SAFETY: 三个参数均为可空的 C 字符串。
-    unsafe { select(string(name), string(path), string(mime)) }.map_or(ptr::null(), |f| &f.output)
+    unsafe {
+        let name = string(name);
+        select(name, string(path), string(mime)).map_or_else(
+            || extension::device::lookup(false, Some(name), 0).cast(),
+            |f| &f.output,
+        )
+    }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_find_input_format(name: *const c_char) -> *const InputFormat {
+pub(super) unsafe extern "C" fn av_find_input_format(name: *const c_char) -> *const InputFormat {
     // SAFETY: name 由调用方持有。
     let name = unsafe { string(name) };
     FORMATS
@@ -214,25 +220,40 @@ unsafe extern "C" fn av_find_input_format(name: *const c_char) -> *const InputFo
                 .split(|b| *b == b',')
                 .any(|x| x.eq_ignore_ascii_case(name))
         })
-        .map_or(ptr::null(), |f| &f.input)
+        .map_or_else(
+            || extension::device::lookup(true, Some(name), 0).cast(),
+            |f| &f.input,
+        )
 }
-unsafe fn next(pp: *mut *mut c_void) -> Option<&'static Format> {
-    // SAFETY: 迭代器的初值为空，之后是本模块写入的索引，不解引用其值。
-    let p = unsafe { pp.as_mut() }?;
+unsafe fn next(pp: *mut *mut c_void, input: bool) -> *const c_void {
+    // SAFETY: 迭代器初值为空，后续是本模块写入的索引，不解引用其值。
+    let Some(p) = (unsafe { pp.as_mut() }) else {
+        return ptr::null();
+    };
     let i = *p as usize;
-    let f = FORMATS.get(i)?;
-    *p = ptr::without_provenance_mut(i + 1);
-    Some(f)
+    let found = if let Some(f) = FORMATS.get(i) {
+        if input {
+            ptr::from_ref(&f.input).cast()
+        } else {
+            ptr::from_ref(&f.output).cast()
+        }
+    } else {
+        extension::device::lookup(input, None, i - FORMATS.len())
+    };
+    if !found.is_null() {
+        *p = ptr::without_provenance_mut(i + 1)
+    }
+    found
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_muxer_iterate(pp: *mut *mut c_void) -> *const OutputFormat {
     // SAFETY: 迭代状态由上层独占。
-    unsafe { next(pp) }.map_or(ptr::null(), |f| &f.output)
+    unsafe { next(pp, false).cast() }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_demuxer_iterate(pp: *mut *mut c_void) -> *const InputFormat {
     // SAFETY: 迭代状态由上层独占。
-    unsafe { next(pp) }.map_or(ptr::null(), |f| &f.input)
+    unsafe { next(pp, true).cast() }
 }
 #[unsafe(no_mangle)]
 extern "C" fn avformat_query_codec(p: *const OutputFormat, id: i32, _compliance: i32) -> i32 {
@@ -288,7 +309,6 @@ unsafe extern "C" fn av_match_ext(file: *const c_char, list: *const c_char) -> i
 
 pub(super) struct Output {
     format: &'static Format,
-    _url: CString,
     streams: Vec<*mut AvStream>,
     mux: Option<Box<dyn Muxer>>,
     ended: bool,
@@ -340,13 +360,17 @@ unsafe extern "C" fn avformat_alloc_output_context2(
     if p.is_null() {
         return ENOMEM;
     }
-    // SAFETY: 上下文刚分配，字符串由私有状态持有，直至上下文释放。
+    // SAFETY: 上下文刚分配。URL 使用同一套 av_malloc 分配器，允许调用方替换后再销毁。
     unsafe {
         (*p).oformat = ptr::from_ref(&f.output).cast();
-        (*p).url = url.as_ptr().cast_mut();
+        (*p).url = crate::avutil::av_strdup(url.as_ptr());
+        if (*p).url.is_null() {
+            avformat_free_context(p);
+            return ENOMEM;
+        }
+
         (*p).output = Some(Output {
             format: f,
-            _url: url,
             streams: Vec::new(),
             mux: None,
             ended: false,
@@ -360,15 +384,20 @@ unsafe extern "C" fn avformat_alloc_output_context2(
     0
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn avformat_new_stream(p: *mut Context, _codec: *const c_void) -> *mut AvStream {
+pub(super) unsafe extern "C" fn avformat_new_stream(
+    p: *mut Context,
+    _codec: *const c_void,
+) -> *mut AvStream {
     // SAFETY: 上层独占已经分配的输出上下文。
     let Some(c) = (unsafe { p.as_mut() }) else {
         return null_mut();
     };
-    let Some(o) = c.output.as_mut() else {
-        return null_mut();
+    let streams = match c.output.as_mut() {
+        Some(o) if !o.ended && o.mux.is_none() => &mut o.streams,
+        None if c.input.is_none() => &mut c.extra.standalone,
+        _ => return null_mut(),
     };
-    if o.mux.is_some() || o.ended || o.streams.len() >= 128 || o.streams.try_reserve(1).is_err() {
+    if streams.len() >= 128 || streams.try_reserve(1).is_err() {
         return null_mut();
     }
     let par = decoder::avcodec_parameters_alloc();
@@ -377,8 +406,9 @@ unsafe extern "C" fn avformat_new_stream(p: *mut Context, _codec: *const c_void)
     }
     // SAFETY: 公开布局只包含允许零值的字段，时间戳和包另按原语义初始化。
     let mut s: Box<AvStream> = Box::new(unsafe { std::mem::zeroed() });
+    s.av_class = extension::av_stream_get_class();
     s.codecpar = par;
-    s.index = o.streams.len() as i32;
+    s.index = streams.len() as i32;
     s.time_base = ZERO;
     s.start_time = NOPTS;
     s.duration = NOPTS;
@@ -387,9 +417,9 @@ unsafe extern "C" fn avformat_new_stream(p: *mut Context, _codec: *const c_void)
     s.r_frame_rate = ZERO;
     s.attached_pic = Packet::blank();
     let result = Box::into_raw(s);
-    o.streams.push(result);
-    c.streams = o.streams.as_mut_ptr();
-    c.nb_streams = o.streams.len() as u32;
+    streams.push(result);
+    c.streams = streams.as_mut_ptr();
+    c.nb_streams = streams.len() as u32;
     result
 }
 

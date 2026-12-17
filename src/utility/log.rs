@@ -154,7 +154,7 @@ fn append(output: &mut Vec<u8>, s: &[u8]) {
 }
 
 /// 调用者按 printf 的实参提升规则传入参数。未知格式立即停止，避免错误解释后续指针。
-unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
+pub(crate) unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     if fmt.is_null() {
         return out;
@@ -505,5 +505,30 @@ unsafe extern "C" fn av_log_once(
     unsafe {
         av_vlog(ctx, if *state == 0 { first } else { next }, fmt, args);
         *state = 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avpriv_report_missing_feature(
+    ctx: *mut c_void,
+    fmt: *const c_char,
+    args: ...
+) {
+    // SAFETY: 保留上层注册的日志回调和原可变参数类型。
+    unsafe {
+        av_vlog(ctx, 24, fmt, args);
+        av_log(ctx, 24, c" is not implemented in this build.\n".as_ptr())
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avpriv_request_sample(ctx: *mut c_void, fmt: *const c_char, args: ...) {
+    // SAFETY: 仅生成警告，不读取或上传用户媒体。
+    unsafe {
+        av_vlog(ctx, 24, fmt, args);
+        av_log(
+            ctx,
+            24,
+            c" is not implemented in this build. A sample is needed to investigate.\n".as_ptr(),
+        )
     }
 }

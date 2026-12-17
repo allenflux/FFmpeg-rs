@@ -46,7 +46,11 @@ fn pack_nv12(v: &rff_core::VideoFrame) -> rff_core::Result<Vec<u8>> {
             "NVENC 需要预算内的偶数尺寸 YUV420P 帧",
         ));
     }
-    let mut buf = vec![0; w * h * 3 / 2];
+    let bytes = w * h * 3 / 2;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes)
+        .map_err(|_| rff_core::Error::invalid("NV12 暂存区内存不足"))?;
+    buf.resize(bytes, 0);
     for plane in 0..3 {
         let (width, rows) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
         let stride = v.strides[plane];
@@ -87,19 +91,84 @@ mod tests {
 }
 
 mod device;
-pub(crate) use device::device_index;
+#[cfg(nvidia)]
+pub(crate) use device::frames::VideoBudget;
+pub(crate) use device::{
+    device_index,
+    frames::{valid_cuda_frame, valid_pool},
+};
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{LazyLock, Mutex},
 };
 
-static SURFACES: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
+type Allocations = BTreeMap<u64, (usize, usize)>;
+static SURFACES: LazyLock<Mutex<Allocations>> = LazyLock::new(Default::default);
 
 /// 检查缓冲区是否为设备地址，禁止通用写时复制路径在 CPU 上解引用显存。
 pub(crate) fn is_surface(address: *mut u8) -> bool {
     SURFACES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&(address.addr() as u64))
+        .range(..=address.addr() as u64)
+        .next_back()
+        .is_some_and(|(&base, &(_, bytes))| address.addr() as u64 - base < bytes as u64)
+}
+
+// 主机平面可能使用负行宽，必须校验整个覆盖区间，而不仅是第一个地址。
+fn overlaps_surface(start: usize, end: usize) -> bool {
+    if start >= end {
+        return true;
+    }
+    SURFACES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..end as u64)
+        .next_back()
+        .is_some_and(|(&base, &(_, bytes))| base.saturating_add(bytes as u64) > start as u64)
+}
+
+mod vulkan;
+
+// 只在集成测试里调用库入口。业务 CLI 仍然必须通过 cgroup v2 硬限制检查。
+// 输入固定为 75 帧的合成 H.264。要求调用者在独立目录中准备样本，禁止覆盖已有文件。
+#[cfg(all(test, nvidia))]
+#[test]
+#[ignore = "需要可用的 NVIDIA 驱动、视频引擎和独立测试目录"]
+fn cuda_transcode_synthetic() {
+    use std::{ffi::OsString, path::Path};
+    let mut input = "src.mp4";
+    assert!(Path::new(input).is_file());
+    for (codec, out) in [
+        ("h264_nvenc", "a.mp4"),
+        ("hevc_nvenc", "b.mp4"),
+        ("h264_nvenc", "c.mp4"),
+    ] {
+        assert!(!Path::new(out).exists());
+        let args = [
+            "-hwaccel",
+            "cuda",
+            "-hwaccel_device",
+            "0",
+            "-i",
+            input,
+            "-an",
+            "-c:v",
+            codec,
+            "-b:v",
+            "2M",
+            "-g",
+            "25",
+            "-preset",
+            "p4",
+            out,
+        ]
+        .map(OsString::from);
+        crate::media::run(&args).unwrap_or_else(|e| panic!("{input} -> {codec} 失败，{e}"));
+        let size = std::fs::metadata(out).unwrap().len();
+        assert!(size > 0);
+        println!("{input} -> {codec} {out} {size}");
+        input = out;
+    }
 }

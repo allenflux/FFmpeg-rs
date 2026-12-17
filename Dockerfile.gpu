@@ -4,6 +4,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs COPYING.LGPLv2.1 NOTICE README.md ./
 COPY src/ src/
 COPY rust/avutil/src/ rust/avutil/src/
+COPY rust/timecode/src/ rust/timecode/src/
 RUN test "$(uname -m)" = x86_64 && cargo build --locked --release --bins -j2
 
 FROM debian:bookworm-slim

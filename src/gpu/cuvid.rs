@@ -39,7 +39,15 @@ impl Device {
             check((api.cuDeviceGet)(&mut id, ordinal))?;
             check((api.cuDevicePrimaryCtxRetain)(&mut ctx, id))?;
         }
+        if ctx.is_null() {
+            return Err("CUDA 没有返回有效的主上下文".into());
+        }
         Ok(Self { api, id, ctx })
+    }
+    pub(crate) fn encoder_budget(&self, w: usize, h: usize) -> rff_core::Result<VideoBudget> {
+        let _guard = self.enter()?;
+        VideoBudget::surfaces(self.api, w, h, 8)
+            .map_err(|_| Error::invalid("NVENC 表面超出显存预算"))
     }
     fn enter(&self) -> rff_core::Result<Current> {
         // SAFETY: 主上下文尚未释放，栈守卫离开当前线程前恢复宿主上下文。
@@ -75,6 +83,8 @@ struct State {
     codec: cudaVideoCodec,
     frames: VecDeque<Frame>,
     surfaces: u8,
+    budget: Option<VideoBudget>,
+    coded: (u32, u32, i32, i32),
 }
 impl State {
     fn configure(&mut self, f: &CUVIDEOFORMAT) -> i32 {
@@ -107,12 +117,20 @@ impl State {
             return 0;
         }
         if !self.handle.is_null() {
-            return if (self.width, self.height) == (w, h) && count <= self.surfaces {
+            return if (self.width, self.height) == (w, h)
+                && self.coded == (cw, ch, a.left, a.top)
+                && count <= self.surfaces
+            {
                 i32::from(self.surfaces)
             } else {
                 0
             };
         }
+        let Ok(budget) =
+            VideoBudget::surfaces(self.cu, cw as usize, ch as usize, count as usize + 2)
+        else {
+            return 0;
+        };
         // SAFETY: 所有保留字段必须置零，其他字段为整数、可空句柄或整数新类型。
         let mut info: CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
         info.CodecType = f.codec;
@@ -142,6 +160,11 @@ impl State {
         if unsafe { (self.video.cuvidCreateDecoder)(&mut handle, &mut info) }.0 != 0 {
             return 0;
         }
+        if handle.is_null() {
+            return 0;
+        }
+        self.budget = Some(budget);
+        self.coded = (cw, ch, a.left, a.top);
         self.handle = handle;
         self.width = w;
         self.height = h;
@@ -187,14 +210,25 @@ impl State {
         if n > crate::limits::memory_bytes() / 4 {
             return 0;
         }
-        let mut raw = vec![0u8; n];
+        if addr.checked_add(n as u64).is_none() || self.frames.try_reserve(1).is_err() {
+            return 0;
+        }
+        let mut raw = Vec::<u8>::new();
+        if raw.try_reserve_exact(n).is_err() {
+            return 0;
+        }
+        raw.resize(n, 0);
         // SAFETY: NV12 的 Y 和 UV 使用相同 pitch，高度为 h 和 h/2，目标长度正好为 n。
         if unsafe { (self.cu.cuMemcpyDtoH_v2)(raw.as_mut_ptr().cast(), addr, n) }.0 != 0 {
             return 0;
         }
-        let mut y = Vec::with_capacity(w * h);
-        let mut u = Vec::with_capacity(w * h / 4);
-        let mut v = Vec::with_capacity(w * h / 4);
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        if y.try_reserve_exact(w * h).is_err()
+            || u.try_reserve_exact(w * h / 4).is_err()
+            || v.try_reserve_exact(w * h / 4).is_err()
+        {
+            return 0;
+        }
         for row in raw[..pitch * h].chunks_exact(pitch) {
             y.extend_from_slice(&row[..w])
         }
@@ -225,6 +259,9 @@ impl Drop for Surface {
     }
 }
 unsafe extern "C" fn sequence(data: *mut c_void, f: *mut CUVIDEOFORMAT) -> i32 {
+    if data.is_null() || f.is_null() {
+        return 0;
+    }
     // SAFETY: 解析器同步回调，用户数据地址稳定，描述在回调返回前有效。
     catch_unwind(AssertUnwindSafe(|| unsafe {
         (&mut *data.cast::<State>()).configure(&*f)
@@ -232,6 +269,9 @@ unsafe extern "C" fn sequence(data: *mut c_void, f: *mut CUVIDEOFORMAT) -> i32 {
     .unwrap_or(0)
 }
 unsafe extern "C" fn decode(data: *mut c_void, p: *mut CUVIDPICPARAMS) -> i32 {
+    if data.is_null() || p.is_null() {
+        return 0;
+    }
     // SAFETY: 图像参数由同一驱动的解析器提供，只在本次回调交给解码器。
     unsafe {
         let s = &*data.cast::<State>();
@@ -241,6 +281,9 @@ unsafe extern "C" fn decode(data: *mut c_void, p: *mut CUVIDPICPARAMS) -> i32 {
 unsafe extern "C" fn display(data: *mut c_void, f: *mut CUVIDPARSERDISPINFO) -> i32 {
     if f.is_null() {
         return 1;
+    }
+    if data.is_null() {
+        return 0;
     }
     // SAFETY: 同一解析器不会并发进入回调，遇到非法输入禁止异常展开越过 ABI。
     catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -291,6 +334,8 @@ pub(crate) fn decoder(id: CodecId, device: i32) -> Result<Box<dyn Decoder>> {
         codec,
         frames: VecDeque::new(),
         surfaces: 0,
+        budget: None,
+        coded: (0, 0, 0, 0),
     }));
     let mut session = Decode {
         device,
@@ -347,6 +392,9 @@ impl Decoder for Decode {
     fn send_packet(&mut self, p: &Packet) -> rff_core::Result<()> {
         if self.finished {
             return Err(Error::Eof);
+        }
+        if p.data.len() > crate::limits::memory_bytes() / 8 {
+            return Err(Error::invalid("NVDEC 输入包超出内存预算"));
         }
         self.parse(Some(p))
     }

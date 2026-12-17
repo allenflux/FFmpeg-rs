@@ -109,6 +109,7 @@ pub struct Audio {
     // 喂给编码器的采样数和已输出的采样数并不总是一致，分别计数。
     sent: i64,
     written: i64,
+    opus_delay: u16,
     drained: bool,
     block_limit: usize,
     packet_limit: usize,
@@ -165,7 +166,7 @@ impl Audio {
         )?;
         let channels = channels.unwrap_or(input.channels);
         let max_channels = match codec {
-            CodecId::Mp3 => 2,
+            CodecId::Mp3 | CodecId::Opus => 2,
             CodecId::Aac => 6,
             _ => 32,
         };
@@ -231,7 +232,14 @@ impl Audio {
                 return Err("流式 MP3 编码需要 MP3_RESERVOIR=0".into());
             }
             let mut enc = registry.find_encoder(codec).map_err(|e| e.to_string())?;
-            enc.configure(options).map_err(|e| e.to_string())?;
+            if codec == CodecId::Opus {
+                // 并行模式会积累整段输入。保留逐包编码，避免长视频的音轨耗尽服务器内存。
+                let mut opts = options.clone();
+                opts.set("opus_parallel", "0");
+                enc.configure(&opts).map_err(|e| e.to_string())?;
+            } else {
+                enc.configure(options).map_err(|e| e.to_string())?;
+            }
             Output::Other(enc)
         };
         Ok((
@@ -251,6 +259,7 @@ impl Audio {
                 format,
                 sent: 0,
                 written: 0,
+                opus_delay: 0,
                 drained: false,
                 block_limit,
                 packet_limit,
@@ -258,6 +267,23 @@ impl Audio {
             },
             stream,
         ))
+    }
+
+    /// 当前串行 CELT 编码器的 MDCT 窗在 48 kHz 下重叠 120 个采样。
+    /// Matroska 由 CodecDelay 表示起始延迟，OpusHead 也必须携带同一预跳过量。
+    pub(crate) fn matroska_opus(&mut self, stream: &mut Stream) {
+        if self.codec != CodecId::Opus {
+            return;
+        }
+        self.opus_delay = 120;
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, self.channels as u8]);
+        head.extend_from_slice(&self.opus_delay.to_le_bytes());
+        head.extend_from_slice(&self.rate.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]); // 0 dB，单声道和立体声使用映射族 0。
+        stream.extradata = head;
+        stream.codec_delay_ns = u64::from(self.opus_delay) * 1_000_000_000 / 48_000;
+        stream.seek_preroll_ns = 80_000_000;
     }
 
     pub fn process(&mut self, packet: Option<&Packet>) -> Result<Vec<Packet>, String> {
@@ -311,6 +337,11 @@ impl Audio {
             if let Some((_, mut rs)) = self.resampler.take() {
                 self.encode(&rs.finish(), &mut packets, &mut available)?;
             }
+            if self.opus_delay != 0 && self.sent > 0 {
+                // 补一个重叠窗才能取回末端声音，未使用的末包空间由 discard_padding 剪掉。
+                let count = usize::from(self.opus_delay) * usize::from(self.channels);
+                self.encode(&vec![0.; count], &mut packets, &mut available)?;
+            }
             match &mut self.encoder {
                 Output::Aac(enc) => enc.finish(),
                 Output::Other(enc) => enc.flush(),
@@ -342,11 +373,22 @@ impl Audio {
             return Err("音频采样不完整或超过内存预算".into());
         }
         // 缺失时间戳时按输入采样数推进，即使整帧被截掉也必须更新时钟。
-        let t = frame
+        // Opus 解码器已经扣除了 OpusHead 的 pre-skip 和尾包填充。
+        // WebM 的首包常为 -7ms，且时间戳仅精确到毫秒。使用已解码采样时钟，
+        // 只在显式跳跃或中断时重新同步，避免再次裁剪开头的有效采样。
+        let pts = frame
             .pts
             .map(|p| p as f64 * self.in_time_base.as_f64())
             .filter(|t| t.is_finite())
             .unwrap_or(self.next_time);
+        let t = if self.input_codec == CodecId::Opus
+            && ((self.next_time == 0.0 && pts <= 0.0)
+                || (pts - self.next_time).abs() <= self.in_time_base.as_f64().max(0.001) + 1e-9)
+        {
+            self.next_time
+        } else {
+            pts
+        };
         self.next_time = t + frame.samples as f64 / rate as f64;
         self.done = self.window.1.is_some_and(|end| self.next_time >= end);
         let Some(frame) =
@@ -363,6 +405,18 @@ impl Audio {
             return Ok(());
         };
 
+        let rate = frame.sample_rate;
+        let stride = frame.channels as usize * frame.format.bytes_per_sample();
+        if rate == 0
+            || stride == 0
+            || !matches!(frame.format, SampleFormat::S16 | SampleFormat::F32)
+            || frame
+                .planes
+                .first()
+                .is_none_or(|p| frame.samples > p.len() / stride || p.len() > self.block_limit)
+        {
+            return Err("滤镜返回了无效的音频采样或超出内存预算".into());
+        }
         if self.resampler.as_ref().is_some_and(|(r, _)| *r != rate) {
             return Err("音频输入在重采样过程中改变了采样率".into());
         }
@@ -394,7 +448,35 @@ impl Audio {
             _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
         };
         let bytes = frame.format.bytes_per_sample();
+        let matrix = if frame.channels != self.channels && frame.channels.max(self.channels) > 2 {
+            Some(
+                crate::convert::audio_matrix(
+                    frame.channels,
+                    self.channels,
+                    self.format == SampleFormat::S16,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "暂不支持从 {} 声道混音到 {} 声道",
+                        frame.channels, self.channels
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
         for group in frame.planes[0][..frame.samples * stride].chunks_exact(stride) {
+            if let Some(m) = matrix.as_ref() {
+                for row in &m[..self.channels as usize] {
+                    let sample = group
+                        .chunks_exact(bytes)
+                        .zip(row)
+                        .map(|(b, w)| f64::from(read(b)) * w)
+                        .sum::<f64>();
+                    samples.push(sample as f32);
+                }
+                continue;
+            }
             match (frame.channels, self.channels) {
                 (1, 2) => samples.extend([read(group); 2]),
                 (2, 1) => samples.push((read(group) + read(&group[bytes..])) * 0.5),
@@ -480,8 +562,12 @@ impl Audio {
                 packet.duration = self.sent - self.written;
             } else if self.codec == CodecId::Opus {
                 // 该编码器每包 20 ms。末包填充只用于编码，容器时长保留有效采样数。
-                let start = packet.pts.unwrap_or(self.written);
-                packet.duration = (self.sent - start).clamp(0, i64::from(self.rate / 50));
+                let delay = i64::from(self.opus_delay);
+                let start = packet.pts.unwrap_or(self.written + delay);
+                packet.pts = Some(start - delay);
+                let full = i64::from(self.rate / 50);
+                packet.duration = (self.sent - start).clamp(0, full);
+                packet.discard_padding = (full - packet.duration) as u32;
             } else if self.codec == CodecId::Mp3 {
                 // Xing / Info 是首尾更新的索引包，不占音频播放时长。
                 let offset = match (self.rate >= 32_000, self.channels == 2) {
@@ -525,6 +611,82 @@ mod tests {
         Packet::from_data(0, samples.into_iter().flat_map(i16::to_le_bytes).collect())
     }
 
+    #[test]
+    fn webm_opus_signals_the_overlap_and_drains_the_tail() {
+        let opts = Dictionary::new();
+        let (mut encoder, mut out) = Audio::new(
+            &pcm(48000, 1),
+            0,
+            CodecId::Opus,
+            &opts,
+            None,
+            None,
+            (0., None),
+        )
+        .unwrap();
+        encoder.matroska_opus(&mut out);
+        assert_eq!(&out.extradata[10..12], &120u16.to_le_bytes());
+        assert_eq!(out.codec_delay_ns, 2_500_000);
+        let mut packets = encoder.process(Some(&packet([2000; 960]))).unwrap();
+        packets.extend(encoder.process(None).unwrap());
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].pts, Some(-120));
+        assert_eq!(packets[1].pts, Some(840));
+        assert_eq!(packets[1].duration, 120);
+        assert_eq!(packets[1].discard_padding, 840);
+        assert!(encoder.process(None).unwrap().is_empty());
+    }
+    #[test]
+    fn webm_opus_does_not_trim_pre_skip_twice() {
+        let opts = Dictionary::new();
+        let (mut encoder, mut stream) = Audio::new(
+            &pcm(48000, 1),
+            0,
+            CodecId::Opus,
+            &opts,
+            None,
+            None,
+            (0., None),
+        )
+        .unwrap();
+        let mut pkts = encoder.process(Some(&packet([1000; 1920]))).unwrap();
+        pkts.extend(encoder.process(None).unwrap());
+        assert_eq!(pkts.len(), 2);
+        stream.time_base = Rational::new(1, 1000);
+        stream.extradata = b"OpusHead\x01\x01\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+        pkts[0].pts = Some(-7);
+        pkts[1].pts = Some(14);
+        pkts[1].discard_padding = 648;
+        let (mut decoder, _) =
+            Audio::new(&stream, 0, CodecId::Pcm, &opts, None, None, (0., None)).unwrap();
+        let mut frames = Vec::new();
+        for packet in &pkts {
+            frames.extend(decoder.process(Some(packet)).unwrap())
+        }
+        frames.extend(decoder.process(None).unwrap());
+        assert_eq!(frames.iter().map(|p| p.duration).sum::<i64>(), 960);
+    }
+    #[test]
+    fn surround_downmix_uses_center_and_omits_subwoofer() {
+        let (mut converter, _) = Audio::new(
+            &pcm(48000, 6),
+            0,
+            CodecId::Pcm,
+            &Dictionary::new(),
+            None,
+            Some(2),
+            (0., None),
+        )
+        .unwrap();
+        let out = converter
+            .process(Some(&packet([0, 0, 12000, 0, 0, 0, 0, 0, 0, 12000, 0, 0])))
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        let data = &out[0].data;
+        assert_eq!(data[0..2], data[2..4]);
+        assert_ne!(data[0..2], [0; 2]);
+        assert_eq!(data[4..8], [0; 4]);
+    }
     #[test]
     fn trim_mix_and_reset_timestamps_across_packets() {
         let (mut audio, stream) = Audio::new(

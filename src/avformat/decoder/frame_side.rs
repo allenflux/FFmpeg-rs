@@ -4,12 +4,12 @@ use super::*;
 use crate::dict::{Dict, av_dict_copy, av_dict_free};
 
 #[repr(C)]
-struct Entry {
-    kind: i32,
-    data: *mut u8,
-    size: usize,
-    metadata: *mut Dict,
-    buf: *mut BufferRef,
+pub(super) struct Entry {
+    pub(super) kind: i32,
+    pub(super) data: *mut u8,
+    pub(super) size: usize,
+    pub(super) metadata: *mut Dict,
+    pub(super) buf: *mut BufferRef,
 }
 type Array = *mut *mut c_void;
 const UNIQUE: u32 = 1;
@@ -263,7 +263,7 @@ unsafe extern "C" fn av_frame_side_data_add(
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_frame_side_data_new(
+pub(super) unsafe extern "C" fn av_frame_side_data_new(
     slot: *mut Array,
     n: *mut i32,
     kind: i32,
@@ -395,7 +395,7 @@ unsafe extern "C" fn av_frame_new_side_data_from_buf(
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_frame_new_side_data(
+pub(super) unsafe extern "C" fn av_frame_new_side_data(
     frame: *mut AvFrame,
     kind: i32,
     size: usize,
@@ -411,7 +411,10 @@ unsafe extern "C" fn av_frame_new_side_data(
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_frame_get_side_data(frame: *const AvFrame, kind: i32) -> *mut Entry {
+pub(super) unsafe extern "C" fn av_frame_get_side_data(
+    frame: *const AvFrame,
+    kind: i32,
+) -> *mut Entry {
     // SAFETY: 返回值借自调用方持有的原始帧。
     unsafe {
         let Some(f) = frame.as_ref() else {

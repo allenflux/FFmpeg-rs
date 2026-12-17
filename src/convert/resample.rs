@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! libswresample 的流式接口。采样率不变时保留原精度，变速时使用 RFF 的带限滤波器。
+//! libswresample 的流式接口。采样率不变时保留原精度，变速时使用多相 Kaiser 窗滤波器。
 //! 每次调用先预留输出，再推进滤波器状态，避免内存不足导致已处理的输入丢失。
 use super::{sample::*, *};
 use crate::avformat::{
     ChannelLayout,
     decoder::{AvFrame, av_frame_get_buffer},
 };
-use rff_resample::Resampler;
+mod kernel;
+mod matrix;
+use kernel::Kernel;
+use matrix::Matrix;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Format {
@@ -59,7 +62,13 @@ impl Format {
             0 => match layout.nb_channels {
                 1 => 4,
                 2 => 3,
-                _ => 0,
+                3 => 7,
+                4 => 0x107,
+                5 => 0x37,
+                6 => 0x3f,
+                7 => 0x70f,
+                8 => 0x63f,
+                _ => return None,
             },
             1 if layout.mask.count_ones() == layout.nb_channels as u32 => layout.mask,
             _ => return None,
@@ -190,11 +199,25 @@ impl Queue {
     }
 }
 
+#[repr(transparent)]
+struct Header(*const Class);
+impl Default for Header {
+    fn default() -> Self {
+        Self(swr_get_class())
+    }
+}
+#[repr(C)]
 #[derive(Default)]
 struct Swr {
+    header: Header,
     input: Format,
     output: Format,
-    filter: Option<Resampler>,
+    filter: Option<Kernel>,
+    custom: Option<Matrix>,
+    mix: Option<Matrix>,
+    mapping: Option<[i32; 8]>,
+    drop_frames: usize,
+    outpts: i64,
     ready: bool,
     flushed: bool,
     queue: Queue,
@@ -207,6 +230,8 @@ impl Swr {
         *self = Self {
             input: self.input,
             output: self.output,
+            custom: self.custom,
+            mapping: self.mapping,
             ..Self::default()
         };
     }
@@ -216,24 +241,25 @@ impl Swr {
         if !a.complete() || !b.complete() || a.rate.max(b.rate) > 64 * a.rate.min(b.rate) {
             return EINVAL;
         }
-        if a.mask != b.mask && !matches!((a.mask, b.mask), (3, 4) | (4, 3) | (3, 7) | (7, 3))
-            || a.mask == b.mask && a.channels != b.channels
+        if self
+            .mapping
+            .is_some_and(|m| m.iter().any(|&v| v >= a.channels as i32))
         {
             return EINVAL;
         }
+        if let Some(m) = self.custom {
+            self.mix = Some(m)
+        } else if a.mask != b.mask {
+            self.mix = match matrix::default_mix(a, b) {
+                Ok(m) => Some(m),
+                Err(code) => return code,
+            };
+        }
         if a.rate != b.rate {
-            let phases = b.rate
-                / i32::try_from(crate::av_gcd(a.rate.into(), b.rate.into()))
-                    .unwrap_or(1)
-                    .max(1);
-            if phases <= 8192 && phases as usize * 260 + 4096 > crate::limits::memory_bytes() / 8 {
-                return ENOMEM;
-            }
-            self.filter = Some(Resampler::new(
-                a.rate as u32,
-                b.rate as u32,
-                b.channels as u16,
-            ));
+            self.filter = match Kernel::new(a, b) {
+                Ok(k) => Some(k),
+                Err(code) => return code,
+            };
         }
         self.ready = true;
         0
@@ -242,42 +268,35 @@ impl Swr {
         if !self.ready || n < 0 {
             return EINVAL;
         }
-        let total = self.delay.max(0) + i128::from(n) * i128::from(self.output.rate);
-        let divisor = i128::from(self.input.rate);
-        let pad = if self.filter.is_some() && !self.flushed {
-            2
-        } else {
-            0
+        let pending = (self.queue.len / self.output.step()) as i128;
+        let samples = match self.filter.as_ref() {
+            Some(f) if !self.flushed => {
+                f.estimate(n)
+                    + 2
+                    + ((i128::from(self.output.rate) * 2 + i128::from(self.input.rate) - 1)
+                        / i128::from(self.input.rate))
+            }
+            _ => i128::from(n),
         };
-        i32::try_from((total + divisor - 1) / divisor + pad).unwrap_or(EINVAL)
+        i32::try_from(pending + samples).unwrap_or(EINVAL)
     }
     unsafe fn mixed(&self, src: *const *const u8, i: usize, ch: usize) -> f64 {
-        // SAFETY: init 保证布局相同，或为已验证的单双声道与前置三声道互转，输入样本范围已验证。
-        unsafe {
-            match (self.input.channels, self.output.channels) {
-                // 原版立体声上混至前置三声道时，未提供的中置声道保持静音。
-                (2, 3) if ch == 2 => 0.,
-                (3, 2) => {
-                    let center = std::f64::consts::FRAC_1_SQRT_2;
-                    let sample = self.input.read(src, i, ch) + center * self.input.read(src, i, 2);
-                    if matches!(self.output.packed(), 3 | 4) {
-                        sample
-                    } else {
-                        sample / (1. + center)
-                    }
-                }
-                (2, 1) => {
-                    // 浮点输出保留等功率混音值，整数输出将矩阵归一化以免满幅溢出。
-                    let gain = if matches!(self.output.packed(), 3 | 4) {
-                        std::f64::consts::FRAC_1_SQRT_2
-                    } else {
-                        0.5
-                    };
-                    (self.input.read(src, i, 0) + self.input.read(src, i, 1)) * gain
-                }
-                (1, 2) => self.input.read(src, i, 0) * std::f64::consts::FRAC_1_SQRT_2,
-                _ => self.input.read(src, i, ch),
+        let read = |j: usize| {
+            let index = self.mapping.as_ref().map_or(j as i32, |map| map[j]);
+            if index < 0 {
+                return 0.;
             }
+            // SAFETY: 初始化时已验证声道映射表和输入声道数量。
+            unsafe { self.input.read(src, i, index as usize) }
+        };
+        match self.mix.as_ref() {
+            Some(m) => m[ch][..self.input.channels]
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| **w != 0.)
+                .map(|(j, w)| read(j) * w)
+                .sum(),
+            None => read(ch),
         }
     }
     unsafe fn convert(
@@ -288,7 +307,7 @@ impl Swr {
         n: i32,
     ) -> i32 {
         let (a, b) = (self.input, self.output);
-        if !self.ready || self.flushed && n > 0 {
+        if !self.ready || self.flushed && self.filter.is_some() && n > 0 {
             return EINVAL;
         }
         // SAFETY: 调用方按格式提供平面表，这里只检查指针和样本数。
@@ -323,36 +342,31 @@ impl Swr {
                 for i in 0..n as usize {
                     for ch in 0..b.channels {
                         // SAFETY: 仅取有效样本和输出声道。
-                        input.push(unsafe { self.mixed(src, i, ch) } as f32);
+                        input.push(unsafe { self.mixed(src, i, ch) });
                     }
                 }
                 let Some(filter) = self.filter.as_mut() else {
                     return EINVAL;
                 };
-                let data = if flush {
-                    filter.finish()
-                } else {
-                    filter.process(&input)
-                };
-                let bytes = data.len() * b.width();
-                if bytes > required.saturating_sub(self.queue.len) {
-                    self.reset();
-                    return EINVAL;
+                let max = required.saturating_sub(self.queue.len) / b.width();
+                let result = filter.run(&input, flush, max, |j, value| {
+                    // SAFETY: 滤波器每次先检查输出下标不超过预留元素总数。
+                    unsafe { b.write(tail.add(j * b.width()), value) }
+                });
+                match result {
+                    Ok(len) => self.queue.len += len * b.width(),
+                    Err(code) => return code,
                 }
-                for (j, v) in data.iter().enumerate() {
-                    // SAFETY: 已检查实际滤波输出不会越过预留尾部。
-                    unsafe {
-                        b.write(tail.add(j * b.width()), f64::from(*v));
-                    }
-                }
-                self.queue.len += bytes;
             } else {
                 for i in 0..n as usize {
                     for ch in 0..b.channels {
                         // SAFETY: 等采样率路径每输入一帧恰写一帧，队列与外部平面不重叠。
                         unsafe {
                             let dest = tail.add((i * b.channels + ch) * b.width());
-                            if a.packed() == b.packed() && a.channels == b.channels {
+                            if a.packed() == b.packed()
+                                && self.mix.is_none()
+                                && self.mapping.is_none()
+                            {
                                 ptr::copy_nonoverlapping(a.sample(src, i, ch), dest, b.width());
                             } else {
                                 b.write(dest, self.mixed(src, i, ch));
@@ -362,12 +376,14 @@ impl Swr {
                 }
                 self.queue.len += count * b.width();
             }
-            self.delay += i128::from(n) * i128::from(b.rate);
-            if flush {
+            self.delay = (self.queue.len / b.step()) as i128 * i128::from(a.rate)
+                + self.filter.as_ref().map_or(0, Kernel::delay);
+            if flush && self.filter.is_some() {
                 self.flushed = true;
                 self.delay = (self.queue.len / b.step()) as i128 * i128::from(a.rate);
             }
         }
+        self.discard();
         let take = (self.queue.len / b.step()).min(space as usize);
         if take == 0 {
             return 0;
@@ -391,7 +407,15 @@ impl Swr {
         }
         self.queue.consume(take * b.step());
         self.delay -= take as i128 * i128::from(a.rate);
+        self.outpts = self.outpts.saturating_add(take as i64 * i64::from(a.rate));
         take as i32
+    }
+
+    fn discard(&mut self) {
+        let n = self.drop_frames.min(self.queue.len / self.output.step());
+        self.queue.consume(n * self.output.step());
+        self.drop_frames -= n;
+        self.delay -= n as i128 * i128::from(self.input.rate);
     }
 }
 
@@ -813,6 +837,110 @@ unsafe extern "C" fn av_opt_get_sample_fmt(
     }
     .err()
     .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn swr_next_pts(p: *mut Swr, pts: i64) -> i64 {
+    // SAFETY: 时间基采用输入输出采样率乘积，与内部延迟的计数单位相同。
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return i64::MIN;
+    };
+    if pts != i64::MIN {
+        s.outpts = pts.saturating_sub(i64::try_from(s.delay).unwrap_or(i64::MAX))
+    }
+    s.outpts
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn swr_drop_output(p: *mut Swr, n: i32) -> i32 {
+    // SAFETY: 上下文由调用者独占，先丢队列中的余量，未完成部分由后续输入补足。
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return EINVAL;
+    };
+    if !s.ready || n < 0 {
+        return EINVAL;
+    }
+    let Some(next) = s.drop_frames.checked_add(n as usize) else {
+        return EINVAL;
+    };
+    s.drop_frames = next;
+    s.discard();
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn swr_inject_silence(p: *mut Swr, n: i32) -> i32 {
+    // SAFETY: 当前上下文独占访问。
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return EINVAL;
+    };
+    if !s.ready || n < 0 {
+        return EINVAL;
+    }
+    if n == 0 {
+        return 0;
+    }
+    let f = s.input;
+    let size = n as usize * f.step();
+    if size > (crate::limits::memory_bytes() / 64).min(4 << 20) {
+        return ENOMEM;
+    }
+    let mut zeros = vec![];
+    if zeros.try_reserve_exact(size).is_err() {
+        return ENOMEM;
+    }
+    zeros.resize(size, if f.packed() == 0 { 128u8 } else { 0 });
+    let mut planes = [null(); 8];
+    for (i, out) in planes[..f.channels].iter_mut().enumerate() {
+        *out = zeros.as_ptr().wrapping_add(i * f.width() * n as usize);
+    }
+    // SAFETY: zeros 保持到转换结束，输入为完整的交错数据或各声道的连续平面。
+    unsafe { s.convert(null(), 0, planes.as_ptr(), n) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn swr_set_compensation(p: *mut Swr, delta: i32, distance: i32) -> i32 {
+    // SAFETY: 上下文独占访问。补偿期间保持正步长，拒绝异常放大倍数。
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return EINVAL;
+    };
+    if distance < 0
+        || distance == 0 && delta != 0
+        || distance > 0 && i64::from(delta) * 64 > i64::from(distance) * 63
+    {
+        return EINVAL;
+    }
+    if !s.ready {
+        let ret = s.init();
+        if ret < 0 {
+            return ret;
+        }
+    }
+    if s.filter.is_none() {
+        let k = match Kernel::new(s.input, s.output) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
+        s.filter = Some(k);
+    }
+    if let Some(k) = s.filter.as_mut() {
+        k.compensate(delta, distance)
+    }
+    0
+}
+
+// CLI 音频轨仅提供声道数时使用默认布局，并沿用转换库的混音增益。
+pub(crate) fn audio_matrix(input: u16, output: u16, integer: bool) -> Option<[[f64; 8]; 8]> {
+    let make = |n: u16| {
+        Format::new(
+            &ChannelLayout {
+                order: 0,
+                nb_channels: n.into(),
+                mask: 0,
+                opaque: null_mut(),
+            },
+            if integer { 1 } else { 3 },
+            48000,
+        )
+    };
+    matrix::default_mix(make(input)?, make(output)?).ok()
 }
 
 #[cfg(test)]

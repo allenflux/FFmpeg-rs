@@ -307,40 +307,10 @@ impl Muxer for Transport {
     }
 }
 
-// DASH 后端要在写尾时计算完整的展示时间轴。为它单独计入已缓存的包及索引开销，
-// 预留封装临时副本的空间，超限时不发布部分清单。
-struct Dash {
-    inner: rff_format_mp4::dash::DashMuxer,
-    remaining: usize,
-}
-impl Muxer for Dash {
-    fn write_header(&mut self, streams: &[Stream]) -> rff_core::Result<()> {
-        if streams
-            .iter()
-            .any(|s| !matches!(s.codec_id, CodecId::H264 | CodecId::Aac))
-        {
-            return Err(Error::unsupported("DASH 当前支持 H.264 与 AAC"));
-        }
-        self.inner.write_header(streams)
-    }
-    fn write_packet(&mut self, p: &Packet) -> rff_core::Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(p.data.len().saturating_add(384))
-            .ok_or_else(|| Error::invalid("DASH 分片索引和数据超过任务内存预算"))?;
-        self.inner.write_packet(p)
-    }
-    fn write_trailer(&mut self) -> rff_core::Result<()> {
-        self.inner.write_trailer()
-    }
-}
+mod dash;
 impl Segments {
     pub fn dash(&self, seconds: f64) -> Result<Box<dyn Muxer>> {
-        let path = self.dir.join("index.mpd");
-        Ok(Box::new(Dash {
-            inner: rff_format_mp4::dash::DashMuxer::new(&path, seconds)?,
-            remaining: limits::memory_bytes() / 8,
-        }))
+        Ok(Box::new(dash::Dash::new(self.dir.clone(), seconds)))
     }
     pub fn finish_dash(&self, mut file: &File) -> Result<()> {
         let path = self.dir.join("index.mpd");
