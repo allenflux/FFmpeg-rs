@@ -4,6 +4,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs COPYING.LGPLv2.1 NOTICE README.md ./
 COPY src/ src/
 COPY rust/avutil/src/ rust/avutil/src/
+COPY rust/timecode/src/ rust/timecode/src/
 COPY scripts/static_cli.sh scripts/static_cli.sh
 RUN arch="$(uname -m)" && rustup target add "$arch-unknown-linux-musl" \
     && scripts/static_cli.sh "$arch" && mv "target/ffmpeg-rs-linux-$arch" /release

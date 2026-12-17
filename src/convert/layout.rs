@@ -862,3 +862,34 @@ unsafe extern "C" fn av_channel_layout_subset(p: *const Layout, mask: u64) -> u6
         _ => 0,
     }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_channel_name_bprint(buf: *mut crate::bprint::Print, id: i32) {
+    // SAFETY: 打印缓冲区由调用方独占，追加过程中临时字符串保持有效。
+    unsafe { crate::bprint::append(buf, channel_name(id, false).as_bytes()) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_channel_description_bprint(buf: *mut crate::bprint::Print, id: i32) {
+    // SAFETY: 调用方提供已初始化的打印缓冲区。
+    unsafe { crate::bprint::append(buf, channel_name(id, true).as_bytes()) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_channel_layout_describe_bprint(
+    p: *const Layout,
+    buf: *mut crate::bprint::Print,
+) -> i32 {
+    // SAFETY: 本次调用期间布局及映射表可读，打印缓冲区可写。
+    unsafe {
+        if buf.is_null() {
+            return EINVAL;
+        }
+        let Some(v) = View::get(p) else { return EINVAL };
+        match v.describe() {
+            Ok(text) => {
+                crate::bprint::append(buf, text.as_bytes());
+                0
+            }
+            Err(e) => e,
+        }
+    }
+}

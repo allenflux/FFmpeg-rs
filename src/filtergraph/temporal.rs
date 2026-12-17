@@ -3,7 +3,7 @@
 use super::{ColorRange, PixelFormat, Result, Size, VideoFrame, limits};
 use std::rc::Rc;
 
-pub(super) fn split(chain: &str) -> Result<Vec<&str>> {
+pub(crate) fn split(chain: &str) -> Result<Vec<&str>> {
     let mut quoted = false;
     let mut escape = false;
     let mut start = 0;
@@ -30,165 +30,8 @@ pub(super) fn split(chain: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-struct Parser<'a> {
-    rest: &'a str,
-    tokens: u8,
-}
-
-enum Expr {
-    Constant(f64),
-    Variable(usize),
-    Unary(fn(f64) -> f64, Box<Self>),
-    Binary(fn(f64, f64) -> f64, Box<Self>, Box<Self>),
-    Between(Box<Self>, Box<Self>, Box<Self>),
-}
-
-impl Expr {
-    fn eval(&self, vars: &[f64; 5]) -> Result<f64> {
-        let n = match self {
-            Self::Constant(n) => *n,
-            Self::Variable(i) => vars[*i],
-            Self::Unary(f, a) => f(a.eval(vars)?),
-            Self::Binary(f, a, b) => f(a.eval(vars)?, b.eval(vars)?),
-            Self::Between(x, a, b) => {
-                if (a.eval(vars)?..=b.eval(vars)?).contains(&x.eval(vars)?) {
-                    1.
-                } else {
-                    0.
-                }
-            }
-        };
-        if !n.is_finite() {
-            return Err("滤镜时间表达式除零或溢出".into());
-        }
-        Ok(n)
-    }
-}
-
-impl Parser<'_> {
-    fn consume(&mut self, s: &str) -> bool {
-        self.rest = self.rest.trim_start();
-        if let Some(rest) = self.rest.strip_prefix(s) {
-            self.rest = rest;
-            true
-        } else {
-            false
-        }
-    }
-    fn expect(&mut self, s: &str) -> Result<()> {
-        if !self.consume(s) {
-            return Err(format!("滤镜表达式缺少 {s}").into());
-        }
-        Ok(())
-    }
-    fn read(&mut self, prec: u8, depth: u8) -> Result<Box<Expr>> {
-        if depth > 16 || self.tokens >= 100 {
-            return Err("时间表达式过长或嵌套过深".into());
-        }
-        self.tokens += 1;
-        let mut a = if self.consume("(") {
-            let a = self.read(0, depth + 1)?;
-            self.expect(")")?;
-            a
-        } else if self.consume("-") {
-            Box::new(Expr::Unary(|x| -x, self.read(3, depth + 1)?))
-        } else {
-            let n = self
-                .rest
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
-                .count();
-            let (name, s) = self.rest.split_at(n);
-            self.rest = s;
-            Box::new(match name {
-                "N" | "n" => Expr::Variable(0),
-                "PTS" | "pts" => Expr::Variable(1),
-                "STARTPTS" | "start_pts" => Expr::Variable(2),
-                "TB" => Expr::Variable(3),
-                "T" | "t" => Expr::Variable(4),
-                "not" | "trunc" | "floor" | "ceil" | "abs" => {
-                    self.expect("(")?;
-                    let var = self.read(0, depth + 1)?;
-                    self.expect(")")?;
-                    Expr::Unary(
-                        match name {
-                            "trunc" => f64::trunc,
-                            "floor" => f64::floor,
-                            "ceil" => f64::ceil,
-                            "abs" => f64::abs,
-                            _ => |n| if n == 0. { 1. } else { 0. },
-                        },
-                        var,
-                    )
-                }
-                "mod" | "gt" | "lt" | "gte" | "lte" | "eq" | "between" | "min" | "max" => {
-                    self.expect("(")?;
-                    let a = self.read(0, depth + 1)?;
-                    self.expect(",")?;
-                    let b = self.read(0, depth + 1)?;
-                    let call = if name == "between" {
-                        self.expect(",")?;
-                        Expr::Between(a, b, self.read(0, depth + 1)?)
-                    } else {
-                        Expr::Binary(
-                            match name {
-                                "mod" => |a, b| a % b,
-                                "gt" => |a, b| f64::from(a > b),
-                                "lt" => |a, b| f64::from(a < b),
-                                "gte" => |a, b| f64::from(a >= b),
-                                "lte" => |a, b| f64::from(a <= b),
-                                "min" => f64::min,
-                                "max" => f64::max,
-                                _ => |a, b| f64::from(a == b),
-                            },
-                            a,
-                            b,
-                        )
-                    };
-                    self.expect(")")?;
-                    call
-                }
-                _ => {
-                    let n = name
-                        .parse::<f64>()
-                        .map_err(|_| format!("不支持的滤镜时间变量 {name}"))?;
-                    if !n.is_finite() {
-                        return Err("滤镜参数必须为有限数".into());
-                    }
-                    Expr::Constant(n)
-                }
-            })
-        };
-        loop {
-            self.rest = self.rest.trim_start();
-            let op = self.rest.as_bytes().first().copied();
-            let strength = match op {
-                Some(b'+' | b'-') => 1,
-                Some(b'*' | b'/') => 2,
-                _ => break,
-            };
-            if strength < prec {
-                break;
-            }
-            self.rest = &self.rest[1..];
-            let b = self.read(strength + 1, depth + 1)?;
-            a = Box::new(Expr::Binary(
-                match op {
-                    Some(b'+') => |a, b| a + b,
-                    Some(b'-') => |a, b| a - b,
-                    Some(b'*') => |a, b| a * b,
-                    _ => |a, b| a / b,
-                },
-                a,
-                b,
-            ));
-        }
-        Ok(a)
-    }
-}
-
 pub(super) struct Timing {
-    expr: Box<Expr>,
+    expr: crate::eval::Formula,
     index: u64,
     start: Option<i64>,
     tb: f64,
@@ -202,14 +45,21 @@ impl Timing {
             .unwrap_or(args)
             .trim_matches('\'')
             .replace("\\,", ",");
-        let mut parser = Parser {
-            rest: &spec,
-            tokens: 0,
-        };
-        let expr = parser.read(0, 0)?;
-        if !parser.rest.trim().is_empty() {
-            return Err("时间表达式包含多余字符".into());
-        }
+        let expr = crate::eval::Formula::compile(
+            &spec,
+            &[
+                "N",
+                "PTS",
+                "STARTPTS",
+                "TB",
+                "T",
+                "n",
+                "pts",
+                "start_pts",
+                "t",
+            ],
+        )
+        .map_err(|_| "无效的时间表达式")?;
         Ok(Self {
             expr,
             index: 0,
@@ -221,13 +71,20 @@ impl Timing {
     pub(super) fn apply(&mut self, mut f: Rc<VideoFrame>) -> Result<Option<Rc<VideoFrame>>> {
         let pts = f.pts.unwrap_or(0);
         let start = self.start.get_or_insert(pts);
-        let value = self.expr.eval(&[
-            self.index as f64,
-            pts as f64,
-            *start as f64,
-            self.tb,
-            pts as f64 * self.tb,
-        ])?;
+        let value = self
+            .expr
+            .evaluate(&[
+                self.index as f64,
+                pts as f64,
+                *start as f64,
+                self.tb,
+                pts as f64 * self.tb,
+                self.index as f64,
+                pts as f64,
+                *start as f64,
+                pts as f64 * self.tb,
+            ])
+            .map_err(|_| "时间表达式结果无效或运算量超限")?;
         self.index = self.index.saturating_add(1);
         if self.select {
             return Ok((value != 0.).then_some(f));

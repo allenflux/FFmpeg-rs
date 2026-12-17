@@ -1,5 +1,6 @@
 use super::*;
-pub(super) struct OwnedFrame(*mut AvFrame);
+pub(super) mod audio;
+pub(super) struct OwnedFrame(pub(super) *mut AvFrame);
 impl Drop for OwnedFrame {
     fn drop(&mut self) {
         // SAFETY: 队列中每个指针仅由一个守卫持有，已移动的帧壳也可单独释放。
@@ -16,7 +17,7 @@ unsafe fn graph<'a>(ctx: *mut Context, is_source: bool) -> Fallible<&'a mut RawG
     // SAFETY: 单个图内调用串行，调用者不会同时持有图和节点的其他可变引用。
     unsafe {
         let g = ctx.as_ref().ok_or(EINVAL)?.graph.as_mut().ok_or(EINVAL)?;
-        if g.pipeline.is_none() || ctx != if is_source { g.source } else { g.sink } {
+        if g.source.is_null() || ctx != if is_source { g.source } else { g.sink } {
             return Err(EINVAL);
         }
         Ok(g)
@@ -37,10 +38,54 @@ unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible
         if g.eof {
             return Err(EOF);
         }
+        // 即便上层错误地将 CUDA 帧标记成软件格式，也禁止在 CPU 上访问显存。
+        if input.format != 117
+            && (!input.hw_frames_ctx.is_null()
+                || input
+                    .data
+                    .iter()
+                    .any(|&p| !p.is_null() && crate::gpu::is_surface(p)))
+        {
+            return Err(EINVAL);
+        }
+        commands::run(g, input.pts);
+        if g.audio {
+            return audio::submit(g, frame, flags);
+        }
         let src = (*ctx).params;
         // 即使调用者要求跳过格式检查，也不能用错误的尺寸读取原始平面。
         if (input.width, input.height, input.format) != (src.w, src.h, src.format) {
             return Err(EINVAL);
+        }
+        if src.format == 117 {
+            if !crate::gpu::valid_cuda_frame(input)
+                || input.hw_frames_ctx.is_null()
+                || src.hardware.is_null()
+                || (*input.hw_frames_ctx).data
+                    != (*src.hardware.cast::<crate::avformat::BufferRef>()).data
+            {
+                return Err(EINVAL);
+            }
+            if g.queue.len() >= 64
+                || (g.max_buffered_frames > 0 && g.queue.len() >= g.max_buffered_frames as usize)
+            {
+                return Err(AGAIN);
+            }
+            g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
+            let output = OwnedFrame(av_frame_alloc());
+            if output.0.is_null() {
+                return Err(ENOMEM);
+            }
+            let n = av_frame_ref(output.0, frame);
+            if n < 0 {
+                return Err(n);
+            }
+            g.queue.push_back(output);
+            g.failed = 0;
+            if flags & 8 == 0 {
+                av_frame_unref(frame)
+            }
+            return Ok(());
         }
         let pipeline = g.pipeline.as_mut().ok_or(EINVAL)?;
         let (w, h) = pipeline.size;
@@ -175,6 +220,9 @@ unsafe extern "C" fn av_buffersink_get_frame_flags(
         if frame.is_null() || flags & !3 != 0 {
             return Err(EINVAL);
         }
+        if g.audio {
+            return audio::read(g, frame, (*ctx).samples, flags, (*ctx).samples > 0);
+        }
         let Some(front) = g.queue.front() else {
             if g.eof {
                 return Err(EOF);
@@ -244,7 +292,7 @@ unsafe extern "C" fn avfilter_graph_request_oldest(graph: *mut RawGraph) -> i32 
     let Some(g) = (unsafe { graph.as_mut() }) else {
         return EINVAL;
     };
-    if g.pipeline.is_none() {
+    if g.source.is_null() {
         return EINVAL;
     }
     if !g.queue.is_empty() {
@@ -255,4 +303,71 @@ unsafe extern "C" fn avfilter_graph_request_oldest(graph: *mut RawGraph) -> i32 
     }
     g.failed = g.failed.saturating_add(1);
     AGAIN
+}
+
+sink_getter!(av_buffersink_get_sample_rate, sample_rate, i32, 0);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avfilter_link_get_hw_frames_ctx(link: *mut Link) -> *mut c_void {
+    // SAFETY: 仅在已协商的硬件帧链上借用源端持有的帧池引用。
+    unsafe {
+        let Some(link) = link.as_ref() else {
+            return null_mut();
+        };
+        if link.format != 117 {
+            return null_mut();
+        }
+        let g = &*(*link.src).graph;
+        g.source.as_ref().map_or(null_mut(), |c| c.params.hardware)
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersink_get_hw_frames_ctx(ctx: *const Context) -> *mut c_void {
+    // SAFETY: 返回引用归图所有，调用者不得释放。
+    unsafe {
+        ctx.as_ref().map_or(null_mut(), |c| {
+            avfilter_link_get_hw_frames_ctx(c.incoming[0])
+        })
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersink_get_side_data(
+    ctx: *const Context,
+    count: *mut i32,
+) -> *mut c_void {
+    // SAFETY: 附加数据由源端帧持有，输出仅借用图内保存的深复制结果。
+    unsafe {
+        let Some(link) = ctx.as_ref().and_then(|c| c.incoming[0].as_ref()) else {
+            return null_mut();
+        };
+        if !count.is_null() {
+            *count = link.nb_side_data
+        }
+        link.side_data
+    }
+}
+pub(super) unsafe fn copy_side_data(param: &Params) -> Fallible<Option<OwnedFrame>> {
+    if param.nb_side_data == 0 {
+        return Ok(None);
+    }
+    if !(1..=1024).contains(&param.nb_side_data) || param.side_data.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: 临时帧只借用调用方条目，复制后立即解除借用，真正持有副本的是目标帧。
+    unsafe {
+        let source = OwnedFrame(av_frame_alloc());
+        let dest = OwnedFrame(av_frame_alloc());
+        if source.0.is_null() || dest.0.is_null() {
+            return Err(ENOMEM);
+        }
+        (*source.0).side_data = param.side_data.cast();
+        (*source.0).nb_side_data = param.nb_side_data;
+        let n = crate::avformat::decoder::av_frame_copy_props(dest.0, source.0);
+        (*source.0).side_data = null_mut();
+        (*source.0).nb_side_data = 0;
+        if n < 0 {
+            return Err(n);
+        }
+        Ok(Some(dest))
+    }
 }

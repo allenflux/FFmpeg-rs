@@ -67,12 +67,8 @@ fn seconds(text: &str) -> Result<f64> {
 }
 
 fn frame_rate(s: &str) -> Result<(i32, i32)> {
-    let (a, b) = if let Some((n, d)) = s.split_once('/') {
-        (n.parse::<i32>()?, d.parse::<i32>()?)
-    } else {
-        let rate: f64 = s.parse()?;
-        ((rate * 100000.0).round() as i32, 100000)
-    };
+    let rate = crate::eval::video_rate(s).map_err(|_| "无效的帧率")?;
+    let (a, b) = (rate.num, rate.den);
     if a <= 0 || b <= 0 || (a as f64 / b as f64) > 240.0 || a > 1 << 28 {
         return Err("帧率必须大于 0 且不超过 240".into());
     }
@@ -232,6 +228,13 @@ impl Job {
                     } else {
                         value()?.to_owned()
                     };
+                    let spec = if job.extra_input.is_some()
+                        && (spec == "overlay" || spec.starts_with("overlay="))
+                    {
+                        format!("[0:v][1:v]{spec}")
+                    } else {
+                        spec
+                    };
                     let mut graph = crate::filtergraph::Graph::parse(&spec, "0:v")?;
                     if let Some(fps) = graph.take_frame_rate()? {
                         job.fps = Some(frame_rate(&fps)?);
@@ -244,7 +247,7 @@ impl Job {
                         return Err("-vf 与 -filter_complex 不能同时使用".into());
                     }
                     let mut chain = Vec::new();
-                    for token in value()?.split(',') {
+                    for token in crate::filtergraph::split(value()?)? {
                         if let Some(f) = token.trim().strip_prefix("fps=") {
                             job.fps = Some(frame_rate(f.strip_prefix("fps=").unwrap_or(f))?);
                         } else {

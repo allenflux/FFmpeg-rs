@@ -64,7 +64,7 @@ pub(super) fn scale(v: &VideoFrame, (w, h): Size) -> Result<VideoFrame> {
     })
 }
 
-fn rgb_to_yuv(pixel: &[u8], full: bool) -> [u32; 3] {
+pub(super) fn rgb_to_yuv(pixel: &[u8], full: bool) -> [u32; 3] {
     let (r, g, b) = (pixel[0] as i32, pixel[1] as i32, pixel[2] as i32);
     let yuv = if full {
         [

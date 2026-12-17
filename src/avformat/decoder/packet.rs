@@ -115,7 +115,7 @@ unsafe fn resize(p: &mut Packet, size: i32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_grow_packet(pkt: *mut Packet, amount: i32) -> i32 {
+pub(in crate::avformat) unsafe extern "C" fn av_grow_packet(pkt: *mut Packet, amount: i32) -> i32 {
     // SAFETY: 调用者独占包，已有数据在复制期间可读。
     unsafe {
         let Some(p) = pkt.as_mut() else { return EINVAL };
@@ -239,9 +239,9 @@ unsafe extern "C" fn av_packet_rescale_ts(pkt: *mut Packet, src: Ratio, dst: Rat
 
 #[repr(C)]
 pub(super) struct Side {
-    data: *mut u8,
-    size: usize,
-    kind: i32,
+    pub(super) data: *mut u8,
+    pub(super) size: usize,
+    pub(super) kind: i32,
 }
 
 #[unsafe(no_mangle)]
@@ -301,7 +301,7 @@ unsafe extern "C" fn av_packet_side_data_add(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_packet_side_data_new(
+pub(super) unsafe extern "C" fn av_packet_side_data_new(
     slot: *mut *mut c_void,
     count: *mut i32,
     kind: i32,
@@ -473,6 +473,109 @@ unsafe extern "C" fn av_packet_shrink_side_data(pkt: *mut Packet, kind: i32, siz
             return ENOMEM;
         }
         s.size = size;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_init_packet(p: *mut Packet) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: 旧版初始化器必须保留 data 和 size 的字节，包括未初始化存储，不能将它们读作有效值。
+    unsafe {
+        let base = p.cast::<u8>();
+        let blank = Packet::blank();
+        let n = std::mem::offset_of!(Packet, data);
+        let tail = std::mem::offset_of!(Packet, stream_index);
+        let src = ptr::from_ref(&blank).cast::<u8>();
+        ptr::copy_nonoverlapping(src, base, n);
+        ptr::copy_nonoverlapping(src.add(tail), base.add(tail), size_of::<Packet>() - tail);
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_packet_pack_dictionary(
+    dict: *const crate::dict::Dict,
+    size: *mut usize,
+) -> *mut u8 {
+    if size.is_null() {
+        return null_mut();
+    }
+    // SAFETY: 调用方在两次只读迭代中保持字典有效，先计长再分配，保留所有非 UTF-8 字节。
+    unsafe {
+        *size = 0;
+        if dict.is_null() {
+            return null_mut();
+        }
+        let mut out: *mut u8 = null_mut();
+        for pass in 0..2 {
+            let mut total = 0usize;
+            let mut entry = ptr::null();
+            loop {
+                entry = crate::dict::av_dict_iterate(dict, entry);
+                if entry.is_null() {
+                    break;
+                }
+                for text in [(*entry).key, (*entry).value] {
+                    let bytes = CStr::from_ptr(text).to_bytes_with_nul();
+                    let Some(next) = total.checked_add(bytes.len()) else {
+                        return null_mut();
+                    };
+                    if pass == 1 {
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(total), bytes.len())
+                    }
+                    total = next;
+                }
+            }
+            if pass == 0 {
+                out = av_mallocz(total).cast();
+                if out.is_null() {
+                    return out;
+                }
+                *size = total;
+            }
+        }
+        out
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_packet_unpack_dictionary(
+    data: *const u8,
+    size: usize,
+    dict: *mut *mut crate::dict::Dict,
+) -> i32 {
+    if dict.is_null() || data.is_null() || size == 0 {
+        return 0;
+    }
+    if size > crate::limits::memory_bytes() / 16 {
+        return ENOMEM;
+    }
+    // SAFETY: 读取长度由调用方提供，在截取出完整的零结尾键、值后才传给字典接口。
+    unsafe {
+        let mut bytes = std::slice::from_raw_parts(data, size);
+        let mut count = 0;
+        while !bytes.is_empty() {
+            let Ok(key) = CStr::from_bytes_until_nul(bytes) else {
+                return INVALID;
+            };
+            if key.is_empty() {
+                return INVALID;
+            }
+            bytes = &bytes[key.count_bytes() + 1..];
+            let Ok(value) = CStr::from_bytes_until_nul(bytes) else {
+                return INVALID;
+            };
+            bytes = &bytes[value.count_bytes() + 1..];
+            count += 1;
+            if count > 4096 {
+                return ENOMEM;
+            }
+            let status = crate::dict::av_dict_set(dict, key.as_ptr(), value.as_ptr(), 0);
+            if status < 0 {
+                return status;
+            }
+        }
     }
     0
 }

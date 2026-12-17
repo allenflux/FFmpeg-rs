@@ -4,15 +4,27 @@
 
 mod audio;
 mod bsf;
+pub(super) mod catalog;
+mod dct;
+mod dv;
+mod elbg;
 mod encode;
+mod exif;
 mod frame;
 mod frame_side;
 mod hardware;
+pub(crate) mod metadata;
 pub(crate) use frame::{av_frame_copy_props, av_frame_get_buffer, av_frame_move_ref, av_frame_ref};
 pub(crate) use hardware::check_hevc;
+mod hdr;
+mod headers;
+pub(in crate::avformat) mod iamf;
 pub(super) mod packet;
 mod params;
-mod parser;
+pub(super) mod parser;
+mod platform;
+mod smpte;
+mod subtitle;
 mod utils;
 use super::*;
 pub(super) use params::{avcodec_parameters_alloc, avcodec_parameters_free};
@@ -36,6 +48,8 @@ struct Codec {
     id: i32,
     capabilities: i32,
     max_lowres: u8,
+    // 复用公开字段之间的对齐空间，记录后端能否仅靠跳帧处理补全参数。
+    skip_frame_fill_param: bool,
     priv_class: *const c_void,
     profiles: *const c_void,
     wrapper_name: *const c_char,
@@ -50,8 +64,9 @@ static AVC: Codec = Codec {
     id: H264,
     capabilities: 32,
     max_lowres: 0,
+    skip_frame_fill_param: false,
     priv_class: ptr::null(),
-    profiles: ptr::null(),
+    profiles: catalog::profiles(H264),
     wrapper_name: ptr::null(),
 };
 
@@ -59,9 +74,26 @@ static H265: Codec = Codec {
     name: c"hevc".as_ptr(),
     long_name: c"H.265 / HEVC".as_ptr(),
     id: HEVC,
+    profiles: catalog::profiles(HEVC),
     ..AVC
 };
 
+#[unsafe(no_mangle)]
+extern "C" fn avpriv_codec_get_cap_skip_frame_fill_param(p: *const c_void) -> i32 {
+    if codec_number(p).is_none() {
+        return 0;
+    }
+    // SAFETY: 仅允许查询本库注册的静态编解码器，其他地址不会解引用。
+    i32::from(unsafe { (*p.cast::<Codec>()).skip_frame_fill_param })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avpriv_h264_has_num_reorder_frames(p: *const CodecContext) -> i32 {
+    // SAFETY: 上下文由本库分配，读取当前生效的 SPS，不访问调用者的包。
+    unsafe { p.as_ref() }
+        .filter(|c| c.codec_id == H264)
+        .and_then(|c| c.state.as_ref()?.reorder)
+        .unwrap_or(0)
+}
 fn codec_number(p: *const c_void) -> Option<i32> {
     if p == avcodec_find_decoder(H264) || p == encode::descriptor() {
         Some(H264)
@@ -70,6 +102,7 @@ fn codec_number(p: *const c_void) -> Option<i32> {
     } else {
         hardware::identify(p)
             .or_else(|| audio::identify(p))
+            .or_else(|| subtitle::identify(p))
             .map(|(_, n)| n)
     }
 }
@@ -79,6 +112,7 @@ pub(super) extern "C" fn avcodec_find_decoder(id: i32) -> *const c_void {
     match id {
         H264 => ptr::from_ref(&AVC).cast(),
         HEVC => ptr::from_ref(&H265).cast(),
+        _ if !subtitle::by_id(id, false).is_null() => subtitle::by_id(id, false),
         _ => audio::by_id(id, false),
     }
 }
@@ -94,6 +128,10 @@ unsafe extern "C" fn avcodec_find_decoder_by_name(name: *const c_char) -> *const
         b"h264" => avcodec_find_decoder(H264),
         b"hevc" => avcodec_find_decoder(HEVC),
         _ => {
+            let sub = subtitle::by_name(name, false);
+            if !sub.is_null() {
+                return sub;
+            }
             let decoder = audio::by_name(name, false);
             if decoder.is_null() {
                 hardware::find(name, false)
@@ -139,7 +177,8 @@ struct CodecContext {
     field_order: i32,
     reserved_a: [u8; 4],
     has_b_frames: i32,
-    reserved_b: [u8; 24],
+    reserved_b: [u8; 16],
+    get_format: *const c_void,
     max_b_frames: i32,
     reserved_c: [u8; 128],
     gop_size: i32,
@@ -160,10 +199,19 @@ struct CodecContext {
     bits_per_coded_sample: i32,
     bits_per_raw_sample: i32,
     thread_count: i32,
-    reserved_g: [u8; 28],
+    reserved_g: [u8; 12],
+    execute: *const c_void,
+    execute2: *const c_void,
     profile: i32,
     level: i32,
-    reserved_h: [u8; 80],
+    reserved_h: [u8; 24],
+    lowres: i32,
+    reserved_hh: [u8; 4],
+    codec_descriptor: *const c_void,
+    reserved_hhh: [u8; 12],
+    subtitle_header_size: i32,
+    subtitle_header: *mut u8,
+    reserved_sub: [u8; 16],
     coded_side_data: *mut c_void,
     nb_coded_side_data: i32,
     reserved_h2: [u8; 36],
@@ -177,6 +225,7 @@ struct CodecContext {
     encoder: Option<encode::Output>,
     device: i32,
     audio: Option<audio::Session>,
+    subtitle_open: bool,
 }
 
 #[repr(C)]
@@ -230,6 +279,9 @@ const _: () = {
     assert!(offset_of!(CodecContext, gop_size) == 332);
     assert!(offset_of!(CodecContext, ch_layout) == 352);
     assert!(offset_of!(CodecContext, profile) == 688);
+    assert!(offset_of!(CodecContext, lowres) == 720);
+    assert!(offset_of!(CodecContext, get_format) == 192);
+    assert!(offset_of!(CodecContext, execute) == 672);
     assert!(offset_of!(CodecContext, thread_count) == 656);
     assert!(offset_of!(CodecContext, frame_num) == 824);
     assert!(offset_of!(CodecContext, coded_side_data) == 776);
@@ -339,19 +391,24 @@ extern "C" fn avcodec_alloc_context3(codec: *const c_void) -> *mut CodecContext 
             ptr::addr_of_mut!((*p).encoder).write(None);
             ptr::addr_of_mut!((*p).audio).write(None);
             let c = &mut *p;
+            c.av_class = ptr::from_ref(&catalog::CLASS).cast();
             c.codec = codec;
             c.codec_type = if codec.is_null() {
                 -1
             } else {
-                i32::from(audio::identify(codec).is_some())
+                (*codec.cast::<Codec>()).media_type
             };
             c.codec_id = codec_number(codec).unwrap_or(0);
+            c.codec_descriptor = catalog::descriptor(c.codec_id);
             c.time_base = ZERO;
             c.pkt_timebase = ZERO;
             c.framerate = ZERO;
             c.sample_aspect_ratio = ZERO;
             c.pix_fmt = -1;
             c.sw_pix_fmt = -1;
+            c.get_format = catalog::avcodec_default_get_format as *const c_void;
+            c.execute = utils::avcodec_default_execute as *const c_void;
+            c.execute2 = utils::avcodec_default_execute2 as *const c_void;
             c.thread_count = 1;
             c.color_primaries = 2;
             c.color_trc = 2;
@@ -375,6 +432,7 @@ unsafe extern "C" fn avcodec_free_context(slot: *mut *mut CodecContext) {
         let p = slot.replace(null_mut());
         if !p.is_null() {
             av_free((*p).extradata.cast());
+            av_free((*p).subtitle_header.cast());
             packet::av_packet_side_data_free(
                 &mut (*p).coded_side_data,
                 &mut (*p).nb_coded_side_data,
@@ -426,6 +484,7 @@ unsafe extern "C" fn avcodec_parameters_to_context(
     if c.state.is_some()
         || c.encoder.is_some()
         || c.audio.is_some()
+        || c.subtitle_open
         || (!c.codec.is_null() && codec_number(c.codec) != Some(s.codec_id))
     {
         return EINVAL;
@@ -450,6 +509,7 @@ unsafe extern "C" fn avcodec_parameters_to_context(
     c.extradata_size = s.extradata_size;
     c.codec_type = s.codec_type;
     c.codec_id = s.codec_id;
+    c.codec_descriptor = catalog::descriptor(c.codec_id);
     c.codec_tag = s.codec_tag;
     c.bit_rate = s.bit_rate;
     c.width = s.width;
@@ -618,6 +678,7 @@ struct State {
     drained: bool,
     pending: Option<VideoFrame>,
     timing: VecDeque<Timing>,
+    reorder: Option<i32>,
 }
 
 impl State {
@@ -658,6 +719,11 @@ impl State {
                 check_annexb(&headers)?;
             }
         }
+        let reorder = if hevc || headers.is_empty() {
+            None
+        } else {
+            headers::reorder(&headers)
+        };
         let mut headers = headers;
         let mut decoder = if hardware::identify(c.codec).is_some() {
             crate::gpu::decoder(id, c.device).map_err(|_| ENOSYS)?
@@ -692,6 +758,7 @@ impl State {
             drained: false,
             pending: None,
             timing: VecDeque::new(),
+            reorder,
         })
     }
 
@@ -744,12 +811,18 @@ impl State {
             self.headers.extend_from_slice(&data);
             data = std::mem::take(&mut self.headers);
         }
+        let reorder = if !self.hevc && (self.reorder.is_none() || pkt.flags & 1 != 0) {
+            headers::reorder(&data)
+        } else {
+            None
+        };
         let mut input = rff_core::Packet::from_data(0, data);
         input.pts = (pkt.pts != NOPTS).then_some(pkt.pts);
         input.dts = (pkt.dts != NOPTS).then_some(pkt.dts);
         input.duration = pkt.duration;
         input.flags.keyframe = pkt.flags & 1 != 0;
         self.decoder.send_packet(&input).map_err(media_error)?;
+        self.reorder = reorder.or(self.reorder);
         // H.264 的显示重排最多保留 16 帧。限制无图像配置包导致的时间戳积压。
         if self.timing.len() == 32 {
             self.timing.pop_front();
@@ -797,17 +870,21 @@ unsafe extern "C" fn avcodec_open2(
     if !c.hw_frames_ctx.is_null() || (!c.hw_device_ctx.is_null() && hardware.is_none()) {
         return ENOSYS;
     }
+    if let Some((encoding, id)) = subtitle::identify(codec) {
+        return subtitle::open(c, codec, encoding, id);
+    }
     if codec == encode::descriptor() {
         // SAFETY: 可选字典和上下文均由调用方独占，成功后移除已消费的选项。
         return guarded(|| unsafe { encode::open(c, opts) });
     }
-    if c.state.is_some() || c.encoder.is_some() || c.audio.is_some() {
+    if c.state.is_some() || c.encoder.is_some() || c.audio.is_some() || c.subtitle_open {
         return 0;
     }
     guarded(|| {
         c.codec = codec;
         c.codec_type = 0;
         c.codec_id = number;
+        c.codec_descriptor = catalog::descriptor(number);
         if let Some((encode, _)) = audio::identify(codec) {
             c.codec_type = 1;
             c.audio = Some(audio::Session::open(c, encode)?);
@@ -842,10 +919,9 @@ unsafe extern "C" fn avcodec_open2(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avcodec_is_open(p: *mut CodecContext) -> i32 {
     // SAFETY: 非空 p 由本库创建并在查询期间保持有效。
-    i32::from(
-        unsafe { p.as_ref() }
-            .is_some_and(|c| c.state.is_some() || c.encoder.is_some() || c.audio.is_some()),
-    )
+    i32::from(unsafe { p.as_ref() }.is_some_and(|c| {
+        c.state.is_some() || c.encoder.is_some() || c.audio.is_some() || c.subtitle_open
+    }))
 }
 
 #[unsafe(no_mangle)]

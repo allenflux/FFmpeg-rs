@@ -19,21 +19,33 @@ case "$(uname -s)" in
     Darwin) options=(-u) ;;
     *) echo '只支持 Linux 和 macOS' >&2; exit 2 ;;
 esac
-imports=$(nm "${options[@]}" -- "$client" | awk -v versions="$versions" '{
+imports=$(nm "${options[@]}" -- "$client" | awk -v versions="$versions" '
+BEGIN {
+    n = split(versions, tags, " ")
+    for (i = 1; i <= n; i++) {
+        lib = tags[i]
+        sub(/_[0-9]+$/, "", lib)
+        version[tolower(lib)] = tags[i]
+    }
+}
+NR == FNR { expected[$2] = version[$1]; next }
+{
     name=$NF
     sub(/^_/, "", name)
     if (name !~ /^(av[a-z0-9]*_|sws_|swr_|swresample_|swscale_)/) next
     if (name ~ /@/) {
         tag=name
         sub(/^[^@]*@+/, "", tag)
-        if (!index(" " versions " "," " tag " ")) {
+        base = name
+        sub(/@.*/, "", base)
+        if (!(base in expected) || expected[base] != tag) {
             print "未验证的符号版本 " name > "/dev/stderr"
             exit 1
         }
     }
     sub(/@.*/, "", name)
     print name
-}' | sort -u)
+}' "$root/rust/linux-exports.txt" - | sort -u)
 if test -z "$imports"; then
     echo '未发现可检查的动态导入。静态链接或运行时加载的符号需要另行核对。' >&2
     exit 2

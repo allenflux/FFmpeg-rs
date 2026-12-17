@@ -19,6 +19,17 @@ name = "ffprobe"
 path = "src/bin/ffprobe.rs"
 
 [dependencies]
+rustfft = "=6.4.1"
+aes = "0.8"
+camellia = "0.1"
+cast5 = "0.11"
+des = "0.8"
+twofish = "0.7"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+ripemd = "0.1"
+getrandom = "0.3"
 symphonia = { version = "=0.6.1", features = ["all"] }
 serde_json = "1"
 rff-codec = "=0.9.9"
@@ -70,8 +81,9 @@ rff-format-hls = "=0.9.9"
 rff-io = "=0.9.9"
 rff-core = "=0.9.9"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["process", "thread", "fs"] }
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process", "thread", "fs", "mm"] }
+errno = "0.3"
 
 # 静态 musl 包不能动态装入显卡驱动。GNU x86_64 构建在运行时探测驱动。
 [target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]

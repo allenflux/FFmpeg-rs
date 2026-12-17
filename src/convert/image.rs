@@ -14,7 +14,7 @@ pub(super) struct Component {
     pub step: i32,
     pub offset: i32,
     shift: i32,
-    depth: i32,
+    pub(super) depth: i32,
 }
 
 #[repr(C)]
@@ -774,4 +774,221 @@ unsafe extern "C" fn av_image_fill_black(
     };
     // SAFETY: 使用四个分量的局部颜色表，其余参数与调用方传入的一致。
     unsafe { av_image_fill_color(dst, lines, fmt, color.as_ptr(), w, h, 0) }
+}
+
+// 与原版 8 位格式的打分规则一致。完全相同的格式优先，然后按色度、色彩空间及透明度的损失排序。
+fn format_score(dst: i32, src: i32, mask: i32) -> (i32, i32) {
+    let (Some(d), Some(s)) = (descriptor(dst), descriptor(src)) else {
+        return (-4, -4);
+    };
+    if dst == src {
+        return (i32::MAX, 0);
+    }
+    let mut score = i32::MAX - 1;
+    let mut loss = 0;
+    for (to, from) in [(d.sx, s.sx), (d.sy, s.sy)] {
+        if to > from && mask & 1 != 0 {
+            loss |= 1;
+            score -= 256 << to;
+        }
+        if to < from && mask & 64 != 0 {
+            loss |= 64;
+            score -= 1 << (from - to);
+        }
+    }
+    if (d.sx, d.sy) == (1, 1) {
+        if (s.sx, s.sy) == (0, 0) && mask & 1 != 0 {
+            score += 512;
+        }
+        if (s.sx, s.sy) == (2, 2) && mask & 64 != 0 {
+            score += 4;
+        }
+    }
+    let color = |id: i32, desc: &Descriptor| {
+        if desc.flags & RGB != 0 {
+            1
+        } else if id == 8 {
+            2
+        } else if matches!(id, 12..=14 | 32) {
+            3
+        } else {
+            0
+        }
+    };
+    let (dc, sc) = (color(dst, d), color(src, s));
+    if mask & 4 != 0 && dc != sc && !matches!((dc, sc), (1, 2) | (3, 0 | 2)) {
+        loss |= 4;
+        score -= i32::from(d.count.min(s.count)) * 512;
+    }
+    if dst == 8 && mask & 32 != 0 {
+        loss |= 32;
+        score -= 131072;
+    }
+    if s.flags & ALPHA != 0 && d.flags & ALPHA == 0 && mask & 8 != 0 {
+        loss |= 8;
+        score -= 65536;
+    }
+    (score, loss)
+}
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn av_get_pix_fmt_loss(dst: i32, src: i32, alpha: i32) -> i32 {
+    format_score(dst, src, if alpha == 0 { !8 } else { !0 }).1
+}
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn av_find_best_pix_fmt_of_2(
+    a: i32,
+    b: i32,
+    src: i32,
+    alpha: i32,
+    loss: *mut i32,
+) -> i32 {
+    // SAFETY: 非空的 loss 是调用方提供的可读写整数。
+    let mask = !unsafe { loss.as_ref().copied() }.unwrap_or(0) & if alpha == 0 { !8 } else { !0 };
+    let rank = |id| {
+        descriptor(id).map(|d| {
+            (
+                format_score(id, src, mask).0,
+                -d.bits(),
+                -i32::from(d.count),
+            )
+        })
+    };
+    let best = if descriptor(a).is_none() || rank(b) > rank(a) {
+        b
+    } else {
+        a
+    };
+    // SAFETY: 输出仅覆盖一个可选的整数位置。
+    if let Some(out) = unsafe { loss.as_mut() } {
+        *out = av_get_pix_fmt_loss(best, src, alpha)
+    }
+    best
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_read_image_line2(
+    dst: *mut u8,
+    data: *const *const u8,
+    strides: *const i32,
+    desc: *const Descriptor,
+    x: i32,
+    y: i32,
+    c: i32,
+    w: i32,
+    pal: i32,
+    size: i32,
+) {
+    let Some(d) = known(desc) else { return };
+    if dst.is_null()
+        || data.is_null()
+        || strides.is_null()
+        || x < 0
+        || y < 0
+        || w <= 0
+        || !(0..d.count as i32).contains(&c)
+        || !matches!(size, 2 | 4)
+    {
+        return;
+    }
+    let part = d.comp[c as usize];
+    let p = part.plane as usize;
+    // SAFETY: 描述符只引用已登记的 8 位平面，调用方提供可读的一行及 w 个元素的目标空间。
+    unsafe {
+        let base = *data.add(p);
+        if base.is_null() || pal != 0 && (*data.add(1)).is_null() {
+            return;
+        }
+        let addr = base.offset(
+            y as isize * *strides.add(p) as isize
+                + x as isize * part.step as isize
+                + part.offset as isize,
+        );
+        for i in 0..w as usize {
+            let mut value = *addr.add(i * part.step as usize);
+            if pal != 0 {
+                value = *(*data.add(1)).add(4 * value as usize + c as usize);
+            }
+            if size == 4 {
+                dst.cast::<u32>().add(i).write_unaligned(value.into());
+            } else {
+                dst.cast::<u16>().add(i).write_unaligned(value.into());
+            }
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_read_image_line(
+    dst: *mut u8,
+    data: *const *const u8,
+    strides: *const i32,
+    desc: *const Descriptor,
+    x: i32,
+    y: i32,
+    c: i32,
+    w: i32,
+    pal: i32,
+) {
+    // SAFETY: 旧版接口的输出固定为每元素两个字节。
+    unsafe { av_read_image_line2(dst, data, strides, desc, x, y, c, w, pal, 2) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_write_image_line2(
+    src: *const u8,
+    data: *const *mut u8,
+    strides: *const i32,
+    desc: *const Descriptor,
+    x: i32,
+    y: i32,
+    c: i32,
+    w: i32,
+    size: i32,
+) {
+    let Some(d) = known(desc) else { return };
+    if src.is_null()
+        || data.is_null()
+        || strides.is_null()
+        || x < 0
+        || y < 0
+        || w <= 0
+        || !(0..d.count as i32).contains(&c)
+        || !matches!(size, 2 | 4)
+    {
+        return;
+    }
+    let part = d.comp[c as usize];
+    let p = part.plane as usize;
+    // SAFETY: 输入有 w 个 16 或 32 位元素，调用方提供对应的可写图像行。
+    unsafe {
+        let base = *data.add(p);
+        if base.is_null() {
+            return;
+        }
+        let addr = base.offset(
+            y as isize * *strides.add(p) as isize
+                + x as isize * part.step as isize
+                + part.offset as isize,
+        );
+        for i in 0..w as usize {
+            let v = if size == 4 {
+                src.cast::<u32>().add(i).read_unaligned() as u8
+            } else {
+                src.cast::<u16>().add(i).read_unaligned() as u8
+            };
+            *addr.add(i * part.step as usize) |= v;
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_write_image_line(
+    src: *const u8,
+    data: *const *mut u8,
+    strides: *const i32,
+    desc: *const Descriptor,
+    x: i32,
+    y: i32,
+    c: i32,
+    w: i32,
+) {
+    // SAFETY: 旧版接口的输入固定为每元素两个字节。
+    unsafe { av_write_image_line2(src, data, strides, desc, x, y, c, w, 2) }
 }

@@ -69,8 +69,10 @@ unsafe extern "C" fn av_hwdevice_get_hwframe_constraints(
     device: *mut BufferRef,
     config: *const c_void,
 ) -> *mut Constraints {
-    // SAFETY: 仅查询已注册且引用仍有效的设备，不读取外部 CUDA 配置。
-    if !config.is_null() || unsafe { device_index(device) }.is_none() {
+    // SAFETY: 已传入的 AVCUDAHWConfig 只含一个硬件像素格式枚举。
+    if unsafe {
+        device_index(device).is_none() || (!config.is_null() && config.cast::<i32>().read() != CUDA)
+    } {
         return null_mut();
     }
     let mut p = av_mallocz(size_of::<Constraints>()).cast::<Constraints>();
@@ -150,12 +152,44 @@ impl Layout {
         f.width == self.w as i32 && f.height == self.h as i32
     }
 
-    fn validate_host(self, f: &AvFrame) -> Result<()> {
+    unsafe fn validate_host(self, f: &AvFrame) -> Result<()> {
         if f.format != NV12 || !f.hw_frames_ctx.is_null() || !self.matches(f) {
             return Err(EINVAL);
         }
         for i in 0..2 {
             let stride = f.linesize[i].unsigned_abs() as usize;
+            let rows = self.h >> i;
+            let advance = stride.checked_mul(rows - 1).ok_or(EINVAL)?;
+            let first = f.data[i].addr();
+            let start = if f.linesize[i] < 0 {
+                first.checked_sub(advance).ok_or(EINVAL)?
+            } else {
+                first
+            };
+            let end = start
+                .checked_add(advance)
+                .and_then(|n| n.checked_add(self.w))
+                .ok_or(EINVAL)?;
+            if start == 0 || super::super::overlaps_surface(start, end) {
+                return Err(EINVAL);
+            }
+            // 非引用计数宿主帧由调用方保证缓冲区长度；有引用时必须由某一个平面缓冲区完整覆盖。
+            if !f.buf[0].is_null()
+                && !f.buf.iter().any(|p| {
+                    // SAFETY: 调用方在传输期间持有全部 AVBufferRef，检查区间不读取像素。
+                    let Some(b) = (unsafe { p.as_ref() }) else {
+                        return false;
+                    };
+                    let base = b.data.addr();
+                    base != 0
+                        && start >= base
+                        && base
+                            .checked_add(b.size)
+                            .is_some_and(|end_buf| end <= end_buf)
+                })
+            {
+                return Err(EINVAL);
+            }
             if f.data[i].is_null()
                 || stride < self.w
                 || stride > crate::limits::memory_bytes() / (self.h >> i)
@@ -210,6 +244,38 @@ fn reserve(bytes: usize, limit: usize) -> Result<()> {
 }
 
 #[cfg(nvidia)]
+pub(crate) struct VideoBudget(usize);
+#[cfg(nvidia)]
+impl VideoBudget {
+    // NVDEC/NVENC 的内部表面由驱动分配，按对齐后的两字节像素保守预留。
+    // 与面向调用方的帧池共用计数器，多个会话不能同时用完一张卡。
+    pub(crate) fn surfaces(
+        api: &mini_cuda::driver::DriverApi,
+        w: usize,
+        h: usize,
+        count: usize,
+    ) -> Result<Self> {
+        if !(2..=16384).contains(&w) || !(2..=16384).contains(&h) || !(1..=64).contains(&count) {
+            return Err(EINVAL);
+        }
+        let bytes = w.next_multiple_of(256) * h.next_multiple_of(64) * 2 * count;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: 调用者已将对应设备上下文入栈，输出变量在同步查询期间有效。
+        unsafe { check((api.cuMemGetInfo_v2)(&mut free, &mut total))? }
+        if free < bytes.saturating_add(total / 8) {
+            return Err(ENOMEM);
+        }
+        reserve(bytes, (crate::limits::memory_bytes() / 2).min(total / 4))?;
+        Ok(Self(bytes))
+    }
+}
+#[cfg(nvidia)]
+impl Drop for VideoBudget {
+    fn drop(&mut self) {
+        LIVE_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+#[cfg(nvidia)]
 struct Current(&'static mini_cuda::driver::DriverApi);
 #[cfg(nvidia)]
 impl Drop for Current {
@@ -236,7 +302,9 @@ impl Frames {
         // SAFETY: Frames 持有分配时核对过的设备引用，直到所有帧和 CUDA 表面释放完毕。
         unsafe {
             let owner = &*(*self.device).data.cast::<Owner>();
-            check((api.cuCtxPushCurrent)(owner._device.ctx))?;
+            check((api.cuCtxPushCurrent)(
+                owner._device.as_ref().ok_or(EINVAL)?.ctx,
+            ))?;
         }
         Ok(Current(api))
     }
@@ -446,7 +514,10 @@ unsafe extern "C" fn av_hwframe_ctx_init(p: *mut BufferRef) -> i32 {
     {
         return EINVAL;
     }
-    if !c.pool.is_null() {
+    if !c.pool.is_null()
+        || !ptr::eq(c.hwctx, frames.cuda.as_ptr().cast())
+        || frames.cuda.iter().any(|&v| v != 0)
+    {
         return ENOSYS;
     }
     let layout = match Layout::new(
@@ -533,7 +604,7 @@ unsafe fn attach(p: *mut BufferRef, dst: *mut AvFrame) -> Result<()> {
         SURFACES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(addr, ptr::from_ref(frames).addr());
+            .insert(addr, (ptr::from_ref(frames).addr(), layout.bytes));
         frame.format = CUDA;
         frame.width = layout.w as i32;
         frame.height = layout.h as i32;
@@ -622,24 +693,9 @@ impl Drop for Staging {
     }
 }
 
-unsafe fn transfer(dst: *mut AvFrame, src: *const AvFrame) -> Result<()> {
-    if ptr::eq(dst, src) {
-        return Err(EINVAL);
-    }
-    // SAFETY: 读写帧不重叠，调用方保证软件帧的有效平面可按步幅访问。
-    // GPU 平面只在通过帧池、地址、偏移和分配大小校验后传给当前设备的驱动。
+unsafe fn surface(gpu: &AvFrame) -> Result<(&Frames, Layout, u64)> {
+    // SAFETY: 帧持有引用。本库核对设备地址、上下文、步长和 UV 偏移，拒绝伪造的显存帧。
     unsafe {
-        let input = src.as_ref().ok_or(EINVAL)?;
-        let output = dst.as_ref().ok_or(EINVAL)?;
-        let upload = !output.hw_frames_ctx.is_null();
-        if upload && !input.hw_frames_ctx.is_null() {
-            return Err(ENOSYS);
-        }
-        let (gpu, cpu) = if upload {
-            (output, input)
-        } else {
-            (input, output)
-        };
         let frames = context(gpu.hw_frames_ctx)?;
         let layout = frames.ready()?;
         let buffer = gpu.buf[0].as_ref().ok_or(EINVAL)?;
@@ -651,10 +707,60 @@ unsafe fn transfer(dst: *mut AvFrame, src: *const AvFrame) -> Result<()> {
             || buffer.data != gpu.data[0]
             || addr.checked_add((layout.pitch * layout.h) as u64) != Some(gpu.data[1].addr() as u64)
             || SURFACES.lock().map_err(|_| EIO)?.get(&addr).copied()
-                != Some(ptr::from_ref(frames).addr())
+                != Some((ptr::from_ref(frames).addr(), layout.bytes))
         {
             return Err(EINVAL);
         }
+        Ok((frames, layout, addr))
+    }
+}
+
+pub(crate) unsafe fn valid_pool(p: *const BufferRef, width: i32, height: i32) -> bool {
+    // SAFETY: 外部持有有效引用，在访问私有布局前必须先匹配登记表。
+    unsafe { context(p) }
+        .and_then(Frames::ready)
+        .is_ok_and(|l| l.w == width as usize && l.h == height as usize)
+}
+pub(crate) unsafe fn valid_cuda_frame(frame: &AvFrame) -> bool {
+    // SAFETY: 帧引用在本次查询期间有效，所有地址只与登记表核对，不执行 CPU 读取。
+    unsafe { surface(frame) }.is_ok()
+}
+
+unsafe fn transfer(dst: *mut AvFrame, src: *const AvFrame) -> Result<()> {
+    if ptr::eq(dst, src) {
+        return Err(EINVAL);
+    }
+    // SAFETY: 读写帧不重叠，调用方保证软件帧的有效平面可按步幅访问。
+    // GPU 平面只在通过帧池、地址、偏移和分配大小校验后传给当前设备的驱动。
+    unsafe {
+        let input = src.as_ref().ok_or(EINVAL)?;
+        let output = dst.as_ref().ok_or(EINVAL)?;
+        let upload = !output.hw_frames_ctx.is_null();
+        if upload && !input.hw_frames_ctx.is_null() {
+            #[cfg(nvidia)]
+            {
+                let (from, a, x) = surface(input)?;
+                let (to, b, y) = surface(output)?;
+                if a.w != b.w || a.h != b.h || device_index(from.device) != device_index(to.device)
+                {
+                    return Err(ENOSYS);
+                }
+                let current = to.current()?;
+                if x != y {
+                    check((current.0.cuMemcpy)(y, x, a.bytes))?;
+                    check((current.0.cuStreamSynchronize)(null_mut()))?
+                }
+                return Ok(());
+            }
+            #[cfg(not(nvidia))]
+            return Err(ENOSYS);
+        }
+        let (gpu, cpu) = if upload {
+            (output, input)
+        } else {
+            (input, output)
+        };
+        let (frames, layout, addr) = surface(gpu)?;
         let allocate = !upload && empty(cpu);
         if allocate {
             if !matches!(cpu.format, -1 | NV12) {
@@ -708,6 +814,173 @@ unsafe extern "C" fn av_hwframe_transfer_data(
     }
     // SAFETY: 调用者独占目标，源及其引用在传输完成前有效。
     unsafe { transfer(dst, src) }.err().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_hwdevice_hwconfig_alloc(device: *mut BufferRef) -> *mut c_void {
+    // SAFETY: 只允许初始化完毕的设备。AVCUDAHWConfig 前缀是单个枚举值。
+    unsafe {
+        if device_index(device).is_none() {
+            return null_mut();
+        }
+        let p = av_mallocz(size_of::<i32>()).cast::<i32>();
+        if !p.is_null() {
+            p.write(CUDA)
+        }
+        p.cast()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_hwframe_ctx_create_derived(
+    out: *mut *mut BufferRef,
+    format: i32,
+    device: *mut BufferRef,
+    source: *mut BufferRef,
+    flags: i32,
+) -> i32 {
+    if out.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: 只在同一 CUDA 主上下文上复用已经配置的线性显存池，不跨设备别名。
+    unsafe {
+        *out = null_mut();
+        let Ok(f) = context(source) else {
+            return EINVAL;
+        };
+        if f.ready().is_err() || flags & !15 != 0 || device_index(device).is_none() {
+            return EINVAL;
+        }
+        if format != CUDA || device_index(device) != device_index(f.device) {
+            return ENOSYS;
+        }
+        *out = av_buffer_ref(source);
+        if (*out).is_null() { ENOMEM } else { 0 }
+    }
+}
+
+struct OwnedFrame(*mut AvFrame);
+impl OwnedFrame {
+    fn new() -> Result<Self> {
+        let frame = av_frame_alloc();
+        if frame.is_null() {
+            Err(ENOMEM)
+        } else {
+            Ok(Self(frame))
+        }
+    }
+}
+impl Drop for OwnedFrame {
+    fn drop(&mut self) {
+        // SAFETY: 所有权即使转移给外部，留下的空壳仍由此处释放。
+        unsafe { av_frame_free(&mut self.0) }
+    }
+}
+
+// 软件映射需要保留原显存和暂存行。最后一个 AVBuffer 引用释放时再同步回写。
+struct Mapped {
+    gpu: OwnedFrame,
+    host: OwnedFrame,
+    write: bool,
+}
+unsafe extern "C" fn unmap(owner: *mut c_void, _data: *mut u8) {
+    // SAFETY: 此回调仅用于已发布的独占映射。宿主通过引用计数保证 GPU 和主机平面都还存在。
+    unsafe {
+        let mapped = Box::from_raw(owner.cast::<Mapped>());
+        if mapped.write && transfer(mapped.gpu.0, mapped.host.0).is_err() {
+            crate::utility::log::av_log(null_mut(), 16, c"CUDA frame write-back failed\n".as_ptr());
+        }
+    }
+}
+
+unsafe fn map_frame(dst: *mut AvFrame, src: *const AvFrame, flags: i32) -> Result<()> {
+    use crate::avformat::decoder::{av_frame_copy_props, av_frame_ref};
+    if flags & !15 != 0 || ptr::eq(dst, src) {
+        return Err(EINVAL);
+    }
+    // SAFETY: 输入帧保持存活，目标为调用者独占的空帧。所有可能失败的工作先在临时帧完成。
+    unsafe {
+        let (source, target) = (src.as_ref().ok_or(EINVAL)?, dst.as_ref().ok_or(EINVAL)?);
+        if target.nb_extended_buf != 0
+            || target.buf.iter().any(|p| !p.is_null())
+            || target.data.iter().any(|p| !p.is_null())
+        {
+            return Err(EINVAL);
+        }
+        let (frames, layout, _) = surface(source)?;
+        if !target.hw_frames_ctx.is_null() {
+            let other = context(target.hw_frames_ctx)?;
+            if !ptr::eq(other, frames) || !matches!(target.format, -1 | CUDA) {
+                return Err(ENOSYS);
+            }
+            let temp = OwnedFrame::new()?;
+            let ret = av_frame_ref(temp.0, src);
+            if ret < 0 {
+                return Err(ret);
+            }
+            av_frame_unref(dst);
+            av_frame_move_ref(dst, temp.0);
+            return Ok(());
+        }
+        if flags & 8 != 0 || !matches!(target.format, -1 | NV12) {
+            return Err(ENOSYS);
+        }
+        let gpu = OwnedFrame::new()?;
+        let host = OwnedFrame::new()?;
+        let result = av_frame_ref(gpu.0, src);
+        if result < 0 {
+            return Err(result);
+        }
+        if flags & 6 == 6 {
+            (*host.0).format = NV12;
+            (*host.0).width = layout.w as i32;
+            (*host.0).height = layout.h as i32;
+            let ret = av_frame_get_buffer(host.0, 0);
+            if ret < 0 {
+                return Err(ret);
+            }
+        } else {
+            transfer(host.0, src)?
+        }
+        let temp = OwnedFrame::new()?;
+        let ret = av_frame_copy_props(temp.0, src);
+        if ret < 0 {
+            return Err(ret);
+        }
+        let f = &mut *temp.0;
+        f.format = NV12;
+        f.width = source.width;
+        f.height = source.height;
+        f.data = (*host.0).data;
+        f.linesize = (*host.0).linesize;
+        let len = (*(*host.0).buf[0]).size;
+        let owner = Box::into_raw(Box::new(Mapped {
+            gpu,
+            host,
+            write: flags & 2 != 0,
+        }));
+        let b = av_buffer_create(
+            f.data[0],
+            len,
+            Some(unmap),
+            owner.cast(),
+            i32::from(flags & 2 == 0),
+        );
+        if b.is_null() {
+            drop(Box::from_raw(owner));
+            return Err(ENOMEM);
+        }
+        f.buf[0] = b;
+        av_frame_unref(dst);
+        av_frame_move_ref(dst, temp.0);
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_hwframe_map(dst: *mut AvFrame, src: *const AvFrame, flags: i32) -> i32 {
+    // SAFETY: 源与目标不重叠，源引用至少保持到映射建立。
+    unsafe { map_frame(dst, src, flags) }.err().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -843,5 +1116,45 @@ mod tests {
                 av_frame_free(&mut copy);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod safety {
+    use super::*;
+    #[test]
+    fn rejects_crossing_device_memory_and_short_buffers() {
+        crate::avutil::isolated(|| {
+            let layout = Layout::new(8, 4, 0, 1 << 20).unwrap();
+            // SAFETY: 只向校验器传入伪造地址，不执行任何复制。帧始终保留原始缓冲引用。
+            unsafe {
+                let mut frame = av_frame_alloc();
+                let f = &mut *frame;
+                f.width = 8;
+                f.height = 4;
+                f.format = NV12;
+                assert_eq!(av_frame_get_buffer(frame, 0), 0);
+                let f = &mut *frame;
+                assert!(layout.validate_host(f).is_ok());
+                let original = f.data[0];
+                let start = original.addr() as u64 + 3;
+                SURFACES.lock().unwrap().insert(start, (0, 4));
+                let inside = crate::gpu::is_surface(original.wrapping_add(4));
+                let result = layout.validate_host(f);
+                SURFACES.lock().unwrap().remove(&start);
+                assert!(inside);
+                assert_eq!(result, Err(EINVAL));
+                f.data[0] = original.wrapping_add((*f.buf[0]).size - 2);
+                assert_eq!(layout.validate_host(f), Err(EINVAL));
+                f.data[0] = ptr::without_provenance_mut(4);
+                f.linesize[0] = -8;
+                assert_eq!(layout.validate_host(f), Err(EINVAL));
+                f.data[0] = ptr::without_provenance_mut(usize::MAX - 2);
+                f.linesize[0] = 8;
+                assert_eq!(layout.validate_host(f), Err(EINVAL));
+                f.data[0] = original;
+                av_frame_free(&mut frame)
+            }
+        })
     }
 }

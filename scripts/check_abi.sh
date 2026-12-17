@@ -12,10 +12,14 @@ case "$(uname -s)" in
 esac
 scripts/exports.sh "$lib/libffmpeg_rs.$suffix" > target/abi_exports.txt
 diff -u rust/exports.txt target/abi_exports.txt
+python3 scripts/abi_coverage.py --require-complete
+if [[ "$suffix" == so && "$linkdir" != "$lib" ]]; then
+    python3 scripts/check_elf_abi.py "$linkdir" "$lib"
+fi
 for source in tests/abi_*.c; do
     test="target/$(basename "$source" .c)"
     echo "$test"
-    "${CC:-cc}" -std=c11 -I"$include" "$source" -L"$linkdir" -Wl,-rpath,"$linkdir" "${flags[@]}" \
+    "${CC:-cc}" -pthread -std=c11 -I"$include" "$source" -L"$linkdir" -Wl,-rpath,"$linkdir" "${flags[@]}" \
         -lavdevice -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -o "$test"
     if [[ "$suffix" == so && "$linkdir" != "$lib" && -z ${LOADER:-} ]]; then
         # 如果某个别名缺失，不能让加载器无声回落到原版库。

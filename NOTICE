@@ -12,3 +12,8 @@ Symphonia、serde_json 和 rustix 等 Rust 库。依赖版本见 Cargo.lock。
 本版本还使用 Rusty AV1、VP9、Opus、FLAC、Rustls 等 Rust 组件。
 NVIDIA 功能通过 rusty_nvenc、mini-cuda 与 mini-nvcodec 动态调用系统显卡驱动。
 项目不分发 NVIDIA 驱动程序，依赖组件各自保留原有许可。
+
+本轮移植涉及 FFmpeg 同一基准的字形、编解码器描述、格式、色彩、EXIF、DV 等常量表。
+CGA/VGA 字形来自 libavutil/xga_font_data.c，Blowfish 初始化常量来自
+libavutil/blowfish.c，Copyright (c) 2012 Samuel Pitoiset。
+新增组件包括 RustCrypto 系列和 RustFFT，依赖及版本见 Cargo.lock。

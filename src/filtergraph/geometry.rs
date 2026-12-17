@@ -1,84 +1,20 @@
-//! 在配置阶段计算静态尺寸和位置，避免每帧解析表达式。只支持整数四则运算。
+//! 在配置阶段计算静态尺寸和位置，避免每帧解析表达式。与 libavutil 使用同一有界表达式求值器。
 use super::{Result, Size};
 
-struct Expr<'a> {
-    rest: &'a str,
-    vars: &'a [(&'a str, i64)],
-}
-
-impl Expr<'_> {
-    fn read(&mut self, min: u8, depth: u8) -> Result<i64> {
-        if depth > 16 {
-            return Err("滤镜表达式嵌套过深".into());
-        }
-        self.rest = self.rest.trim_start();
-        let mut left = if let Some(s) = self.rest.strip_prefix('(') {
-            self.rest = s;
-            let n = self.read(0, depth + 1)?;
-            self.rest = self
-                .rest
-                .trim_start()
-                .strip_prefix(')')
-                .ok_or("滤镜表达式括号不匹配")?;
-            n
-        } else if let Some(s) = self.rest.strip_prefix('-') {
-            self.rest = s;
-            self.read(3, depth + 1)?
-                .checked_neg()
-                .ok_or("位置计算溢出")?
-        } else {
-            let n = self
-                .rest
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            let (name, rest) = self.rest.split_at(n);
-            self.rest = rest;
-            self.vars
-                .iter()
-                .find(|(k, _)| *k == name)
-                .map(|p| p.1)
-                .or_else(|| name.parse().ok())
-                .ok_or_else(|| format!("不支持的滤镜表达式 {name}"))?
-        };
-        loop {
-            self.rest = self.rest.trim_start();
-            let op = self.rest.as_bytes().first().copied();
-            let prec = match op {
-                Some(b'+' | b'-') => 1,
-                Some(b'*' | b'/') => 2,
-                _ => break,
-            };
-            if prec < min {
-                break;
-            }
-            self.rest = &self.rest[1..];
-            let rhs = self.read(prec + 1, depth + 1)?;
-            left = match op {
-                Some(b'+') => left.checked_add(rhs),
-                Some(b'-') => left.checked_sub(rhs),
-                Some(b'*') => left.checked_mul(rhs),
-                _ => left.checked_div(rhs),
-            }
-            .ok_or("滤镜表达式除零或溢出")?;
-        }
-        Ok(left)
-    }
-}
-
-fn eval(s: &str, vars: &[(&str, i64)]) -> Result<i64> {
-    let mut expr = Expr {
-        rest: s.trim().trim_matches('\''),
-        vars,
-    };
-    let n = expr.read(0, 0)?;
-    if !expr.rest.trim().is_empty() || !(-2..=16384).contains(&n) {
+pub(super) fn eval(s: &str, vars: &[(&str, i64)]) -> Result<i64> {
+    let s = s.trim().trim_matches(char::from(39)).replace("\\,", ",");
+    let names = vars.iter().map(|v| v.0).collect::<Vec<_>>();
+    let values = vars.iter().map(|v| v.1 as f64).collect::<Vec<_>>();
+    let n = crate::eval::Formula::compile(&s, &names)
+        .and_then(|mut e| e.evaluate(&values))
+        .map_err(|_| format!("无效的滤镜计算式 {s}"))?;
+    if !(-2.0..=16384.).contains(&n) {
         return Err(format!("无效的滤镜尺寸或位置 {s}").into());
     }
-    Ok(n)
+    Ok(n as i64)
 }
 
-fn parameters<'a, const N: usize>(
+pub(super) fn parameters<'a, const N: usize>(
     args: &'a str,
     names: [&str; N],
     mut values: [&'a str; N],
@@ -177,7 +113,10 @@ pub(super) fn normalize(name: &str, args: &str, (iw, ih): Size) -> Result<String
             "transpose={}",
             args.strip_prefix("dir=").unwrap_or(args)
         )),
-        "setrange" => Ok(format!("setrange={args}")),
+        "setrange" => Ok(format!(
+            "setrange={}",
+            args.strip_prefix("range=").unwrap_or(args)
+        )),
         _ if args.is_empty() => Ok(name.to_owned()),
         _ => Err(format!("不支持的 {name} 参数 {args}").into()),
     }

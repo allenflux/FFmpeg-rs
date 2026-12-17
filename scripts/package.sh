@@ -14,7 +14,7 @@ cp target/release/{ffmpeg,ffprobe} target/dist/bin/
 cp "target/release/libffmpeg_rs.$suffix" target/dist/lib/
 cp COPYING.LGPLv2.1 NOTICE README.md target/dist/
 mkdir -p target/dist/rust target/dist/scripts
-cp scripts/abi_coverage.py scripts/check_imports.sh target/dist/scripts/
+cp scripts/abi_coverage.py scripts/check_elf_abi.py scripts/check_imports.sh target/dist/scripts/
 cp rust/MAP.md rust/VALIDATION.md rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
 for name in avcodec avformat avutil avdevice avfilter swscale swresample; do
     ln -sf "libffmpeg_rs.$suffix" "target/dist/lib/lib$name.$suffix"
@@ -23,5 +23,5 @@ if [[ "$suffix" = so ]]; then
     scripts/compat_linux.sh
     mkdir -p target/dist/linux
     tar -czf "target/dist/linux/ffmpeg-rs-lib-linux-$(uname -m).tar.gz" \
-        -C target/dist lib COPYING.LGPLv2.1 NOTICE README.md rust scripts/check_imports.sh
+        -C target/dist lib COPYING.LGPLv2.1 NOTICE README.md rust scripts
 fi

@@ -5,7 +5,18 @@ use rusty_nvenc as nv;
 use std::collections::VecDeque;
 
 fn error(e: nv::Error) -> Error {
-    Error::unsupported(format!("NVENC {e}"))
+    let unavailable = match &e {
+        nv::Error::Driver { status, .. } => matches!(status.code(), 1..=5),
+        nv::Error::Cuda { code: 100, .. }
+        | nv::Error::NoDriver { .. }
+        | nv::Error::NoCuda { .. } => true,
+        _ => false,
+    };
+    if unavailable {
+        Error::unsupported(format!("NVENC {e}，{}", super::cuvid::DEVICE_HINT))
+    } else {
+        Error::unsupported(format!("NVENC {e}"))
+    }
 }
 
 pub(crate) fn encoder(
@@ -54,6 +65,7 @@ pub(crate) fn encoder(
     Ok(Box::new(Encode {
         cfg,
         session: None,
+        budget: None,
         packets: VecDeque::new(),
         finished: false,
         failed: None,
@@ -62,13 +74,21 @@ pub(crate) fn encoder(
 struct Encode {
     cfg: nv::Config,
     session: Option<nv::Encoder>,
+    budget: Option<VideoBudget>,
     packets: VecDeque<Packet>,
     finished: bool,
     failed: Option<Error>,
 }
 impl Encode {
     fn push(&mut self, p: nv::Packet) -> rff_core::Result<()> {
-        if p.data.len() > crate::limits::memory_bytes() / 8 || self.packets.len() >= 32 {
+        let pending = self
+            .packets
+            .iter()
+            .fold(p.data.len(), |sum, p| sum.saturating_add(p.data.len()));
+        if pending > crate::limits::memory_bytes() / 8
+            || self.packets.len() >= 32
+            || self.packets.try_reserve(1).is_err()
+        {
             return Err(Error::invalid("NVENC 输出超出缓冲预算"));
         }
         let mut out = Packet::from_data(0, p.data);
@@ -84,6 +104,19 @@ impl Encode {
             while let Some(pkt) = session.receive_packet().map_err(error)? {
                 self.push(pkt)?
             }
+            #[cfg(test)]
+            eprintln!(
+                "NVENC 帧 {} 包 {}",
+                session.frames_sent(),
+                session.packets_received()
+            );
+            if session.frames_sent() != session.packets_received() {
+                return Err(Error::invalid(format!(
+                    "NVENC 排空后帧包数量不符，输入 {}，输出 {}",
+                    session.frames_sent(),
+                    session.packets_received()
+                )));
+            }
         }
         Ok(())
     }
@@ -96,11 +129,18 @@ impl Encoder for Encode {
         let Frame::Video(v) = f else {
             return Err(Error::invalid("NVENC 只接收视频帧"));
         };
+        if self.packets.len() >= 32 {
+            return Err(Error::Again);
+        }
         let bytes = super::pack_nv12(v)?;
         if self.session.is_none() {
             self.cfg.width = v.width;
             self.cfg.height = v.height;
-            self.session = Some(nv::Encoder::new(&self.cfg).map_err(error)?)
+            let gpu = super::cuvid::Device::new(self.cfg.device as i32)
+                .map_err(|e| Error::invalid(e.to_string()))?;
+            let budget = gpu.encoder_budget(v.width as usize, v.height as usize)?;
+            self.session = Some(nv::Encoder::new(&self.cfg).map_err(error)?);
+            self.budget = Some(budget);
         }
         if (v.width, v.height) != (self.cfg.width, self.cfg.height) {
             return Err(Error::invalid("NVENC 会话不允许中途改变尺寸"));
@@ -132,4 +172,17 @@ impl Encoder for Encode {
             self.failed = self.finish().err()
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_device_mentions_container_video() {
+    let message = error(nv::Error::Driver {
+        call: "nvEncOpenEncodeSessionEx",
+        status: nv::Status(nv::abi::NV_ENC_ERR_UNSUPPORTED_DEVICE),
+        detail: String::new(),
+    })
+    .to_string();
+    assert!(message.contains("NV_ENC_ERR_UNSUPPORTED_DEVICE (2)") && message.contains("video"));
+    assert!(!error(nv::Error::QueueFull).to_string().contains("video"));
 }

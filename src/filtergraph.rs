@@ -8,8 +8,10 @@ use std::{collections::BTreeMap, rc::Rc};
 
 mod ffi;
 pub(crate) use ffi::names;
+mod effects;
 mod geometry;
 mod temporal;
+pub(crate) use temporal::split;
 mod watermark;
 
 pub(crate) const MAX_NODES: usize = 64;
@@ -53,11 +55,13 @@ fn arity(name: &str, args: &str) -> Result<(usize, usize)> {
     };
     Ok(match name {
         "split" => (1, count("outputs=")?),
+        "xstack" => (effects::stack_count(args)?, 1),
+        "drawbox" | "eq" | "boxblur" => (1, 1),
         "overlay" => (2, 1),
         "hstack" | "vstack" => (count("inputs=")?, 1),
-        "null" | "scale" | "crop" | "pad" | "hflip" | "vflip" | "transpose" | "format"
-        | "negate" | "gray" | "grayscale" | "setrange" | "fade" | "setpts" | "select" | "fps"
-        | "thumbnail" => (1, 1),
+        "anull" | "volume" | "null" | "scale" | "crop" | "pad" | "hflip" | "vflip"
+        | "transpose" | "format" | "negate" | "gray" | "grayscale" | "setrange" | "fade"
+        | "setpts" | "select" | "fps" | "thumbnail" => (1, 1),
         _ => return Err(format!("不支持的视频滤镜 {name}").into()),
     })
 }
@@ -192,6 +196,8 @@ type Size = (u32, u32);
 
 enum Operation {
     Filter(FilterChain),
+    Pixel(effects::PixelEffect),
+    Layout(effects::Stack),
     Fade(temporal::Fade),
     Timing(temporal::Timing),
     Thumbnail(temporal::Thumbnail),
@@ -261,6 +267,17 @@ impl Pipeline {
             let (name, args) = node.filter.split_once('=').unwrap_or((&node.filter, ""));
             let (mut op, dims) = match name {
                 "split" => (Operation::Split, first),
+                "drawbox" | "eq" | "boxblur" => (
+                    Operation::Pixel(effects::PixelEffect::new(
+                        name, args, first, fmt, range, tb,
+                    )?),
+                    first,
+                ),
+                "xstack" => {
+                    let stack = effects::Stack::new(args, &inputs, range)?;
+                    let dims = stack.size;
+                    (Operation::Layout(stack), dims)
+                }
                 "fade" => (
                     Operation::Fade(temporal::Fade::new(args, tb, range, fmt)?),
                     first,
@@ -446,6 +463,10 @@ impl Pipeline {
             let out = match &mut step.op {
                 Operation::Filter(chain) => Rc::new(chain.apply(Rc::unwrap_or_clone(first))?),
                 Operation::Split => first,
+                Operation::Pixel(f) => f.apply(first)?,
+                Operation::Layout(stack) => {
+                    Rc::new(stack.apply(std::iter::once(first).chain(input))?)
+                }
                 Operation::Fade(f) => f.apply(first)?,
                 Operation::Timing(t) => match t.apply(first)? {
                     Some(v) => v,

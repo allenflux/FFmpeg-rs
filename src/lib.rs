@@ -62,3 +62,32 @@ pub unsafe extern "C" fn av_size_mult(a: usize, b: usize, out: *mut usize) -> i3
     // SAFETY: 由 C 调用方保证指针有效，空指针返回 EINVAL。
     math::av_size_mult(a, b, unsafe { out.as_mut() })
 }
+
+mod bprint;
+mod hashes;
+#[path = "../rust/timecode/src/port.rs"]
+mod tc_math;
+mod timecode;
+
+// 预链接调用方可能按原对象的长度执行 COPY 重定位，版本数据须与基准完全一致。
+// Rust 实现标记仍通过命令行和构建配置提供。
+macro_rules! ffversion {
+    ($($name:ident),+) => {$(
+        #[unsafe(no_mangle)]
+        pub static $name: [u8; 23] = *b"FFmpeg version 9.1.git\0";
+    )+};
+}
+ffversion!(
+    av_codec_ffversion,
+    av_device_ffversion,
+    av_filter_ffversion,
+    av_format_ffversion,
+    av_util_ffversion,
+    swr_ffversion
+);
+mod ciphers;
+mod encryption;
+mod eval;
+mod legacy;
+mod number;
+mod strings;

@@ -18,7 +18,7 @@ const fn entry(id: i32) -> Parser {
 static PARSERS: [Parser; 3] = [entry(H264), entry(HEVC), entry(AAC)];
 
 #[repr(C)]
-struct Context {
+pub(crate) struct Context {
     priv_data: *mut c_void,
     parser: *const Parser,
     frame_offset: i64,
@@ -70,6 +70,7 @@ struct Pending {
     buf: Vec<u8>,
     out: Vec<u8>,
     has_slice: bool,
+    recovery: headers::Recovery,
     eof: bool,
     duration_rem: i64,
     aac_count: i64,
@@ -89,7 +90,7 @@ unsafe extern "C" fn av_parser_iterate(slot: *mut *mut c_void) -> *const Parser 
     parser
 }
 #[unsafe(no_mangle)]
-extern "C" fn av_parser_init(id: i32) -> *mut Context {
+pub(crate) extern "C" fn av_parser_init(id: i32) -> *mut Context {
     let Some(parser) = PARSERS.iter().find(|p| p.ids[0] == id) else {
         return null_mut();
     };
@@ -119,7 +120,7 @@ extern "C" fn av_parser_init(id: i32) -> *mut Context {
     ctx
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_parser_close(p: *mut Context) {
+pub(crate) unsafe extern "C" fn av_parser_close(p: *mut Context) {
     // SAFETY: 解析器只由本模块创建，私有缓冲在最后一次使用后由该解析器统一释放。
     unsafe {
         if let Some(s) = p.as_mut() {
@@ -220,7 +221,12 @@ impl Context {
         Ok(())
     }
 
-    fn video(&mut self, c: &mut CodecContext, data: &[u8]) -> Result<(), i32> {
+    fn video(
+        &mut self,
+        c: &mut CodecContext,
+        data: &[u8],
+        recovery: &mut headers::Recovery,
+    ) -> Result<(), i32> {
         let hevc = c.codec_id == HEVC;
         let bytes;
         let annex = if self.flags & COMPLETE != 0 && c.extradata_size > 0 && !c.extradata.is_null()
@@ -246,6 +252,7 @@ impl Context {
         }
         self.key_frame = 0;
         self.pict_type = 0;
+        let mut distance = None;
         for nal in avc::split_annexb(annex) {
             if hevc {
                 let kind = nal[0] >> 1 & 63;
@@ -263,8 +270,12 @@ impl Context {
                 }
             } else {
                 match nal[0] & 31 {
+                    6 => {
+                        distance = headers::recovery_point(nal).or(distance);
+                    }
                     7 => {
                         let s = parse_sps(nal)?;
+                        recovery.frame_bits = s.log2_max_frame_num;
                         self.width = s.display_width() as i32;
                         self.height = s.display_height() as i32;
                         self.coded_width = s.coded_width() as i32;
@@ -272,7 +283,8 @@ impl Context {
                         self.format = 0;
                     }
                     kind @ (1 | 2 | 5) if nal.get(1).is_some_and(|v| v & 128 != 0) => {
-                        self.key_frame = i32::from(kind == 5);
+                        self.key_frame = i32::from(kind == 5 || distance.is_some());
+                        recovery.slice(nal, distance);
                         // first_mb_in_slice=0 占 1 位。随后 slice_type 是 0..9 的无符号指数哥伦布码。
                         let code = nal[1] << 1;
                         let zeros = code.leading_zeros();
@@ -403,7 +415,7 @@ impl Pending {
         if c.codec_id == AAC {
             s.audio(c, unit, &mut self.duration_rem, &mut self.aac_count)?
         } else {
-            s.video(c, unit)?
+            s.video(c, unit, &mut self.recovery)?;
         }
         s.frame_offset = s.next_frame_offset;
         s.next_frame_offset = s.cur_offset.saturating_add(n as i64 - prev as i64);
@@ -476,6 +488,22 @@ unsafe extern "C" fn av_parser_parse2(
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avpriv_parser_full_picture(p: *const Context) -> i32 {
+    // SAFETY: 仅 H.264 解析器提供完整画面标志，私有缓存从初始化一直保留到 close。
+    unsafe {
+        let Some(s) = p.as_ref() else {
+            return -1;
+        };
+        if !ptr::eq(s.parser, &PARSERS[0]) {
+            return -1;
+        }
+        s.priv_data
+            .cast::<Pending>()
+            .as_ref()
+            .map_or(-1, |state| state.recovery.status())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

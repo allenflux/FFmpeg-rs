@@ -11,6 +11,7 @@ const fn codec(name: &'static CStr, wrapper: &'static CStr, id: i32) -> Codec {
         id,
         capabilities: 32 | (1 << 18),
         max_lowres: 0,
+        skip_frame_fill_param: false,
         priv_class: ptr::null(),
         profiles: ptr::null(),
         wrapper_name: wrapper.as_ptr(),
@@ -192,6 +193,33 @@ extern "C" fn avcodec_get_hw_config(codec: *const c_void, index: i32) -> *const 
     } else {
         ptr::null()
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avcodec_get_hw_frames_parameters(
+    p: *mut CodecContext,
+    device: *mut BufferRef,
+    fmt: i32,
+    out: *mut *mut BufferRef,
+) -> i32 {
+    // SAFETY: 仅查询本库上下文和只读硬件能力描述，失败不覆盖输出。
+    let Some(c) = (unsafe { p.as_ref() }) else {
+        return EINVAL;
+    };
+    if device.is_null() || out.is_null() || codec_number(c.codec).is_none() {
+        return EINVAL;
+    }
+    let mut i = 0;
+    // SAFETY: 每个已注册配置均为静态只读结构，序列以空指针结尾。
+    while let Some(config) = unsafe { avcodec_get_hw_config(c.codec, i).as_ref() } {
+        if config.pix_fmt == fmt && config.methods & 2 != 0 {
+            // 若以后注册外部硬件帧池，需要同时接入该后端的参数回调。
+            return ENOSYS;
+        }
+        i += 1;
+    }
+    // 当前 CUDA 编解码器只接受主机帧，按原协议返回 AVERROR(ENOENT)。
+    -2
 }
 
 #[cfg(test)]

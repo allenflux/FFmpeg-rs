@@ -4,7 +4,7 @@
 
 use super::{Graph, MAX_INPUTS, MAX_NODES, Node, Pipeline, arity};
 use crate::avformat::{
-    Ratio,
+    ChannelLayout, Ratio, av_buffer_ref, av_buffer_unref,
     decoder::{
         AvFrame, av_frame_alloc, av_frame_free, av_frame_move_ref, av_frame_ref, av_frame_unref,
     },
@@ -18,7 +18,14 @@ use std::{
     ptr::{self, null_mut},
 };
 
+mod commands;
 mod frames;
+const EMPTY_LAYOUT: ChannelLayout = ChannelLayout {
+    order: 0,
+    nb_channels: 0,
+    mask: 0,
+    opaque: null_mut(),
+};
 mod options;
 mod parse;
 
@@ -54,6 +61,11 @@ struct Pad {
 // SAFETY: 静态表只指向程序常量字符串，一经初始化不再写入。
 unsafe impl Sync for Pad {}
 static PADS: [Pad; MAX_INPUTS] = [const {
+    Pad {
+        name: c"default".as_ptr(),
+    }
+}; MAX_INPUTS];
+static AUDIO: [Pad; MAX_INPUTS] = [const {
     Pad {
         name: c"default".as_ptr(),
     }
@@ -108,6 +120,24 @@ pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     FILTERS.iter().map(|f| f.kind)
 }
 static FILTERS: &[Filter] = &[
+    Filter {
+        outputs: AUDIO.as_ptr(),
+        ..filter!("abuffer", "Buffer audio frames.", 0, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        ..filter!("abuffersink", "Retrieve audio frames.", 1, 0, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("anull", "Pass audio unchanged.", 1, 1, 8)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("volume", "Adjust audio volume.", 1, 1, 0)
+    },
     filter!("buffer", "Buffer video frames.", 0, 1, 0),
     filter!("buffersink", "Buffer video frames for retrieval.", 1, 0, 0),
     filter!("null", "Pass the source unchanged.", 1, 1, 8),
@@ -122,6 +152,16 @@ static FILTERS: &[Filter] = &[
         1,
         0
     ),
+    filter!("xstack", "Stack video inputs with a layout.", 0, 1, 1),
+    filter!(
+        "eq",
+        "Adjust contrast, brightness, saturation and gamma.",
+        1,
+        1,
+        0
+    ),
+    filter!("drawbox", "Draw a colored box on the input.", 1, 1, 0),
+    filter!("boxblur", "Blur the input.", 1, 1, 0),
     filter!("hstack", "Stack video inputs horizontally.", 0, 1, 1),
     filter!("vstack", "Stack video inputs vertically.", 0, 1, 1),
     filter!("crop", "Crop the input video.", 1, 1, 0),
@@ -193,7 +233,7 @@ unsafe extern "C" fn avfilter_pad_get_type(pads: *const Pad, i: i32) -> i32 {
     if unsafe { avfilter_pad_get_name(pads, i) }.is_null() {
         -1
     } else {
-        0
+        i32::from(pads == AUDIO.as_ptr())
     }
 }
 
@@ -219,6 +259,10 @@ struct Context {
     title: CString,
     spec: Option<String>,
     params: Params,
+    side_owner: Option<frames::OwnedFrame>,
+    gain: f64,
+    samples: i32,
+    stage: usize,
     options: std::collections::BTreeMap<String, String>,
     incoming: [*mut Link; MAX_INPUTS],
     outgoing: [*mut Link; MAX_INPUTS],
@@ -238,7 +282,7 @@ struct Link {
     colorspace: i32,
     color_range: i32,
     sample_rate: i32,
-    ch_layout: [u64; 3],
+    ch_layout: ChannelLayout,
     tb: Ratio,
     side_data: *mut c_void,
     nb_side_data: i32,
@@ -265,6 +309,9 @@ struct RawGraph {
     contexts: Vec<*mut Context>,
     links: Vec<*mut Link>,
     pipeline: Option<Pipeline>,
+    commands: VecDeque<commands::Command>,
+    audio: bool,
+    audio_offset: i32,
     source: *mut Context,
     sink: *mut Context,
     queue: VecDeque<frames::OwnedFrame>,
@@ -338,7 +385,7 @@ unsafe extern "C" fn avfilter_graph_set_max_buffered_frames(
     let Some(g) = (unsafe { graph.as_mut() }) else {
         return EINVAL;
     };
-    if media != 0 {
+    if !(0..=1).contains(&media) {
         return EINVAL;
     }
     g.max_buffered_frames = n;
@@ -371,7 +418,7 @@ unsafe fn allocate(
     // SAFETY: 分配期间图由调用者独占，新增节点所有权归图。
     let g = unsafe { graph.as_mut() }.ok_or(EINVAL)?;
     let f = FILTERS.iter().find(|&p| ptr::eq(p, filter)).ok_or(EINVAL)?;
-    if g.pipeline.is_some() || g.contexts.len() >= MAX_NODES + 2 {
+    if !g.source.is_null() || g.contexts.len() >= MAX_NODES + 2 {
         return Err(EINVAL);
     }
     let title = CString::new(name).map_err(|_| EINVAL)?;
@@ -396,6 +443,10 @@ unsafe fn allocate(
         title,
         spec: None,
         params: Params::default(),
+        side_owner: None,
+        gain: 1.,
+        samples: 0,
+        stage: usize::MAX,
         options: Default::default(),
         incoming: [null_mut(); MAX_INPUTS],
         outgoing: [null_mut(); MAX_INPUTS],
@@ -434,6 +485,13 @@ unsafe fn init(p: *mut Context, args: &str) -> Fallible<()> {
     let merged = options::merge(c, args)?;
     let args = merged.as_str();
     match kind {
+        "abuffer" => frames::audio::parse(&mut c.params, args)?,
+        "abuffersink" | "anull" => {
+            if !args.is_empty() {
+                return Err(EINVAL);
+            }
+        }
+        "volume" => c.gain = frames::audio::gain(args)?,
         "buffer" => {
             c.params.parse(args)?;
             c.params.validate()?;
@@ -505,7 +563,8 @@ unsafe fn connect(src: *mut Context, from: u32, dst: *mut Context, to: u32) -> F
     unsafe {
         let a = src.as_mut().ok_or(EINVAL)?;
         let b = dst.as_mut().ok_or(EINVAL)?;
-        if a.graph != b.graph
+        if (a.output_pads == AUDIO.as_ptr()) != (b.input_pads == AUDIO.as_ptr())
+            || a.graph != b.graph
             || from >= a.n_out
             || to >= b.n_in
             || a.spec.is_none()
@@ -516,7 +575,7 @@ unsafe fn connect(src: *mut Context, from: u32, dst: *mut Context, to: u32) -> F
         let g = &mut *a.graph;
         let left = &mut a.outgoing[from as usize];
         let right = &mut b.incoming[to as usize];
-        if g.pipeline.is_some() || !left.is_null() || !right.is_null() {
+        if !g.source.is_null() || !left.is_null() || !right.is_null() {
             return Err(EINVAL);
         }
         // Link 是纯 C 布局，未协商的格式和颜色空间有独立的缺省值。
@@ -526,6 +585,7 @@ unsafe fn connect(src: *mut Context, from: u32, dst: *mut Context, to: u32) -> F
         link.srcpad = a.output_pads.add(from as usize);
         link.dstpad = b.input_pads.add(to as usize);
         link.format = -1;
+        link.media = i32::from(a.output_pads == AUDIO.as_ptr());
         link.colorspace = 2;
         let p = Box::into_raw(link);
         *left = p;
@@ -558,7 +618,7 @@ struct Params {
     fps: Ratio,
     hardware: *mut c_void,
     sample_rate: i32,
-    ch_layout: [u64; 3],
+    ch_layout: ChannelLayout,
     colorspace: i32,
     color_range: i32,
     side_data: *mut c_void,
@@ -577,7 +637,7 @@ impl Default for Params {
             fps: ZERO,
             hardware: null_mut(),
             sample_rate: 0,
-            ch_layout: [0; 3],
+            ch_layout: EMPTY_LAYOUT,
             colorspace: 2,
             color_range: 0,
             side_data: null_mut(),
@@ -669,6 +729,16 @@ impl Params {
             return Err(EINVAL);
         }
         crate::video::check_size((self.w as u32, self.h as u32)).map_err(|_| EINVAL)?;
+        if self.format == 117 {
+            // SAFETY: 持有独立的 AVBuffer 引用。仅允许与已初始化 CUDA 池尺寸一致的源。
+            if !unsafe { crate::gpu::valid_pool(self.hardware.cast(), self.w, self.h) } {
+                return Err(EINVAL);
+            }
+            return Ok(PixelFormat::Yuv420p);
+        }
+        if !self.hardware.is_null() {
+            return Err(EINVAL);
+        }
         PIXELS
             .iter()
             .find(|(n, _)| *n == self.format)
@@ -693,14 +763,38 @@ unsafe extern "C" fn av_buffersrc_parameters_set(ctx: *mut Context, param: *cons
     status(|| unsafe {
         let c = ctx.as_mut().ok_or(EINVAL)?;
         let p = param.as_ref().ok_or(EINVAL)?;
-        if (*c.filter).kind != "buffer"
-            || (*c.graph).pipeline.is_some()
-            || !p.hardware.is_null()
-            || p.nb_side_data != 0
+        if !matches!((*c.filter).kind, "buffer" | "abuffer")
+            || !(*c.graph).source.is_null()
+            || (!p.hardware.is_null() && p.format != 117)
+            || p.ch_layout.order > 1
         {
             return Err(EINVAL);
         }
+        let owner = frames::copy_side_data(p)?;
         let s = &mut c.params;
+        if !p.hardware.is_null() {
+            if (*c.filter).kind != "buffer" || !crate::gpu::valid_pool(p.hardware.cast(), p.w, p.h)
+            {
+                return Err(EINVAL);
+            }
+            let reference = av_buffer_ref(p.hardware.cast());
+            if reference.is_null() {
+                return Err(ENOMEM);
+            }
+            av_buffer_unref((&raw mut s.hardware).cast());
+            s.hardware = reference.cast();
+        }
+        if let Some(data) = owner {
+            s.side_data = (*data.0).side_data.cast();
+            s.nb_side_data = (*data.0).nb_side_data;
+            c.side_owner = Some(data)
+        }
+        if p.sample_rate > 0 {
+            s.sample_rate = p.sample_rate
+        }
+        if p.ch_layout.nb_channels > 0 {
+            s.ch_layout = p.ch_layout
+        }
         if p.w > 0 {
             s.w = p.w
         }
@@ -739,6 +833,8 @@ unsafe extern "C" fn avfilter_free(p: *mut Context) {
             return;
         };
         g.pipeline = None;
+        g.audio = false;
+        g.audio_offset = 0;
         g.queue.clear();
         g.eof = false;
         g.failed = 0;

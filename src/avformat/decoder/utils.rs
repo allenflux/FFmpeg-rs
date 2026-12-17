@@ -212,3 +212,100 @@ unsafe extern "C" fn av_xiphlacing(out: *mut u8, value: u32) -> u32 {
     }
     n + 1
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_cpb_properties_alloc(size: *mut usize) -> *mut c_void {
+    let bytes = 5 * size_of::<u64>();
+    let p = av_mallocz(bytes);
+    if !p.is_null() {
+        // SAFETY: 四个 64 位速率、缓冲区字段后紧跟 64 位延迟值。
+        unsafe {
+            *p.cast::<u64>().add(4) = u64::MAX;
+            if !size.is_null() {
+                *size = bytes
+            }
+        }
+    }
+    p
+}
+
+unsafe fn padded(slot: *mut c_void, capacity: *mut u32, min: usize, clear: bool) {
+    if slot.is_null() || capacity.is_null() {
+        return;
+    }
+    // SAFETY: 传入的指针槽与容量变量相互独立，由调用方持有。
+    unsafe {
+        let Some(total) = min.checked_add(PADDING) else {
+            crate::avutil::av_freep(slot);
+            *capacity = 0;
+            return;
+        };
+        crate::avutil::av_fast_mallocz(slot, capacity, total);
+        let p = slot.cast::<*mut u8>().read_unaligned();
+        if !p.is_null() {
+            if clear {
+                ptr::write_bytes(p, 0, total)
+            } else {
+                ptr::write_bytes(p.add(min), 0, PADDING)
+            }
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_fast_padded_malloc(slot: *mut c_void, capacity: *mut u32, min: usize) {
+    // SAFETY: 复用已有缓冲，只清零解码要求的尾部。
+    unsafe { padded(slot, capacity, min, false) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_fast_padded_mallocz(slot: *mut c_void, capacity: *mut u32, min: usize) {
+    // SAFETY: 复用已有缓冲时连同前段也清零。
+    unsafe { padded(slot, capacity, min, true) }
+}
+
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn avcodec_default_execute(
+    ctx: *mut CodecContext,
+    func: Option<unsafe extern "C" fn(*mut CodecContext, *mut c_void) -> i32>,
+    arg: *mut c_void,
+    ret: *mut i32,
+    count: i32,
+    stride: i32,
+) -> i32 {
+    let Some(func) = func else { return EINVAL };
+    if count < 0 || stride < 0 || count > 1 && stride > 0 && arg.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: 逐个同步调用，不创建额外线程，调用方保证参数数组与可选输出数组足够长。
+    unsafe {
+        for i in 0..count as usize {
+            let result = func(ctx, arg.wrapping_byte_add(i * stride as usize));
+            if !ret.is_null() {
+                ret.add(i).write(result)
+            }
+        }
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub(super) unsafe extern "C" fn avcodec_default_execute2(
+    ctx: *mut CodecContext,
+    func: Option<unsafe extern "C" fn(*mut CodecContext, *mut c_void, i32, i32) -> i32>,
+    arg: *mut c_void,
+    ret: *mut i32,
+    count: i32,
+) -> i32 {
+    let Some(func) = func else { return EINVAL };
+    if count < 0 {
+        return EINVAL;
+    }
+    // SAFETY: 回调使用同一参数和线程编号 0，各任务结果按下标写回。
+    unsafe {
+        for i in 0..count {
+            let result = func(ctx, arg, i, 0);
+            if !ret.is_null() {
+                ret.add(i as usize).write(result)
+            }
+        }
+    }
+    0
+}

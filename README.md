@@ -2,9 +2,11 @@
 
 **当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
 
-原版 Linux 构建的 7 个库共导出 1,140 个符号，含私有函数和数据。目前有 [469 个同名导出](rust/exports.txt)，[671 个缺失](rust/missing-exports.txt)。同名不能保证结构布局、可用参数和行为等价。**请勿覆盖系统动态库或将兼容库路径写入全局加载器配置。** 详见[测试和已知差异](rust/VALIDATION.md)与[迁移记录](rust/MAP.md)。
+**固定 Linux 基准的同名导出已达 1,140/1,140。** 本轮补齐了原先缺少的 671 个名称。两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 38 个 C ABI 客户端和 8 个原版示例的运行检查，其中 25 组客户端还做了 rust-anything 录制回放。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
 
-媒体处理与兼容层使用 Rust 编写。Cargo 构建不需要原工程、C 版 FFmpeg、x264 或 OpenH264。原版头文件、C 示例和独立解码器只用于对照测试。Linux 静态 CLI 使用 Rust 目标自带的 musl 运行时，GNU 版和 macOS 版使用系统运行时。NVIDIA 功能还需要机器安装的驱动。
+**请勿覆盖系统动态库或将兼容库路径写入全局加载器配置。** 先按[移植清单](rust/MAP.md)核对业务需要的编解码器、设备和参数，再对照[验证结果和已知差异](rust/VALIDATION.md)在隔离进程里回放实际调用。
+
+媒体处理与兼容层使用 Rust 编写。Cargo 构建不需要原工程、C 版 FFmpeg、x264 或 OpenH264。原版头文件、C 示例和独立解码器只用于对照测试。兼容接口 `av_hex_dump` 和 `av_pkt_dump2` 通过系统运行时的 `fwrite` 写入调用者传入的 `FILE *`。Linux 静态 CLI 使用 Rust 目标自带的 musl 运行时，GNU 版和 macOS 版使用系统运行时。NVIDIA 功能还需要机器安装的驱动。
 
 ## 快速试用
 
@@ -18,8 +20,10 @@ target/release/ffmpeg -y -ss 0.5 -i tests/fixtures/av.mp4 -t 1 -c:v libx264 -crf
 target/release/ffmpeg -y -ss 0.5 -i tests/fixtures/av.mp4 -t 1 -c copy target/demo/copy.mp4
 target/release/ffmpeg -y -i tests/fixtures/av.mp4 -map 0:a:0 -c:a copy target/demo/audio.m4a
 target/release/ffmpeg -y -i tests/fixtures/av.mp4 -vn -ar 16000 -ac 1 -c:a pcm_s16le target/demo/audio.wav
-target/release/ffmpeg -y -i tests/fixtures/av.mp4 -filter_complex '[0:v]split[a][b];[b]hflip[m];[a][m]hstack=inputs=2[out]' -map '[out]' -an target/demo/mirror.mp4
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -vf 'drawbox=2:2:40:20:white:fill' -an target/demo/box.mp4
 target/release/ffmpeg -y -i tests/fixtures/av.mp4 -c copy -hls_time 1 target/demo/play.m3u8
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -c copy -seg_duration 1 target/demo/play.mpd
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -t 1 -c:v vp9 -c:a libopus target/demo/clip.webm
 ```
 
 通过 `-formats`、`-encoders`、`-decoders`、`-filters`、`-protocols` 和 `-hwaccels` 可查询构建能力。各注册项的组合有约束。未知参数和未实现的路径可能返回非零退出码。
@@ -27,16 +31,27 @@ target/release/ffmpeg -y -i tests/fixtures/av.mp4 -c copy -hls_time 1 target/dem
 | 功能 | 当前可试用范围 | 重要边界 |
 |---|---|---|
 | 视频 | H.264、HEVC 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 限 AVIF 静态图 |
-| 音频 | AAC-LC、MP3、PCM、FLAC、Opus、Vorbis，采样率与部分声道转换 | 各编码器的声道与采样率限制不同。尚有 WebM/Opus 兼容问题 |
+| 音频 | AAC-LC、MP3、PCM、FLAC、Opus、Vorbis，采样率与部分声道转换 | 各编码器的声道与采样率限制不同。WebM 和 MKV 的 Opus 编码按 48 kHz、单声道或立体声处理 |
 | 剪切与混流 | `-ss`、`-t`、`-to`、`-map`、双输入混流、`-shortest`、同参数本地 concat、多输出 | 复制受关键帧和音频包边界限制。精确裁剪建议重编码。多输出逐个重读本地文件并独立发布 |
-| 滤镜 | split、overlay 静态图水印、hstack、vstack、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、aresample 等 | 主视频一路，可加一张静态图，视频图输出一路。表达式、滤镜选项和 C 滤镜接口仅支持部分语法。没有完整的音频图、drawtext、字幕烧录和任意多路视频 |
-| 容器 | MP4/MOV、MKV/WebM、TS、FLV、AVI、WAV、Ogg、MP3、FLAC、裸 ADTS、图片、SRT/WebVTT 文本、null | FLV 限 H.264/AAC。AVI 音频限 pcm_s16le。HLS 与静态 DASH 为实验功能 |
+| 滤镜 | split、overlay 静态图水印、hstack、vstack、xstack、drawbox、eq、boxblur、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、aresample 等 | 命令行视频图接受一路主视频和可选静态图，只输出一路。C 音频图支持 abuffer、anull、volume 和 abuffersink。表达式与运行时命令有限，未支持 drawtext、字幕烧录或任意多路视频合成 |
+| 容器 | MP4/MOV、MKV/WebM、TS、FLV、AVI、WAV、Ogg、MP3、FLAC、裸 ADTS、图片、SRT/WebVTT 文本、null | FLV 限 H.264/AAC。AVI 音频限 pcm_s16le。HLS 与静态 DASH 输出仍在试验，DASH 限 H.264 和 AAC |
 | 输入输出 | 本地文件、stdin、部分标准输出、HTTP(S) 下载、TS 点播列表、受限 UDP 输入和 UDP/TS、RTMP/FLV 输出 | 网络默认关闭。流输入有落盘上限，需要结束才能开始处理。未实现持续直播、RTSP、SRT 传输和通用 DASH 输入 |
+| 设备 | Linux 设备节点枚举、设备列表与已注册后端的控制回调 | 未内置摄像头采集和音频播放驱动，未支持多路未编码帧交织写入 |
 | 探测 | 时长、流、包、帧、区间、计数、章节、TS 节目和部分旋转/HDR 字段 | 支持 default、JSON、CSV 和 compact 的子集。长 TS 时长按首尾估算，时间戳不连续时可能不准 |
+
+### DASH 和 WebM 的已知差异
+
+DASH 逐轨缓存当前分片，视频在关键帧切分。实际分片可能比请求时长更长。超过内存预算会停止写入，可缩短分片或关键帧间隔。3 秒样片的 AAC 末包保留 640 个采样点，清单时长为 3 秒。按清单连续合并每条轨道的初始化段和媒体段后，音频共 142 包、141 个解码帧，音视频解码散列均与源文件相同。**系统 FFmpeg 8.0 直接读取 MPD 时只得到 136 个音频帧**，同版本原生封装得到 135 帧。依赖该读取路径时需另验音频结尾。
+
+WebM 和 MKV 的 Opus 编码会写入起始延迟并排空末端音频。1 秒 VP9 与 Opus 样片经原项目 9.1.git 解码得到 12 个视频帧和 48,000 个音频采样点。系统 FFmpeg 8.0 对 Rust 和原生封装均可能报告 `Error parsing Opus packet header.`。[容器测试](tests/containers.py)保留普通解析检查，只有原生对照复现相同诊断时才额外关闭解析器验证完整解码，并检查音频首、中、尾的脉冲位置。
+
+### 输出发布
 
 普通文件先写同目录临时文件，成功写尾并同步后发布。默认拒绝覆盖，`-y` 允许替换。Linux 优先用无覆盖重命名，文件系统不支持时尝试硬链接。强杀进程可能留下临时文件。HLS、DASH 每次使用独立片段目录，更新清单后须按业务保留期清理失效目录。不要把上传者提供的参数或播放列表直接作为可信命令执行。
 
 ## 服务器限额
+
+在进程启动前设置环境变量。进程第一次读取资源配置后会缓存结果。Linux CLI 的默认目标为最多 2 个逻辑核和 1 GiB 地址空间。macOS 上的内部预算不能替代操作系统的硬限额。
 
 | 环境变量 | 默认值 | 含义 |
 |---|---:|---|
@@ -69,7 +84,9 @@ docker compose -f compose.yaml -f compose.gpu.yaml build
 docker compose -f compose.yaml -f compose.gpu.yaml run --rm ffmpeg -hwaccel cuda -hwaccel_device 0 -i av.mp4 -c:v h264_nvenc -preset p4 -b:v 2M -c:a copy gpu.mp4
 ```
 
-NVDEC 仅处理逐行 8 位 H.264/HEVC，NVENC 支持 H.264/HEVC。视频在设备与主机之间传输，滤镜在 CPU 运行。C 接口可创建 CUDA 设备和 NV12 帧池、上传与下载。编解码接口仍使用主机 YUV420P 帧。帧池限制不代表能限制驱动和编解码会话的全部显存。**未在 NVIDIA 真机验收。** [实机验证脚本](tests/nvidia.sh) 会要求独立参考解码器并实际运行硬件往返测试。
+**RTX 5090 上的 CUDA NV12 帧上传和下载连续通过 10 次。整条硬件转码路径尚未通过验收。** 实测自动回退软件解码后，连续 12 轮共 900 帧的显示时间戳和独立解码检查通过。测试环境仅开放 `compute` 和 `utility`，NVDEC 初始化返回 100，NVENC 初始化返回 2。独立的 libavcodec 测试在相同环境中也得到这两个错误码。部署环境还需提供 `video` 能力，并使用[实机验证脚本](tests/nvidia.sh)复测硬件编码与解码。
+
+当前 NVDEC 路径限逐行 8 位 H.264 和 HEVC，NVENC 路径面向 H.264 和 HEVC。CPU 滤镜与编解码接口仍使用主机 YUV420P 帧。C 接口提供 CUDA 设备、NV12 帧池和双向传输。帧池预算不能覆盖驱动和编解码会话的全部显存。
 
 ## 动态库和打包
 
@@ -80,18 +97,19 @@ scripts/package.sh
 scripts/check_abi.sh /path/to/original/include
 scripts/check_examples.sh /path/to/FFmpeg /path/to/original/include
 scripts/check_imports.sh /path/to/client
-python3 scripts/abi_coverage.py
+python3 scripts/abi_coverage.py --require-complete
 ```
 
-Linux 上可以额外传入原版库目录，按原版链接后，用 Rust 库运行同一批程序。
+Linux 上可先链接原版动态库，再用 Rust 库运行同一批程序。以下命令从仓库根目录执行，先用 `scripts/package.sh` 生成兼容库。给 `check_elf_abi.py` 的两个参数依次是原版和兼容版的 `lib` 目录。该脚本调用 `readelf` 离线核对库别名、默认符号版本、类型、绑定、可见性和数据对象大小，不检查函数参数和结构字段。
 
 ```sh
+python3 scripts/check_elf_abi.py /path/to/original/lib target/dist/lib
 scripts/check_abi.sh /path/to/original/include /path/to/original/lib
 rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/linux_release.sh
 ```
 
-本地归档写入 `target/dist/linux`。GNU 包包含命令和动态库，musl 包只含静态命令。完整符号检查 `python3 scripts/abi_coverage.py --require-complete` 在尚有缺口时返回非零。通过该检查仍需业务行为对照与负载验证。
+本地归档写入 `target/dist/linux`。GNU 包包含命令和动态库，musl 包只含静态命令。`abi_coverage.py` 只对照仓库中的两份名称清单。实际部署文件需要单独检查，并用目标客户端完成行为和负载验证。
 
 ## 验证
 
@@ -103,5 +121,7 @@ python3 tests/probe_compare.py --reference /path/to/original/ffprobe --candidate
 python3 tests/stability.py --reference-probe /path/to/original/ffprobe --generator /path/to/reference/ffmpeg
 python3 tests/containers.py --reference /path/to/reference/ffmpeg --probe /path/to/reference/ffprobe
 ```
+
+rust-anything 已完成 5 个数值函数的 1,126/1,126 条 gate 对照和 NTSC 时间码调整函数的 154/154 条 gate 对照。另有 25 组 C 客户端的进程级回放。复测命令与边界见[迁移记录](rust/MAP.md)。
 
 具体通过项和未验证项见 [VALIDATION.md](rust/VALIDATION.md)。代码按 [LGPL 2.1 或更新版](COPYING.LGPLv2.1) 提供，依赖和来源见 [NOTICE](NOTICE) 与 Cargo.lock。

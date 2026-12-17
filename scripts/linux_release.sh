@@ -14,7 +14,7 @@ scripts/compat_linux.sh "$src" "$dist/lib"
 cp "$src/ffmpeg" "$src/ffprobe" "$dist/bin/"
 cp NOTICE COPYING.LGPLv2.1 README.md "$dist/"
 cp rust/{exports.txt,linux-exports.txt,missing-exports.txt,MAP.md,VALIDATION.md} "$dist/rust/"
-cp scripts/{check_imports.sh,abi_coverage.py} "$dist/scripts/"
+cp scripts/{check_imports.sh,abi_coverage.py,check_elf_abi.py} "$dist/scripts/"
 for f in "$dist"/bin/* "$dist"/lib/libffmpeg_rs.so; do
     "${READELF:-readelf}" -d "$f" > "$src/$(basename "$f").dynamic"
     if grep NEEDED "$src/$(basename "$f").dynamic" | grep -Ev 'lib(c|m|gcc_s|pthread|dl|rt)\.so\.|ld-linux-'; then

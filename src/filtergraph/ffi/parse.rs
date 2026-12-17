@@ -1,5 +1,6 @@
 //! 先解析端口，再将手工连接和字符串连接的节点统一拓扑排序。未闭合的图无法送帧。
 use super::*;
+pub(super) mod segment;
 use std::collections::BTreeMap;
 
 #[repr(C)]
@@ -228,7 +229,7 @@ unsafe extern "C" fn avfilter_graph_parse(
 }
 
 unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
-    if g.pipeline.is_some() {
+    if !g.source.is_null() {
         return Err(EINVAL);
     }
     let mut src = None;
@@ -247,14 +248,21 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
                 return Err(EINVAL);
             }
             match (*c.filter).kind {
-                "buffer" if src.is_none() => src = Some(p),
-                "buffersink" if dst.is_none() => dst = Some(p),
-                "buffer" | "buffersink" => return Err(EINVAL),
-                _ => pending.push(c),
+                "buffer" | "abuffer" if src.is_none() => src = Some(p),
+                "buffersink" | "abuffersink" if dst.is_none() => dst = Some(p),
+                "buffer" | "buffersink" | "abuffer" | "abuffersink" => return Err(EINVAL),
+                _ => pending.push(p),
             }
         }
         let (source, sink) = (src.ok_or(EINVAL)?, dst.ok_or(EINVAL)?);
         let params = (*source).params;
+        let audio = (*(*source).filter).kind == "abuffer";
+        if audio != ((*(*sink).filter).kind == "abuffersink") {
+            return Err(EINVAL);
+        }
+        if audio || params.format == 117 {
+            return frames::audio::linear(g, source, sink, audio);
+        }
         let format = params.validate()?;
         let mut slots = BTreeMap::from([((*source).outgoing[0], 0usize)]);
         let mut nodes = Vec::new();
@@ -262,13 +270,15 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
             // 若无就绪节点，剩余分支中存在环路，立即报错，避免配置阶段死循环。
             let index = pending
                 .iter()
-                .position(|c| {
+                .position(|&p| {
+                    let c = &*p;
                     c.incoming[..c.n_in as usize]
                         .iter()
                         .all(|p| slots.contains_key(p))
                 })
                 .ok_or(EINVAL)?;
-            let c = pending.remove(index);
+            let c = &mut *pending.remove(index);
+            c.stage = nodes.len();
             let inputs = c.incoming[..c.n_in as usize]
                 .iter()
                 .map(|p| slots[p])
@@ -369,6 +379,8 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
                 pixel_id(fmt)?
             };
             link.tb = params.tb;
+            link.side_data = params.side_data;
+            link.nb_side_data = params.nb_side_data;
             link.sar = aspects[slot];
             link.colorspace = params.colorspace;
             link.color_range = if link.format == 8 {

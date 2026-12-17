@@ -1,53 +1,93 @@
 # FFmpeg 9.1.git 迁移记录
 
-基准为 FFmpeg 提交 `a969c0ca8ab42e99afa652baf1b724a241893a39`。本版实现四类本地媒体任务的常用调用。原项目没有被改写或接入生产构建。未提供上层源码、原调用参数和实际媒体样本，无法保证已有服务可以不经验证直接替换。
+基准为 FFmpeg 提交 `a969c0ca8ab42e99afa652baf1b724a241893a39` 的一份 64 位 Linux 构建。项目提供 Rust 编写的命令行程序和动态库兼容接口。构建媒体处理程序时无需链接原版 FFmpeg。原版源码、头文件、动态库与 C 客户端只用于离线核对。
 
-## 范围和证据
+**基准的 1,140 个导出名称已全部覆盖。** 这个数字包括数据对象和 46 个以 `avpriv_` 开头的私有符号。它不衡量编解码器、滤镜、协议、结构字段或参数组合的覆盖率。尚未用上层服务的完整调用和生产素材验证直接替换。
 
-| 原接口或功能 | Rust 实现 | 已验证的范围 |
+## Linux 动态库
+
+| 库 | 上轮同名 | 本轮补齐 | 当前同名 / 基准 |
+|---|---:|---:|---:|
+| libavutil | 224 | 415 | 639 / 639 |
+| libavcodec | 82 | 114 | 196 / 196 |
+| libavformat | 73 | 85 | 158 / 158 |
+| libavfilter | 50 | 19 | 69 / 69 |
+| libavdevice | 3 | 12 | 15 / 15 |
+| libswresample | 14 | 9 | 23 / 23 |
+| libswscale | 23 | 17 | 40 / 40 |
+| 合计 | 469 | 671 | 1,140 / 1,140 |
+
+[原版清单](linux-exports.txt)按库列出名称。[Rust 清单](exports.txt)对应同一个兼容库的七个链接名称。[缺口清单](missing-exports.txt)当前为空。其他提交、主版本或编译配置可能有不同的导出表。
+
+从仓库根目录运行以下检查。先用 `scripts/package.sh` 在 Linux 上生成 `target/dist/lib`。原版安装前缀在示例中用 `/path/to/original` 表示。
+
+```sh
+python3 scripts/abi_coverage.py --require-complete
+python3 scripts/check_elf_abi.py /path/to/original/lib target/dist/lib
+scripts/check_abi.sh /path/to/original/include /path/to/original/lib
+scripts/check_examples.sh /path/to/FFmpeg /path/to/original/include
+scripts/check_imports.sh /path/to/client
+```
+
+- [名称检查](../scripts/abi_coverage.py)比较两份仓库清单。它不打开共享库文件。
+- [ELF 检查](../scripts/check_elf_abi.py)先核对原版 `lib` 目录与选定基准，再检查兼容版 `lib` 目录。脚本通过 `readelf` 检查默认符号版本、类型、绑定、可见性、数据对象大小和七个库的别名。可用环境变量 `READELF` 指定工具。此检查不执行目标文件，也无法检验函数签名和公开结构的字段偏移。
+- [38 个 C 客户端](../scripts/check_abi.sh)覆盖读写、定位、帧、包、编解码、图滤镜、索引、侧数据、转换及工具函数。Linux 下传入第二个参数会先链接原版动态库，再用兼容库加载这些客户端。仅传头文件目录时直接链接兼容库。
+- [8 个原版示例](../scripts/check_examples.sh)包括 `avio_list_dir`、`avio_read_callback`、`demux_decode`、`decode_filter_video`、`show_metadata`、`remux`、`scale_video` 和 `resample_audio`。脚本检查示例运行和指定输出是否非空。可设置 `REFERENCE_FFMPEG` 另行解码重封装结果。
+- [客户端导入检查](../scripts/check_imports.sh)适用于拟接入的具体程序。通过后仍要用独立进程对照返回值、数据内容和生命周期。运行时动态查找的名称及插件依赖需要单独验证。
+
+## 实现范围与调用边界
+
+| 原接口 | 实现入口 | 范围和限制 |
 |---|---|---|
-| libavutil 数值和内存 | [数值函数](avutil/src/port.rs)、[分配器](../src/avutil.rs)、[字典](../src/dict.rs) | 5 个函数的 1,126 条录制用例，字典转义、内存溢出、重分配失败与释放 |
-| libavformat、libavcodec | [输入和包](../src/avformat.rs)、[定位](../src/avformat/seek.rs)、[解码](../src/avformat/decoder.rs) | 使用原头文件编译客户端，测试读包、索引定位、H.264 解码、排空和释放。完整名称见 [导出表](exports.txt) |
-| ffmpeg | [参数](../src/options.rs)、[管线](../src/media.rs)、[视频](../src/video.rs)、[音频](../src/audio.rs)、[索引](../src/index.rs) | [命令行回归](../tests/workflows.rs)覆盖转码、剪切、音轨、非法配置、失败后保留旧输出。两条 AAC 提取命令与原版逐字节比对 |
-| ffprobe | [探测](../src/probe.rs) | [对照脚本](../tests/probe_compare.py)在 10 个样本上执行 90 条常用查询 |
-| 服务器配额 | [限额](../src/limits.rs)、[容器](../compose.yaml)、[服务组](../deploy/ffmpeg.slice) | [并发验证](../tests/server_limits.py)在单个 cgroup v2 内运行四个任务，检查 CPU 亲和性、地址空间、输出时长和 OOM 计数 |
+| libavutil | [内存](../src/avutil.rs)、[字典](../src/dict.rs)、[时间码](../src/timecode.rs)、[表达式](../src/eval.rs)、[工具函数](../src/utility.rs) | 处理对齐、长度溢出、重分配失败、字典所有权、时间换算、元数据和部分选项。内存计数只覆盖经过对应分配器的对象 |
+| libavcodec | [帧与解码](../src/avformat/decoder.rs)、[音频](../src/avformat/decoder/audio.rs)、[H.264 编码](../src/avformat/decoder/encode.rs)、[码流过滤](../src/avformat/decoder/bsf.rs) | 支持部分音视频编解码、解析、侧数据和 H.264、HEVC、AAC 的常用码流转换。能查到编解码器描述不保证可打开编解码器。未启用的[平台后端](../src/avformat/decoder/platform.rs)保留空值或不支持的返回值 |
+| libavformat | [输入](../src/avformat.rs)、[封装](../src/avformat/output.rs)、[自定义 AVIO](../src/avformat/avio.rs)、[扩展接口](../src/avformat/extension.rs) | 包括节目、流组、章节、流选择、MP4 索引、探测和部分 SDP 生成。私有 TS 解析器支持 188 字节包、单包内的 PAT 和 PMT 及常用 PES，最多 64 路。私有 DV 解析限 DV25 的 PAL 和 NTSC，音频限 16 位双声道 |
+| libavfilter | [视频图](../src/filtergraph.rs)、[C 接口](../src/filtergraph/ffi.rs)、[音频帧](../src/filtergraph/ffi/frames/audio.rs)、[运行时命令](../src/filtergraph/ffi/commands.rs) | 视频图支持分支、叠放、拼图、几何变换、drawbox、eq 和 boxblur 等。命令行限一路主视频、可选静态图与一路输出。C 音频图限线性链，支持交错或平面采样和音量调整。并非所有滤镜都支持运行时改参 |
+| libavdevice | [注册与控制](../src/avformat/extension/device.rs)、[私有注册表测试](../tests/private_device.c) | Linux 可枚举 ALSA 与视频设备节点，设备列表和双向消息可调用已注册后端。测试使用回调，不打开硬件。未内置采集和播放驱动，未实现多流未编码帧交织。私有测试需要原工程配置头，单独运行，不计入 38 个客户端 |
+| libswresample | [重采样](../src/convert/resample.rs)、[声道矩阵](../src/convert/resample/matrix.rs)、[音频 FIFO](../src/audio_fifo.rs) | 支持常用整数与浮点、交错与平面格式、声道重混、延迟查询和排空。原版 `resample_audio` 示例的输出已逐字节对照。特殊声道布局和其他参数组合仍须测试 |
+| libswscale | [图像描述](../src/convert/image.rs)、[缩放与颜色转换](../src/convert/scale.rs)、[颜色空间](../src/convert/csp.rs) | 以常用 8 位软件像素格式为主，支持整帧和部分分片调用。像素格式有描述符不保证支持该格式的任意缩放、位深和色彩组合 |
 
-## Linux ABI 基准
+使用原提交的 64 位头文件。同一上下文需串行使用。对象应由同一实现分配、引用和释放。传入的缓冲区大小、平面步长及回调生命周期由调用者保证。兼容 `FILE *` 的 `av_hex_dump` 与 `av_pkt_dump2` 使用系统运行时的 `fwrite`。
 
-| 库 | 同名导出 | 基准 |
-|---|---:|---:|
-| libavutil | 224 | 639 |
-| libavcodec | 82 | 196 |
-| libavformat | 73 | 158 |
-| libavfilter | 50 | 69 |
-| libavdevice | 3 | 15 |
-| libswresample | 14 | 23 |
-| libswscale | 23 | 40 |
-| 合计 | 469 | 1140 |
+## 命令行与媒体样本
 
-基准取自本次 Linux 原版动态库，包括 46 个 avpriv_ 私有符号和数据符号。不同配置的实际导出表可能不同。详见 [缺口清单](missing-exports.txt) 和 [验证边界](VALIDATION.md)。
+[参数解析](../src/options.rs)与[媒体管线](../src/media.rs)覆盖转码、复制剪切、音轨提取、混流和多输出。[文件输入](../src/source.rs)限制网络与管道输入的临时文件大小，[拼接](../src/media/concat.rs)按顺序打开片段，[HLS](../src/media/hls.rs)在连续片段间保留传输流计数器。[探测查询](../src/probe.rs)在 [10 个样本上完成 90 条对照](../tests/probe_compare.py)。查询字段和输出格式仅覆盖常见组合。
 
-- [封装与自定义 AVIO](../src/avformat/output.rs) 支持分配输出、建流、写头、交错写包、写尾。[AVIO](../src/avformat/avio.rs) 支持本地文件、动态内存与用户回调。
-- [编解码接口](../src/avformat/decoder.rs) 包含帧、缓冲、侧数据、部分音视频编解码，以及增量解析和码流过滤。
-- [像素和采样转换](../src/convert.rs) 与 [音频 FIFO](../src/audio_fifo.rs) 供原版接口调用。[视频滤镜](../src/filtergraph.rs) 共用命令行和图接口。
-- [CUDA 设备](../src/gpu/device.rs)、[帧池](../src/gpu/frames.rs)、[NVENC](../src/gpu/nvenc.rs) 和 [NVDEC](../src/gpu/cuvid.rs) 的真机验收待完成。
-- [文件输入](../src/source.rs) 实施落盘上限。[拼接](../src/media/concat.rs) 一次打开一个片段。[HLS](../src/media/hls.rs) 在连续片段间保留传输流计数器。
+### 时长与定位
+
+- 3 秒 H.264/AAC 样片为 160×96、12 fps。客户端读出 178 包，解码 36 帧的 YUV 累计 FNV-1a 为 `c18609af`。另一段 1280×720、24 fps 的 5 秒合成样片为 120 帧，结果为 `165e4a69`。两次均与原版客户端一致。
+- 从 0.5 秒处重编码 1 秒，缩放后为 80×48，音视频均为 1 秒。同一输入使用输入侧 `-ss` 和 `-c copy` 得到 20 个视频包和 72 个音频包。实测封装时长约 1.166016 秒，原版约 1.166667 秒。输出侧 `-ss` 的音频首包时间也可能相差约 12 毫秒。
+- [带索引的 MP4](../src/index.rs)可从关键帧开始读。截取 2.25 秒处的半秒片段，快速定位和顺序解码得到相同的 Y4M 视频和 24,000 个单声道 PCM 采样，采样值最多相差一个最低有效位。复杂编辑列表和未验证的解码器保留顺序读取。C 接口采用时间戳定位，调用者需刷新已打开的解码器。
+
+### 分片与音频
+
+- [静态 DASH](../src/media/mux/dash.rs)按轨道写出 fMP4 分片和初始化段。每轨最多缓存当前分片，合计受预算限制。视频在关键帧切分。3 秒样片的 AAC 结尾保留 640 个采样点，三段展示时长合计 144,000 个采样点。按清单连续合并每轨分片后，音频有 142 包和 141 个解码帧，包时间戳、时长及散列与源文件相同，音视频解码散列也相同。FFmpeg 8.0 直接读取清单仅得到 136 个音频帧，同版本原生清单为 135 帧。依赖清单直接播放的业务仍需验证尾段。
+- [WebM 与 MKV 的 Opus 编码](../src/audio.rs)按当前编码器的 120 个采样点延迟填写 `OpusHead` 和 `CodecDelay`，结束时送入尾部补偿并标记填充量。1 秒 VP9 与 Opus 样片在原版 9.1.git 上解码为 12 个视频帧、51 个音频包和 48,000 个采样点。FFmpeg 8.0 对 Rust 输出和原生对照均可能报告 Opus 包头错误。[独立容器测试](../tests/containers.py)先验证该诊断能否在原生对照复现，再通过关闭解析器的额外解码检查和首中尾脉冲比对验证音频。该路径的原生对照需要可用的 `libopus` 编码器。
 
 ## rust-anything 记录
 
-使用 rust-anything 3.3.0 的整项目分析。工具识别约 150 万行、3,599 个源文件和 3,566 个迁移单元，报告了 2,233 个解析错误。宏、汇编和条件编译会影响扫描，结果只能用于安排工作。
+整项目扫描曾用 rust-anything 3.3.0 识别约 150 万行、3,599 个源文件和 3,566 个迁移单元，同时报告 2,233 个解析错误。宏、汇编与条件编译都会影响结果。扫描统计只用于安排工作。
 
-[复测脚本](../scripts/verify_migration.sh)从基准提取 av_size_mult、av_gcd、av_rescale_rnd、av_rescale 和 av_compare_mod，保留必要宏，把 AVRounding 枚举参数映射为 int。执行 bridge、record、build、diff、bench、shadow 和 gate，五个函数的 gate 已通过。生成的 shadow 对照代码只留在构建目录，未放入服务进程运行。另以 app record 和 app replay 比较 4 条 ffprobe 与 2 条 ffmpeg 命令。其余模块由独立测试覆盖，未通过整套 FFmpeg 的 gate 或 FATE。
+| 检查 | 结果 | 范围 |
+|---|---|---|
+| [数值函数 gate](../scripts/verify_migration.sh) | 1,126/1,126 | [5 个函数](avutil/src/port.rs)包括 `av_size_mult`、`av_gcd`、`av_rescale_rnd`、`av_rescale` 和 `av_compare_mod` |
+| [时间码 gate](../scripts/verify_timecode.sh) | 154/154 | [NTSC 丢帧校正](timecode/src/port.rs)仅覆盖 `av_timecode_adjust_ntsc_framenum2` |
+| [C 客户端回放](../scripts/verify_abi_migration.sh) | 25 组 | 使用同一份客户端源码分别链接原版与 Rust 版，比较进程退出状态和录制输出。跨调用的裸指针状态由客户端转换为可观察结果 |
+| [命令行回放](playback) | 6 条 | 4 条 ffprobe 和 2 条 ffmpeg 命令 |
 
-一次本地微基准中五个函数速度比的几何平均为 1.42，av_size_mult 为 0.68，av_compare_mod 为 0.89。后两项慢于原版，单次纳秒级测量的波动较大。这个结果不能用来推算转码吞吐量。
+函数级检查执行 bridge、record、build、diff、bench、shadow 和 gate。生成的对照代码仅在构建目录中使用。其余模块没有通过整套 FFmpeg 的逐函数 gate 或 FATE 验收。以下命令需要 rust-anything、原版源码和安装前缀。最后一项使用本项目 `target/release` 中的动态库。
 
-## 切片和解码差异
+```sh
+cargo build --locked --release
+scripts/verify_migration.sh /path/to/FFmpeg /path/to/original/bin
+scripts/verify_timecode.sh /path/to/FFmpeg
+scripts/verify_abi_migration.sh /path/to/original
+```
 
-- 测试样片为 160×96、12 fps 的 3 秒 H.264/AAC。读取 178 个包。解码 36 帧的 YUV 累计 FNV-1a 为 c18609af。另一段 1280×720、24 fps 的 5 秒合成样片为 120 帧，结果为 165e4a69。两次均与原版客户端一致。
-- 从 0.5 秒开始重编码 1 秒，缩放后为 80×48，音视频均为 1 秒。对同一输入使用输入侧 -ss 和 -c copy，输出包含 20 个视频包和 72 个音频包。实测封装时长约 1.166016 秒，原版约 1.166667 秒。输出侧 -ss 的音频首包时间也可能相差约 12 毫秒。
-- 带索引的普通 MP4 在输入侧 -ss 可以从关键帧开始读。对 2.25 秒处的半秒片段，快速定位和顺序解码得到完全相同的 Y4M 视频和 24,000 个单声道 PCM 采样，采样值最多相差一个最低有效位。复杂编辑列表和未验证的解码器保留顺序读取。
-- C 调用仅支持导出表列出的函数和部分参数，按 FFmpeg 9.1.git 的 64 位布局验证。定位使用时间戳，不支持按字节或帧号定位。调用者需要在定位后刷新已打开的解码器。同一对象不能跨实现创建和释放。
+## 部署和设备验证
 
-## 生产验证缺口
+[资源限额](../src/limits.rs)分别处理 Linux CLI 的 CPU 亲和性、地址空间和 cgroup v2 硬限额检查。动态库保留宿主进程的亲和性与地址空间设置。[并发验证](../tests/server_limits.py)在同一 cgroup 中运行四个任务并检查 CPU、内存和 OOM 计数。部署仍需为所有工作进程设置共同上限，参见 [Compose](../compose.yaml) 和 [systemd 服务组](../deploy/ffmpeg.slice)。
 
-本次使用合成样本和受限的本地 Linux 容器。实际业务文件、长时间高码率视频、4K 连续转码、多实例的总吞吐、不同码率的画质、崩溃恢复及长期内存走势尚未确认。准备上线时应在独立的工作进程组中回放真实参数和素材，核对导出符号、返回码、音画同步、分位耗时、memory.peak 和 memory.events。单个进程的内存预算不等同于整组限额。其他限制和部署方法见 [项目说明](../README.md)。
+RTX 5090 上已完成 10 次 [CUDA 设备](../src/gpu/device.rs)与 [NV12 帧池](../src/gpu/frames.rs)的上传和下载往返。测试环境只开放 `compute` 和 `utility`，未开放 `video`。[NVDEC](../src/gpu/cuvid.rs) 初始化返回 100，[NVENC](../src/gpu/nvenc.rs) 初始化返回 2，独立 libavcodec 对照返回相同错误码。完整硬件转码仍需在具有视频能力的机器上通过[实机验收](../tests/nvidia.sh)。
+
+当前样本无法说明长时间高码率视频、连续 4K 转码、生产并发吞吐、画质、崩溃恢复和长期内存走势。建议用实际业务参数和素材回放，核对返回码、音画同步、分位耗时、`memory.peak` 和 `memory.events`。详细结果和剩余限制见[验证记录](VALIDATION.md)及[项目说明](../README.md)。

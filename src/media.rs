@@ -345,7 +345,7 @@ impl Channel {
                 }
                 _ => return Err(format!("不支持音频编码器 {name}").into()),
             };
-            let (a, o) = Audio::new(
+            let (mut a, mut o) = Audio::new(
                 stream,
                 index,
                 codec,
@@ -358,6 +358,9 @@ impl Channel {
                     (job.start, job.end)
                 },
             )?;
+            if matches!(fmt, "webm" | "matroska") {
+                a.matroska_opus(&mut o);
+            }
             (Mode::Audio(Box::new(a)), o)
         };
         Ok(Self {

@@ -205,3 +205,92 @@ fn selects_fades_and_flushes_thumbnails() {
     check("thumbnail=3,hflip", &[100, 120]);
     check("thumbnail=100", &[100]);
 }
+
+#[test]
+fn custom_grid_and_layout_match() {
+    let sample = Sample::new("grid");
+    let base = "[0:v]split=4[a][b][c][d];[b]hflip[m];[c]vflip[v];[d]negate[n];[a][m][v][n]xstack=";
+    let grid = sample.luma(&["-filter_complex", &format!("{base}grid=2x2")], 16, 8);
+    let layout = sample.luma(
+        &[
+            "-filter_complex",
+            &format!("{base}inputs=4:layout=0_0|w0_0|0_h0|w0_h0"),
+        ],
+        16,
+        8,
+    );
+    assert_eq!(grid, layout);
+    assert_eq!(
+        &grid[..16],
+        &[0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0]
+    );
+    assert_eq!(
+        &grid[64..80],
+        &[
+            24, 25, 26, 27, 28, 29, 30, 31, 255, 254, 253, 252, 251, 250, 249, 248
+        ]
+    );
+    assert!(
+        !sample
+            .run(&[
+                "-filter_complex",
+                &format!("{base}inputs=4:layout=0_0|w8_0|0_h0|w0_h0")
+            ])
+            .status
+            .success()
+    );
+}
+#[test]
+fn timed_box_equalizer_and_blur() {
+    let sample = Sample::new("box");
+    let luma = sample.luma(
+        &["-vf", "drawbox=2:0:4:2:white:fill:enable='between(n,0,1)'"],
+        8,
+        4,
+    );
+    assert_eq!(&luma[..8], &[0, 1, 235, 235, 235, 235, 6, 7]);
+    let luma = sample.luma(
+        &[
+            "-vf",
+            "eq=contrast=1:brightness=0:saturation=1:gamma=1,boxblur=1:1:0:0",
+        ],
+        8,
+        4,
+    );
+    assert_eq!(luma[0], 3);
+    assert_eq!(luma[9], 9);
+    assert_eq!(luma[31], 28);
+    assert!(!sample.run(&["-vf", "boxblur=99999:1"]).status.success());
+    assert!(!sample.run(&["-vf", "drawbox=c=nocolor"]).status.success());
+}
+
+#[test]
+fn runaway_expressions_leave_no_output() {
+    let sample = Sample::new("runaway");
+    let out = sample.run(&["-vf", "select='while(1,1)'"]);
+    assert!(!out.status.success());
+    assert!(!sample.0.join("output.y4m").exists());
+    assert!(!sample.run(&["-vf", "boxblur=1:99999999"]).status.success());
+    assert!(!sample.run(&["-vf", "scale=16384:16384"]).status.success());
+    assert_eq!(
+        sample.luma(&["-vf", "crop='min(iw,4)':2:0:0"], 4, 2),
+        [0, 1, 2, 3, 8, 9, 10, 11]
+    );
+}
+
+/// 只有 auto 允许使用 CPU 回退。显式硬件请求失败时保留已有输出。
+#[cfg(not(nvidia))]
+#[test]
+fn unavailable_cuda_does_not_silently_fall_back() {
+    let sample = Sample::new("no-cuda");
+    let path = sample.0.join("output.y4m");
+    fs::write(&path, b"original").unwrap();
+    let out = sample.run(&["-hwaccel", "cuda"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("NVIDIA"));
+    assert_eq!(fs::read(path).unwrap(), b"original");
+    assert_eq!(
+        sample.luma(&["-hwaccel", "auto"], 8, 4),
+        (0u8..32).collect::<Vec<_>>()
+    );
+}
