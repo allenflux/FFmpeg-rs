@@ -5,7 +5,7 @@ use rff_core::Rational;
 use rff_format::Demuxer;
 use std::io::{BufReader, SeekFrom};
 
-pub(in crate::probe) fn mp3_preroll(rate: u32, mono: bool) -> u32 {
+pub(crate) fn mp3_preroll(rate: u32, mono: bool) -> u32 {
     // Layer III 除合成滤波器历史和 IMDCT 重叠区外，还要回溯位储备池。
     let (frame, reservoir, side, bitrate) = if rate < 32000 {
         (576, 255u32, if mono { 9 } else { 17 }, 8 * 72000)
@@ -22,7 +22,7 @@ pub(in crate::probe) fn mp3_preroll(rate: u32, mono: bool) -> u32 {
     480 + 576 + reservoir.div_ceil(main) * frame
 }
 
-pub(super) fn opus_samples(data: &[u8]) -> Option<i64> {
+pub(crate) fn opus_samples(data: &[u8]) -> Option<i64> {
     let toc = *data.first()?;
     let count = match toc & 3 {
         0 => 1,
@@ -94,7 +94,7 @@ pub(in crate::probe) fn itunes_padding(data: &[u8]) -> Option<u32> {
     (1..=384000).contains(&n).then_some(n)
 }
 
-pub(super) fn id3_len(head: &[u8]) -> Option<usize> {
+pub(crate) fn id3_len(head: &[u8]) -> Option<usize> {
     if !head.starts_with(b"ID3") {
         return Some(0);
     }
@@ -108,21 +108,24 @@ pub(super) fn id3_len(head: &[u8]) -> Option<usize> {
     )
 }
 
-pub(super) fn mp3_padding(head: &[u8]) -> Option<u32> {
+pub(crate) fn mp3_padding(head: &[u8]) -> Option<u32> {
     let id3 = head.get(..id3_len(head)?.min(head.len()))?;
     let name = b"iTunSMPB\0";
     let pos = id3.windows(name.len()).position(|w| w == name)?;
     itunes_padding(&id3[pos + name.len()..]).map(|n| n + 529)
 }
 
-pub(super) struct AdtsReader {
-    reader: BufReader<File>,
+pub(crate) struct AdtsReader<F: Read + Seek + Send> {
+    reader: BufReader<F>,
+    start: u64,
+    pub(crate) pos: u64,
+    next_pos: u64,
     stream: Stream,
     next: i64,
 }
 
-impl AdtsReader {
-    pub fn open(mut file: File, offset: u64) -> io::Result<(Self, bool)> {
+impl<F: Read + Seek + Send> AdtsReader<F> {
+    pub fn open(mut file: F, offset: u64) -> io::Result<(Self, bool)> {
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::new(file);
         let mut h = [0; 7];
@@ -134,6 +137,9 @@ impl AdtsReader {
         stream.time_base = Rational::new(1, 28_224_000);
         reader.seek(SeekFrom::Start(offset))?;
         let mut input = Self {
+            start: offset,
+            pos: offset,
+            next_pos: offset,
             reader,
             stream: stream.clone(),
             next: 0,
@@ -144,16 +150,55 @@ impl AdtsReader {
         );
         input.reader.seek(SeekFrom::Start(offset))?;
         input.next = 0;
+        input.next_pos = offset;
+        input.pos = offset;
         input.stream = stream;
         Ok((input, sbr))
     }
+
+    // 逐帧扫描时复用读包器，不按请求的时间长度分配索引。失败时退回原位置。
+    pub(crate) fn seek_packet(&mut self, ts: i64, backward: bool) -> io::Result<bool> {
+        let old = (self.next_pos, self.next, self.pos);
+        let result = self.locate(ts, backward);
+        if !matches!(result, Ok(true)) {
+            self.reader.seek(SeekFrom::Start(old.0))?;
+            self.next_pos = old.0;
+            self.next = old.1;
+            self.pos = old.2;
+        }
+        result
+    }
+    fn locate(&mut self, ts: i64, backward: bool) -> io::Result<bool> {
+        self.reader.seek(SeekFrom::Start(self.start))?;
+        self.next = 0;
+        self.next_pos = self.start;
+        for _ in 0..(crate::limits::memory_bytes() / 128).min(1_000_000) {
+            let at = self.next;
+            match self.read_packet() {
+                Ok(_) => (),
+                Err(Error::Eof) => return Ok(false),
+                Err(e) => return Err(invalid(e)),
+            }
+            if (backward && at <= ts && self.next > ts) || (!backward && at >= ts) {
+                self.reader.seek(SeekFrom::Start(self.pos))?;
+                self.next_pos = self.pos;
+                self.next = at;
+                return Ok(true);
+            }
+            if backward && at > ts {
+                return Ok(false);
+            }
+        }
+        Err(io::ErrorKind::OutOfMemory.into())
+    }
 }
 
-impl Demuxer for AdtsReader {
+impl<F: Read + Seek + Send> Demuxer for AdtsReader<F> {
     fn read_header(&mut self) -> rff_core::Result<Vec<Stream>> {
         Ok(vec![self.stream.clone()])
     }
     fn read_packet(&mut self) -> rff_core::Result<Packet> {
+        self.pos = self.next_pos;
         let mut h = [0; 7];
         if self.reader.read(&mut h[..1])? == 0 {
             return Err(Error::Eof);
@@ -166,6 +211,7 @@ impl Demuxer for AdtsReader {
         let mut data = vec![0; header.frame_length];
         data[..7].copy_from_slice(&h);
         self.reader.read_exact(&mut data[7..])?;
+        self.next_pos = self.next_pos.saturating_add(data.len() as u64);
         let mut packet = Packet::from_data(0, data);
         packet.pts = Some(self.next);
         packet.dts = packet.pts;
@@ -177,7 +223,8 @@ impl Demuxer for AdtsReader {
 }
 
 // CAF 的 pakt 记录了首尾填充和变长包长度。只给压缩音频读取有上限的长度表。
-pub(super) struct CafReader {
+pub(crate) struct CafReader {
+    metadata: rff_core::Dictionary,
     file: BufReader<File>,
     stream: Stream,
     sizes: std::vec::IntoIter<usize>,
@@ -214,6 +261,7 @@ impl CafReader {
         let mut pos = 8u64;
         let mut data = None;
         let mut index = None;
+        let mut metadata = rff_core::Dictionary::new();
         for _ in 0..4096 {
             if pos.saturating_add(12) > len {
                 break;
@@ -229,6 +277,24 @@ impl CafReader {
                 return Err(invalid_table());
             }
             match &name {
+                b"info" if metadata.is_empty() && (4..=65536).contains(&size) => {
+                    // CAF info 的键和值均以零字节终止，单块大小和标签数独立设限。
+                    let mut block = vec![0; size as usize];
+                    file.read_exact(&mut block)?;
+                    let mut fields = block[4..].split(|&v| v == 0);
+                    for _ in 0..u32_at(&block, 0).min(1024) {
+                        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+                            break;
+                        };
+                        if let (Ok(k), Ok(v)) =
+                            (std::str::from_utf8(key), std::str::from_utf8(value))
+                            && !k.is_empty()
+                            && !k.contains('=')
+                        {
+                            metadata.set(k, v);
+                        }
+                    }
+                }
                 b"data" if size >= 4 => data = Some((pos + 4, size - 4)),
                 b"pakt" if size >= 24 => index = Some((pos, size)),
                 _ => {}
@@ -242,6 +308,14 @@ impl CafReader {
         file.read_exact(&mut pakt)?;
         let n = u64::from_be_bytes(pakt[..8].try_into().map_err(invalid)?);
         let delay = i64::from(u32_at(&pakt, 16));
+        if s.codec_id == CodecId::Opus && channels <= 2 && delay <= i64::from(u16::MAX) {
+            let mut head = b"OpusHead".to_vec();
+            head.extend([1, channels as u8]);
+            head.extend((delay as u16).to_le_bytes());
+            head.extend(s.sample_rate.to_le_bytes());
+            head.extend([0; 3]);
+            s.extradata = head;
+        }
         s.codec_delay_ns = delay as u64 * 1_000_000_000 / u64::from(s.sample_rate);
         if n == 0
             || n > available
@@ -284,6 +358,7 @@ impl CafReader {
         Ok((
             Self {
                 file: BufReader::new(file),
+                metadata,
                 stream: s,
                 sizes: sizes.into_iter(),
                 pts: -delay,
@@ -294,6 +369,9 @@ impl CafReader {
     }
 }
 impl Demuxer for CafReader {
+    fn metadata(&self) -> Option<&rff_core::Dictionary> {
+        Some(&self.metadata)
+    }
     fn read_header(&mut self) -> rff_core::Result<Vec<Stream>> {
         Ok(vec![self.stream.clone()])
     }
@@ -317,7 +395,7 @@ impl Demuxer for CafReader {
 }
 
 // Ogg 以页为单位定位，页尾 granule 表示本页所有包结束时的采样位置。
-pub(super) fn ogg_pages(file: &mut File, len: u64) -> io::Result<Vec<(i64, u64)>> {
+pub(crate) fn ogg_pages(file: &mut File, len: u64) -> io::Result<Vec<(i64, u64)>> {
     let mut pos = 0;
     let mut pages = Vec::new();
     let mut serial = None;

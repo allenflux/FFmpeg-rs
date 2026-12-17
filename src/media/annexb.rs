@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! H.264/HEVC 裸码流按访问单元拆包。每次只读取一个画面和少量前瞻数据，
 //! 不按文件总大小分配缓冲区。显示时间戳在解码重排完成后生成。
+use super::coded::Syntax;
 use super::*;
 use rff_core::{ColorRange, Rational};
 
@@ -31,7 +32,8 @@ struct Units<R> {
     buf: Vec<u8>,
     start: usize,
     eof: bool,
-    hevc: bool,
+    syntax: Syntax,
+    previous_layer: Option<u8>,
     limit: usize,
 }
 
@@ -41,6 +43,8 @@ impl<R: Read> Units<R> {
         let mut first = None;
         let mut key = false;
         let mut seen = false;
+        let mut pending_layer = false;
+        let mut last_mb = None;
         let mut count = 0;
         let end = 'unit: loop {
             while cursor + 6 <= self.buf.len() {
@@ -60,7 +64,17 @@ impl<R: Read> Units<R> {
                 };
                 let nal = &self.buf[cursor + 3..];
                 // VCL 由首片标志划分。参数集、前缀 SEI 和 AUD 属于下一个画面。
-                let (slice, start, prefix, idr) = if self.hevc {
+                let (slice, start, prefix, idr) = if self.syntax == Syntax::Vvc {
+                    // 独立图像头或者内嵌图像头的切片标志一幅新画面。
+                    let kind = nal[1] >> 3;
+                    let picture = kind == 19 || (kind <= 11 && nal[2] & 128 != 0);
+                    (
+                        picture,
+                        picture,
+                        matches!(kind, 12..=17 | 20 | 23 | 26 | 28 | 29),
+                        matches!(kind, 7..=10),
+                    )
+                } else if self.syntax == Syntax::Hevc {
                     let kind = (nal[0] >> 1) & 63;
                     (
                         kind < 32,
@@ -70,12 +84,19 @@ impl<R: Read> Units<R> {
                     )
                 } else {
                     let kind = nal[0] & 31;
-                    (
-                        matches!(kind, 1 | 2 | 5),
-                        nal[1] & 128 != 0,
-                        matches!(kind,6..=9|14..=18),
-                        kind == 5,
-                    )
+                    let slice = matches!(kind, 1 | 2 | 5);
+                    // 使用首宏块地址回退判断新图像。分散宏块排序时首片地址可以非零。
+                    let mut start = nal[1] & 128 != 0;
+                    if slice {
+                        if nal.len() < 7 && !self.eof {
+                            break;
+                        }
+                        if let Ok(mb) = rusty_h264_common::BitReader::new(&nal[1..]).read_ue() {
+                            start = last_mb.is_some_and(|prev| mb <= prev);
+                            last_mb = Some(mb);
+                        }
+                    }
+                    (slice, start, matches!(kind,6..=9|14..=18), kind == 5)
                 };
                 if seen && (prefix || slice && start) {
                     break 'unit at;
@@ -86,11 +107,20 @@ impl<R: Read> Units<R> {
                     return Err(Error::invalid("访问单元内的 NAL 数目过多"));
                 }
                 key |= idr;
-                seen |= slice;
+                if self.syntax == Syntax::Vvc && slice {
+                    // 多层画面按层号递增排列。提升层不单独递增解码时间戳，
+                    // 直到再次遇到相同或更低的层号才提交已收集的图像单元。
+                    let layer = nal[0] & 63;
+                    pending_layer = self.previous_layer.is_some_and(|last| layer > last);
+                    self.previous_layer = Some(layer);
+                    seen = !pending_layer;
+                } else {
+                    seen |= slice;
+                }
                 cursor += 3;
             }
             if self.eof {
-                if !seen {
+                if !seen && !pending_layer {
                     return Err(if self.start == self.buf.len() {
                         Error::Eof
                     } else {
@@ -143,21 +173,27 @@ pub(super) fn open(
     file: File,
     codec: CodecId,
     fps: Option<(i32, i32)>,
+    max_alloc: Option<usize>,
 ) -> Result<(Box<dyn Demuxer>, bool)> {
     let mut units = Units {
         reader: file,
         buf: Vec::new(),
         start: 0,
         eof: false,
-        hevc: codec == CodecId::Hevc,
-        limit: limits::memory_bytes() / 16,
+        previous_layer: None,
+        syntax: match codec {
+            CodecId::Hevc => Syntax::Hevc,
+            CodecId::H264 => Syntax::Avc,
+            _ => return Err("不支持该裸流编码".into()),
+        },
+        limit: (limits::memory_bytes() / 16).min(max_alloc.unwrap_or(usize::MAX)),
     };
     let first = units.next()?;
     let data = &first.0;
     let mut stream = Stream::new(0, codec);
     stream.codec_string = Some("Annex B".into());
     let mut timing = None;
-    if units.hevc {
+    if units.syntax == Syntax::Hevc {
         let (s, fmt) = crate::avformat::decoder::check_hevc_sequence(data, true)
             .map_err(|_| "HEVC 头损坏、格式不支持或尺寸超出预算")?
             .ok_or("HEVC 缺少序列参数集")?;
@@ -197,7 +233,7 @@ pub(super) fn open(
     // H.264 VUI 按场计时。参照 av_guess_frame_rate，若场率接近裸流默认
     // 的 25 fps，保留场时间基，每个完整的逐行画面占两个时间刻度。
     let fields = fps.is_none()
-        && !units.hevc
+        && units.syntax == Syntax::Avc
         && timing.is_some()
         && (1.0 - 25.0 * f64::from(den) / (2.0 * f64::from(num))).abs() <= 0.1;
     let step = if fields { 2 } else { 1 };
@@ -211,6 +247,45 @@ pub(super) fn open(
             stream,
             next: 0,
             step: step.into(),
+        }),
+        false,
+    ))
+}
+
+// 仅用于 VVC 裸流复制，不将其伪装成 HEVC 交给解码器。
+pub(super) fn vvc(file: File, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
+    job.access.format("vvc")?;
+    if job.access.has_pixel_limit() {
+        return Err("VVC 尚不能校验输入像素上限".into());
+    }
+    let mut units = Units {
+        reader: file,
+        buf: Vec::new(),
+        start: 0,
+        eof: false,
+        previous_layer: None,
+        syntax: Syntax::Vvc,
+        limit: (limits::memory_bytes() / 16).min(job.access.alloc.unwrap_or(usize::MAX)),
+    };
+    let first = units.next()?;
+    if !rff_format::avc::split_annexb(&first.0)
+        .iter()
+        .any(|n| n.len() > 2 && n[0] & 0xc0 == 0 && n[1] >> 3 == 15 && n[1] & 7 != 0)
+    {
+        return Err("VVC 缺少有效的序列参数集".into());
+    }
+    let mut stream = Stream::new(0, CodecId::None);
+    stream.media_type = MediaType::Video;
+    stream.codec_string = Some("vvc".into());
+    let (num, den) = job.raw.fps.unwrap_or((25, 1));
+    stream.time_base = Rational::new(den, num);
+    Ok((
+        Box::new(Input {
+            units,
+            first: Some(first),
+            stream,
+            next: 0,
+            step: 1,
         }),
         false,
     ))
@@ -257,7 +332,8 @@ mod tests {
             buf: Vec::new(),
             start: 0,
             eof: false,
-            hevc,
+            previous_layer: None,
+            syntax: if hevc { Syntax::Hevc } else { Syntax::Avc },
             limit: 65_536,
         }
     }

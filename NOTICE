@@ -34,3 +34,52 @@ NOTICE.aac-compat 和 LICENSE.aac-compat。
 AMR 与 VC-1 解析参考 libavcodec/amr_parser.c 及 vc1_parser.c，
 Copyright (c) 2021 Paul B Mahol，Copyright (c) 2006-2007 Konstantin Shishkov。
 HEVC 码流转换参考 libavcodec/bsf/hevc_mp4toannexb.c，Copyright (c) 2015 Anton Khirnov。
+
+音频滤镜参考 libavfilter/af_aemphasis.c、af_agate.c、af_stereotools.c、hermite.h 和 af_tremolo.c，
+Copyright (C) 2001-2010 Krzysztof Foltman, Markus Schmidt, Thor Harald Johansen,
+Damien Zammit and others，Copyright (c) 2015 Kyle Swanson。
+G.711 量化表参考 libavcodec/pcm_tablegen.h，Copyright (c) 2010 Reimar Döffinger。
+
+HDCD 音频处理及定点表基于 libavfilter/af_hdcd.c，采用以下三条款 BSD 许可。
+/*
+ *  Copyright (C) 2010, Chris Moeller,
+ *  All rights reserved.
+ *  Optimizations by Gumboot
+ *  Additional work by Burt P.
+ *  Original code reverse engineered from HDCD decoder library by Christopher Key,
+ *  which was likely reverse engineered from Windows Media Player.
+ *
+ *  Redistribution and use in source and binary forms, with or without modification,
+ *  are permitted provided that the following conditions are met:
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *    3. The names of its contributors may not be used to endorse or promote
+ *       products derived from this software without specific prior written
+ *       permission.
+ *  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ *  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ *  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ *  A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+ *  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ *  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ *  PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ *  PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ *  LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ *  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ *  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+NUT 单轨视频封装参考 libavformat/nutenc.c，Copyright (c) 2004-2007 Michael Niedermayer。
+像素描述滤镜参考 libavfilter/vf_pixdesctest.c，Copyright (c) 2009 Stefano Sabatini。
+去噪滤镜参考 libavfilter/vf_removegrain.c，Copyright (c) 2012 Laurent de Soras，
+2013 Fredrik Mellbin，2015 Paul B Mahol，2015 James Darnley。
+testsrc2 测试图像和混合算法参考 libavfilter/vsrc_testsrc.c、libavfilter/drawutils.c，
+Copyright (c) 2007、2012 Nicolas George，2011 Stefano Sabatini，2012 Paul B Mahol。
+时间和帧号使用 libavutil/xga_font_data.c 的 VGA 16 字形子集。
+测试信号的帧率和尾帧处理参考 libavfilter/vf_fps.c，原作者 Bobby Bingham、
+Robert Nagy、Anton Khirnov、Calvin Walton，许可为 LGPL 2.1 或更新版本。
+平面卷积及梯度算子参考 libavfilter/vf_convolution.c、convolution.h，
+Copyright (c) 2012-2013 Oka Motofumi, 2015 Paul B Mahol。

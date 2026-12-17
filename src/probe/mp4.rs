@@ -7,6 +7,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 #[derive(Default)]
 pub(super) struct Index {
     pub tracks: BTreeMap<u32, Track>,
+    pub partial: bool,
+    movie_matrix: Option<[i32; 9]>,
+    // 轨道 ID 不一定连续，也不保证按文件中的顺序递增。
+    order: Vec<u32>,
     pub tags: BTreeMap<String, String>,
     timescale: u32,
 }
@@ -15,6 +19,10 @@ pub(super) struct Index {
 pub(super) struct Track {
     id: u32,
     pub enabled: bool,
+    pub matrix: Option<[i32; 9]>,
+    pub media_ticks: Option<u64>,
+    pub nominal: Option<(u32, u64)>,
+    scale: u32,
     pub duration: Option<f64>,
     pub priming: Option<u64>,
     pub count: Option<u32>,
@@ -24,6 +32,7 @@ pub(super) struct Track {
     default_duration: u32,
     pub bytes: Option<u64>,
     pub codec: Option<[u8; 4]>,
+    pub layer_bytes: Option<u64>,
     pub handler: Option<String>,
 }
 
@@ -70,7 +79,73 @@ impl Track {
     }
 }
 
+// 只有完整 moov 后的顶层 mdat 可以缺尾。索引、盒头和所有子盒仍需完整。
+pub(super) fn header_end(file: &mut (impl Read + Seek), size: u64) -> io::Result<u64> {
+    let mut moov = false;
+    let mut pos = 0;
+    for _ in 0..32768 {
+        if size - pos < 8 {
+            break;
+        }
+        let mut h = [0; 16];
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut h[..8])?;
+        let (length, prefix) = match number(&h, 0) {
+            0 => break,
+            1 => {
+                file.read_exact(&mut h[8..])?;
+                (wide_number(&h, 8), 16)
+            }
+            n => (u64::from(n), 8),
+        };
+        if length < prefix {
+            break;
+        }
+        if length > size - pos {
+            if moov && &h[4..8] == b"mdat" && size - pos > prefix {
+                return Ok(pos);
+            }
+            break;
+        }
+        moov |= &h[4..8] == b"moov";
+        pos += length;
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
 impl Index {
+    pub fn read_header(file: &mut (impl Read + Seek), size: u64) -> io::Result<Self> {
+        let mut index = Self {
+            partial: true,
+            ..Default::default()
+        };
+        let mut budget = (crate::limits::memory_bytes() / 4096).min(32768);
+        index.scan(file, 0, size, 0, &mut Track::default(), &mut budget)?;
+        let duration = index
+            .tracks
+            .values()
+            .filter(|t| t.scale != 0)
+            .filter_map(|t| Some(t.media_ticks? as f64 / f64::from(t.scale)))
+            .reduce(f64::max);
+        // 无样本的轨道按整个电影的跨度报告时长，不虚构帧数或码率。
+        if let Some(d) = duration {
+            for t in index
+                .tracks
+                .values_mut()
+                .filter(|t| t.count.is_none() && t.media_ticks.is_none() && t.scale > 0)
+            {
+                t.media_ticks = Some((d * f64::from(t.scale)).round() as u64);
+            }
+        }
+        Ok(index)
+    }
+
+    pub fn by_stream(&self, stream: &rff_format::Stream) -> Option<&Track> {
+        let track = self.tracks.get(self.order.get(stream.index)?)?;
+        // 解复用器可能跳过不支持的轨道，不能把前一轨的帧数套给下一轨。
+        (track.codec == stream.codec_tag).then_some(track)
+    }
+
     pub fn read(file: &mut (impl Read + Seek), size: u64) -> io::Result<Self> {
         let mut index = Self::default();
         let mut budget = (crate::limits::memory_bytes() / 4096).min(32768);
@@ -218,6 +293,7 @@ impl Index {
                 b"trak" if depth == 1 => {
                     let mut entry = Track::default();
                     self.scan(file, start, pos, depth + 1, &mut entry, budget)?;
+                    self.order.push(entry.id);
                     self.tracks.insert(entry.id, entry);
                 }
                 b"ftyp" if len >= 8 => {
@@ -236,12 +312,76 @@ impl Index {
                 b"mvhd" if len >= 24 => {
                     file.read_exact(&mut data[..len])?;
                     self.timescale = number(&data, if data[0] == 1 { 20 } else { 12 });
+                    let offset = if data[0] == 1 { 48 } else { 36 };
+                    if len >= offset + 36 {
+                        self.movie_matrix = Some(std::array::from_fn(|i| {
+                            number(&data, offset + i * 4) as i32
+                        }));
+                    }
+                }
+                b"mdhd" if self.partial && len >= 20 => {
+                    file.read_exact(&mut data[..len])?;
+                    let (scale, ticks) = if data[0] == 1 && len >= 32 {
+                        (number(&data, 20), wide_number(&data, 24))
+                    } else {
+                        (number(&data, 12), u64::from(number(&data, 16)))
+                    };
+                    track.scale = scale;
+                    track.media_ticks = (ticks > 0 && ticks <= i64::MAX as u64).then_some(ticks);
+                }
+                b"stts" if self.partial && len >= 16 => {
+                    file.read_exact(&mut data[..len])?;
+                    let runs = number(&data, 4) as usize;
+                    if runs as u64 > (pos - start - 8) / 8 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    // 计时精度有限时，相邻时间间隔常交替取整。合并前几组相近的间隔，
+                    // 遇到停顿或时间戳修正就结束，平均帧率仍按整条轨道计算。
+                    let mut count = 0u32;
+                    let mut ticks = 0u64;
+                    let first = number(&data, 12);
+                    for e in data[8..len].as_chunks::<8>().0.iter().take(runs) {
+                        let n = number(e, 0);
+                        let delta = number(e, 4);
+                        if first.abs_diff(delta) > first / 50 || n == 0 {
+                            break;
+                        }
+                        let Some(total) = count.checked_add(n) else {
+                            break;
+                        };
+                        count = total;
+                        ticks += u64::from(n) * u64::from(delta);
+                        if first != delta {
+                            break;
+                        }
+                    }
+                    track.nominal = (ticks > 0).then_some((count, ticks));
                 }
                 b"tkhd" if len >= 36 => {
                     file.read_exact(&mut data[..len])?;
                     let wide = data[0] == 1;
                     track.id = number(&data, if wide { 20 } else { 12 });
                     track.enabled = data[3] & 1 != 0;
+                    let offset = if wide { 52 } else { 40 };
+                    if len >= offset + 36 {
+                        let mut matrix: [i32; 9] =
+                            std::array::from_fn(|i| number(&data, offset + i * 4) as i32);
+                        // 先执行轨道变换，再执行电影变换。平移和透视使用不同的定点精度。
+                        if let Some(movie) = self.movie_matrix {
+                            matrix = std::array::from_fn(|i| {
+                                (0..3)
+                                    .map(|k| {
+                                        let a = i64::from(matrix[(i / 3) * 3 + k]);
+                                        let b = i64::from(movie[k * 3 + i % 3]);
+                                        (a * b) >> [16, 16, 30][k]
+                                    })
+                                    .sum::<i64>() as i32
+                            });
+                        }
+                        if matrix != [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30] {
+                            track.matrix = Some(matrix);
+                        }
+                    }
                     let duration = if wide {
                         wide_number(&data, 28)
                     } else {
@@ -276,6 +416,35 @@ impl Index {
                 b"stsd" if len >= 16 => {
                     file.read_exact(&mut data[..16])?;
                     track.codec = data[12..16].try_into().ok();
+                    // 多层 HEVC 把附加的参数集存放在 lhvC。普通视频样本描述头是 86 字节。
+                    let size = u64::from(number(&data, 8));
+                    if matches!(&data[12..16], b"hvc1" | b"hev1")
+                        && size >= 86
+                        && size <= pos - start - 8
+                    {
+                        let end = start + 8 + size;
+                        let mut child = start + 8 + 86;
+                        let mut base = false;
+                        while end - child >= 8 && *budget > 0 {
+                            *budget -= 1;
+                            file.seek(SeekFrom::Start(child))?;
+                            file.read_exact(&mut data[..8])?;
+                            let n = u64::from(number(&data, 0));
+                            if n < 8 || n > end - child {
+                                break;
+                            }
+                            match &data[4..8] {
+                                b"hvcC" if n >= 8 + 23 => base = true,
+                                // 只合并六字节配置头之后的数组，不重复计算头本身。
+                                b"lhvC" if base && n >= 8 + 6 => {
+                                    track.layer_bytes =
+                                        Some(track.layer_bytes.unwrap_or_default() + n - 14);
+                                }
+                                _ => {}
+                            }
+                            child += n;
+                        }
+                    }
                 }
                 b"stsz" if len >= 12 => {
                     file.read_exact(&mut data[..12])?;
@@ -316,6 +485,24 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_metadata_requires_complete_movie_and_payload_header() {
+        use std::io::Cursor;
+        let valid = b"\0\0\0\x08moov\0\0\0\x12mdatX";
+        let mut file = Cursor::new(valid);
+        assert_eq!(header_end(&mut file, valid.len() as u64).unwrap(), 8);
+        assert!(Index::read(&mut file, valid.len() as u64).is_err());
+        for invalid in [
+            &b"\0\0\0\x18moovX"[..],
+            b"\0\0\0\x18mdatX",
+            b"\0\0\0\x08moov\0\0\0\x12freeX",
+            b"\0\0\0\x08moov\0\0\0\x01mdatX",
+            b"\0\0\0\x08moov\0\0\0\x12mdat",
+        ] {
+            assert!(header_end(&mut Cursor::new(invalid), invalid.len() as u64).is_err());
+        }
+    }
 
     #[test]
     fn fragmented_duration_uses_each_sample() {

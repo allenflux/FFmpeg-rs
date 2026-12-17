@@ -373,6 +373,25 @@ pub(crate) fn resample(
     )
 }
 
+/// 打包的 YA16 与 YAF32 使用 yuv2ya16_X 的偏置。亮度先右移，再加 8。
+pub(crate) fn ya_luma(
+    src: &[u16],
+    input: (usize, usize),
+    output: (usize, usize),
+    depth: i32,
+    full: bool,
+) -> Result<Vec<u16>> {
+    fixed_scale(
+        src,
+        input,
+        output,
+        depth,
+        19,
+        (!full).then(|| Range::new(16, 19, true, false)),
+        |v, _, _| ((v >> 15) + 8).clamp(0, 65535) as u16,
+    )
+}
+
 /// RGB 输出在乘矩阵前保留 17 位亮度和有符号色差，避免重复取整。
 pub(crate) fn matrix_plane(
     src: &[u16],

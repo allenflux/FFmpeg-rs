@@ -3,7 +3,7 @@
 use crate::{limits, media::Result as MediaResult, options::Job};
 use rff_core::{Dictionary, Error, Frame, Packet, PixelFormat, Result, VideoFrame};
 use rff_format::Stream;
-use rusty_h264_common::{Profile, YuvFrame, nal::find_start_code};
+use rusty_h264_common::{Profile, YuvFrame, YuvPlanes, nal::find_start_code};
 use rusty_h264_encoder::{Encoder, EncoderConfig, Preset};
 use std::collections::VecDeque;
 
@@ -50,7 +50,32 @@ fn frame_rate(job: &Job, s: &Stream) -> f32 {
     ratio.filter(|f| (0.1..=600.).contains(f)).unwrap_or(30.) as f32
 }
 
-pub(crate) fn open(job: &Job, s: &Stream) -> MediaResult<Box<dyn rff_codec::Encoder>> {
+// 在确定输出尺寸和帧率之后调用。码控器只能在初始 QP 上下 18 以内调节。
+// 显式 QP / CRF 不参与平均码率控制。
+pub(crate) fn configure_abr(cfg: &mut EncoderConfig) {
+    if cfg.bitrate == 0 {
+        return;
+    }
+    let bits_per_frame = f64::from(cfg.bitrate) / f64::from(cfg.framerate);
+    let bpp = bits_per_frame / (cfg.width as f64 * cfg.height as f64);
+    cfg.qp = (26.0 + 6.0 * (0.15 / bpp).log2()).round().clamp(22., 36.) as u8;
+
+    // 每个 16×16 宏块只有约十位甚至更少时，单靠提高 QP 仍可能用完预算。
+    // 细化亚像素运动预测，允许编码器在预测误差足够小时选择 P_SKIP。
+    // 比较的是误差平方和与 λ 的乘积阈值，因此按预算倒数的平方调节，
+    // 并限制最大容差。跳过的是宏块残差，画面、时间戳和分辨率都保留。
+    let bits_per_mb =
+        bits_per_frame / (cfg.width.div_ceil(16) as f64 * cfg.height.div_ceil(16) as f64);
+    if bits_per_mb < 10.0 {
+        cfg.tune_subpel = true;
+        cfg.tune_lme_hi = Some(0.35);
+        cfg.tune_rd_skip = true;
+        cfg.tune_rd_skip_min_free = Some(0);
+        cfg.tune_rd_skip_fast_t = Some((48.0 / bits_per_mb).powi(2).min(512.0));
+    }
+}
+
+fn config(job: &Job, s: &Stream) -> MediaResult<EncoderConfig> {
     let opts = &job.vopts;
     let mut cfg = match opts.get("profile") {
         Some("baseline" | "constrained_baseline") => EncoderConfig::baseline(0, 0),
@@ -92,6 +117,37 @@ pub(crate) fn open(job: &Job, s: &Stream) -> MediaResult<Box<dyn rff_codec::Enco
         Parameters::parse(text)
             .ok_or("不支持或无效的 -x264-params")?
             .apply(&mut cfg);
+    }
+    Ok(cfg)
+}
+
+// 仅用于无缩放的转码。输入尺寸经 SPS 复核后才会按此配置分配内存。
+// 编码器的模型不含调用方的紧密 YUV 副本，并且存在约 25% 的估算误差。
+pub(crate) fn working_set(job: &Job, s: &Stream) -> MediaResult<u64> {
+    let mut cfg = config(job, s)?;
+    if s.width == 0 || s.height == 0 || s.width > 16384 || s.height > 16384 {
+        return Err("H.264 编码尺寸无效".into());
+    }
+    cfg.width = s.width as usize;
+    cfg.height = s.height as usize;
+    configure_abr(&mut cfg);
+    let estimate = cfg.memory_estimate().total as u64;
+    Ok(estimate + estimate.div_ceil(4) + u64::from(s.width) * u64::from(s.height) * 3 / 2)
+}
+
+pub(crate) fn open(job: &Job, s: &Stream) -> MediaResult<Box<dyn rff_codec::Encoder>> {
+    let mut cfg = config(job, s)?;
+    // 索引给出的总包数是原尺寸单路 AVC 转码的帧数上界。第一处允许场景切换的
+    // 位置在片尾之后时，不需要为检测切换保留整张上一帧。内存预检仍用完整配置。
+    if s.codec_id == rff_core::CodecId::H264
+        && job.xerror
+        && job.fps.is_none()
+        && job.complex.is_none()
+        && job.video_filter.is_empty()
+        && s.nb_frames
+            .is_some_and(|count| count > 0 && count <= u64::from(cfg.min_keyint))
+    {
+        cfg.scenecut = 0;
     }
     Ok(Box::new(Software {
         cfg,
@@ -187,13 +243,7 @@ impl rff_codec::Encoder for Software {
         if self.encoder.is_none() {
             self.cfg.width = w;
             self.cfg.height = h;
-            if self.cfg.bitrate > 0 {
-                // 码控器只在起始 QP 上下 18 以内调节。低码率、高帧率输入若仍从 26
-                // 起步就到不了 QP 51，实际码率会长期高于目标。按每像素预算估计初值。
-                let bpp =
-                    self.cfg.bitrate as f64 / (f64::from(self.cfg.framerate) * w as f64 * h as f64);
-                self.cfg.qp = (26.0 + 6.0 * (0.15 / bpp).log2()).round().clamp(22., 36.) as u8;
-            }
+            configure_abr(&mut self.cfg);
             if self.cfg.memory_estimate().total > limits::memory_bytes() / 2
                 || self.alloc.is_some_and(|n| w.saturating_mul(h) > n)
             {
@@ -209,19 +259,31 @@ impl rff_codec::Encoder for Software {
         {
             return Err(Error::invalid("H.264 帧尺寸改变或前瞻超限"));
         }
-        let input = YuvFrame {
-            width: w,
-            height: h,
-            y: plane(v, 0, w, h)?,
-            u: plane(v, 1, w / 2, h / 2)?,
-            v: plane(v, 2, w / 2, h / 2)?,
+        // 紧密平面可直接借用；有填充或两个色度跨度不同则继续逐行校验并拷贝。
+        let owned;
+        let input = if let ([y, u, vp, ..], [sy, su, sv, ..]) =
+            (v.planes.as_slice(), v.strides.as_slice())
+            && (*sy, *su, *sv) == (w, w / 2, w / 2)
+            && let Some(planes) =
+                YuvPlanes::new(w, h, y, u, vp, w, w / 2).filter(YuvPlanes::is_valid)
+        {
+            planes
+        } else {
+            owned = YuvFrame {
+                width: w,
+                height: h,
+                y: plane(v, 0, w, h)?,
+                u: plane(v, 1, w / 2, h / 2)?,
+                v: plane(v, 2, w / 2, h / 2)?,
+            };
+            owned.as_planes()
         };
         let enc = self
             .encoder
             .as_mut()
             .ok_or_else(|| Error::invalid("H.264 编码器未初始化"))?;
         let data = enc
-            .try_encode(&input)
+            .encode_planes(&input)
             .map_err(|e| Error::invalid(format!("H.264 编码失败 {e:?}")))?;
         self.timing.push_back(v.pts);
         self.emit(&data)

@@ -8,9 +8,12 @@ mod avio;
 pub(crate) mod decoder;
 mod directory;
 mod extension;
+pub(crate) use extension::stream_mime;
 mod helpers;
 pub(crate) use helpers::video_size;
+pub(crate) mod audio_seek;
 mod mov;
+pub(crate) mod ogg;
 mod output;
 mod queues;
 mod seek;
@@ -20,6 +23,7 @@ use rff_format::{Demuxer, Stream};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::{self, null_mut};
@@ -551,8 +555,33 @@ impl Track {
     }
 }
 
+enum Source {
+    Other(Box<dyn Demuxer>),
+    Opus(Box<ogg::Reader>),
+    Adts(Box<crate::probe::AdtsReader<LimitedFile>>),
+}
+impl Deref for Source {
+    type Target = dyn Demuxer;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Other(d) => &**d,
+            Self::Adts(d) => &**d,
+            Self::Opus(d) => &**d,
+        }
+    }
+}
+impl DerefMut for Source {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Other(d) => &mut **d,
+            Self::Adts(d) => &mut **d,
+            Self::Opus(d) => &mut **d,
+        }
+    }
+}
+
 struct Input {
-    demux: Box<dyn Demuxer>,
+    demux: Source,
     cursor: Option<crate::index::Cursor>,
     buffered: std::collections::VecDeque<rff_core::Packet>,
     budget: Arc<AtomicUsize>,
@@ -996,9 +1025,18 @@ impl Mp4Budget {
 
 /// 预留一半预算给解码、滤镜和编码。此估算不能替代进程级内存上限。
 pub(crate) fn check_mp4_budget(file: &mut File, access: &crate::access::Input) -> io::Result<()> {
+    check_mp4_header_budget(file, file.metadata()?.len(), access)
+}
+
+// 仅探测完整 moov 时，调用者可以指定最后一个完整盒子的边界。
+pub(crate) fn check_mp4_header_budget(
+    file: &mut File,
+    len: u64,
+    access: &crate::access::Input,
+) -> io::Result<()> {
     check_index(
         file,
-        file.metadata()?.len(),
+        len,
         access.stream_cap(),
         access.alloc.unwrap_or(usize::MAX) as u64,
     )
@@ -1068,8 +1106,12 @@ impl Context {
         file.read_exact(&mut header[..n]).map_err(io_error)?;
         file.rewind().map_err(io_error)?;
         let reg = crate::media::formats();
-        let magic = reg.probe(&header[..n]);
+        let adts = audio_seek::adts_offset(&header[..n]);
+        let magic = adts
+            .map(|_| &audio_seek::AAC)
+            .or_else(|| reg.probe(&header[..n]));
         let fmt = match forced {
+            Some("aac") => Some(&audio_seek::AAC),
             Some(name) => reg.by_name(name),
             None => magic.or_else(|| reg.by_extension(path.extension()?.to_str()?)),
         }
@@ -1104,14 +1146,34 @@ impl Context {
         };
         let limit = crate::limits::memory_bytes() / 8;
         let budget = Arc::new(AtomicUsize::new(limit));
-        let source = LimitedFile {
+        let mut source = LimitedFile {
             file,
             remaining: budget.clone(),
         };
-        let demux = reg
-            .open_demuxer_seekable(fmt.name, Box::new(source))
-            .map_err(media_error)?;
-        let mut demux = crate::media::inputs::framed(fmt.name, demux);
+        let mut adts_sbr = false;
+        let mut delay =
+            if !mov_tracks.is_empty() && mov_tracks.len() == 1 && mov_tracks[0].tag == *b"mp4a" {
+                let delay = crate::probe::itunes_delay(&mut source, len);
+                source.rewind().map_err(io_error)?;
+                delay
+            } else {
+                None
+            };
+        let mut demux = if fmt.name == "aac" {
+            let (reader, sbr) =
+                crate::probe::AdtsReader::open(source, adts.ok_or(INVALID)?).map_err(io_error)?;
+            adts_sbr = sbr;
+            Source::Adts(Box::new(reader))
+        } else if fmt.name == "ogg"
+            && let Some(layout) = ogg::Layout::scan(&mut source, len, &header[..n])?
+        {
+            Source::Opus(Box::new(ogg::Reader::new(source, layout)))
+        } else {
+            let ordinary = reg
+                .open_demuxer_seekable(fmt.name, Box::new(source))
+                .map_err(media_error)?;
+            Source::Other(crate::media::inputs::framed(fmt.name, ordinary))
+        };
         let streams = demux.read_header().map_err(media_error)?;
         if streams.is_empty() {
             return Err(INVALID);
@@ -1166,8 +1228,30 @@ impl Context {
                 s.duration = Some(d);
             }
             let mut t = track(s)?;
+            if let Source::Opus(reader) = &demux {
+                reader.configure(&mut t);
+            }
             if let Some(index) = demux.sample_index() {
                 t.mov_info(index, mov_tracks.get(i));
+            }
+            if t.params.codec_id == 86018 {
+                let p = &mut t.params;
+                let sbr = adts_sbr || matches!(p.profile, 4 | 28);
+                p.seek_preroll = p.seek_preroll.max(if sbr { 4096 } else { 1024 });
+                if fmt.name == "aac" {
+                    p.format = 8;
+                    p.frame_size = if sbr { 2048 } else { 1024 };
+                } else if p.initial_padding == 0
+                    && let Some(n) = delay.take()
+                {
+                    p.initial_padding = n as i32;
+                    t.stream.start_time = rescale(
+                        i64::from(n),
+                        i128::from(t.stream.time_base.den),
+                        i128::from(t.stream.time_base.num) * i128::from(p.sample_rate),
+                    )
+                    .unwrap_or(0);
+                }
             }
             let tb = t.stream.time_base;
             if let Some(us) = rescale(
@@ -1330,7 +1414,11 @@ unsafe extern "C" fn avformat_open_input(
         // SAFETY: options 若非空则为调用方独占的字典变量，失败保留原字典。
         let remaining = unsafe {
             ctx.protocols.apply(
-                Some((&mut ctx.format_whitelist, &mut ctx.max_streams)),
+                Some((
+                    &mut ctx.format_whitelist,
+                    &mut ctx.max_streams,
+                    &mut ctx.seek_flags,
+                )),
                 options,
             )?
         };
@@ -1545,7 +1633,12 @@ impl Input {
             pkt.dts = dts;
         }
         pkt.flags = i32::from(packet.flags.keyframe || t.params.codec_type == 1);
-        if let Some(index) = self.demux.sample_index() {
+        if let Source::Opus(reader) = &mut self.demux {
+            reader.decorate(pkt, &packet)?;
+        } else if let Source::Adts(reader) = &mut self.demux {
+            pkt.pos = reader.pos as i64;
+            decoder::packet::skip_samples(pkt, std::mem::take(&mut t.seek_skip), 0)?;
+        } else if let Some(index) = self.demux.sample_index() {
             t.mov_packet(index, pkt)?;
         }
         Ok(())

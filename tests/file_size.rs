@@ -139,3 +139,68 @@ fn faststart_finishes_partial_movie() {
     assert!(!audio.is_empty());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
 }
+
+// 等到编码已经开始后再强杀，避免靠固定 sleep 猜进度。
+#[test]
+#[cfg(unix)]
+fn killed_job_has_no_visible_partial_output_and_can_retry() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    let dir = Temp::new("cancel");
+    let original = dir.0.join("out.mp4");
+    let foreign = dir.0.join(".ffmpeg-rs-foreign.part");
+    fs::write(&original, b"old").unwrap();
+    fs::write(&foreign, b"other").unwrap();
+    let raw = dir.0.join("video.yuv");
+    fs::File::create_new(&raw)
+        .unwrap()
+        .set_len(640 * 360 * 3 / 2 * 2400)
+        .unwrap();
+    let mut child = Command::new(FFMPEG)
+        .current_dir(&dir.0)
+        .args([
+            "-nostdin",
+            "-progress",
+            "pipe:1",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-s",
+            "640x360",
+            "-i",
+            "video.yuv",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-b:v",
+            "300k",
+            "-tune",
+            "zerolatency",
+            "out.mp4",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut progress = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    progress.read_line(&mut line).unwrap();
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "{status} {line}");
+    assert!(
+        line.trim()
+            .strip_prefix("frame=")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(fs::read(&original).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+    dir.run(&["-i", SAMPLE, "-c", "copy", "out.mp4"]);
+    assert!(fs::metadata(&original).unwrap().len() > 1000);
+    assert_eq!(fs::read(foreign).unwrap(), b"other");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+}

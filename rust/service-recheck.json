@@ -1,0 +1,266 @@
+{
+  "macos_arm64": {
+    "ffmpeg": "c694716ac200ccce951f5ffb72cbbbbbda4dcfdb3e2175574a93c84cd1904351",
+    "ffprobe": "33c32e10862c2dc1185dcd13706816e12100d1eb4e367c0cdbcfc8bf34c1ac7f",
+    "libffmpeg_rs.dylib": "4a49f4df6b23c972a8a32ffb76df8596d3cc0e13e7a461d9f2cf0d9002b39dd5"
+  },
+  "service": [
+    {
+      "input": "dci.mp4",
+      "size": 4912838,
+      "output": 1457440,
+      "frames": 24,
+      "target_kbps": 11421,
+      "attempts": 1,
+      "sha256": "27e096a5b8f09a5b5f23562605ed27b19267d10d5742cc1c60c4861df65f51b9",
+      "seconds": 5.526,
+      "input_sha256": "c73d5072decefc71659748f199a822b6a08643c1ce4bb6bdbf8259cdbea70f1d"
+    },
+    {
+      "input": "hevc-faststart.mp4",
+      "size": 623818,
+      "output": 184762,
+      "frames": 90,
+      "target_kbps": 380,
+      "attempts": 1,
+      "sha256": "a052faf203ce05617f8f3fcc60eee3c6064d0baac6478c8ecb8718cb811ee5a7",
+      "seconds": 0.635,
+      "input_sha256": "eb4c2f8aad908d1ac976ee19b3eae97de007d70b4a6eb520f7ca86baaff376e7"
+    },
+    {
+      "input": "hevc-noaudio.mp4",
+      "size": 584474,
+      "output": 170321,
+      "frames": 90,
+      "target_kbps": 448,
+      "attempts": 1,
+      "sha256": "9cfe7e0300abdb3b3b04cf6cbec166904f55f909be4c42f76536d91ba16c2571",
+      "seconds": 0.656,
+      "input_sha256": "acae60df9bb38a70b45c81db2f5bfe0be1ab80d9b4ad72281ef1641af1c8c247"
+    },
+    {
+      "input": "hevc.mp4",
+      "size": 623818,
+      "output": 184762,
+      "frames": 90,
+      "target_kbps": 380,
+      "attempts": 1,
+      "sha256": "a052faf203ce05617f8f3fcc60eee3c6064d0baac6478c8ecb8718cb811ee5a7",
+      "seconds": 0.667,
+      "input_sha256": "5cc4ea6d7f0de0915c399a0dbafdd1aeb5c99921a05b11db960db6e1986eb661"
+    },
+    {
+      "input": "silent.mkv",
+      "size": 1086160,
+      "output": 317470,
+      "frames": 180,
+      "target_kbps": 418,
+      "attempts": 1,
+      "sha256": "086d930607f13ce012f4eec030ec309c762f7d27e66c5222a3ed6d49d5d8ad3f",
+      "seconds": 1.38,
+      "input_sha256": "a0d06c9354b19fab4aa4d0f142c579e22e3c82604e753c75781b3b9fd8728377"
+    },
+    {
+      "input": "sixty.mp4",
+      "size": 1213748,
+      "output": 354506,
+      "frames": 240,
+      "target_kbps": 702,
+      "attempts": 1,
+      "sha256": "0dab220a828613130d968f3f5587a2f20c07529fe7d4535798bd102049091a8d",
+      "seconds": 1.757,
+      "input_sha256": "c435526c0872d5eb02a570c194464b73a87d29a2948295cb23d263f2407bbdcd"
+    },
+    {
+      "input": "source.mp4",
+      "size": 1164521,
+      "output": 347432,
+      "frames": 180,
+      "target_kbps": 352,
+      "attempts": 1,
+      "sha256": "613d6692d38cebe9765854c7d7da3dfc437cee899304b6d5d684f7e67061f4ee",
+      "seconds": 1.398,
+      "input_sha256": "8c35169e6ff37c3b283695ffeeddb01f87b4c4d0b39521b59ab5592eb7553dc2"
+    },
+    {
+      "input": "tenbit.mp4",
+      "size": 315089,
+      "output": 94221,
+      "frames": 48,
+      "target_kbps": 358,
+      "attempts": 1,
+      "sha256": "eeceb45b7196ebcb65e41dffc8a2c3f2370ba35be7bcfe431d9f10bee509ee3b",
+      "seconds": 0.452,
+      "input_sha256": "f9551a24cd92c083f2c5a4abd130b548e6fcc55d63e991a146d601a1fda390aa"
+    },
+    {
+      "input": "thirty.mp4",
+      "size": 737404,
+      "output": 217175,
+      "frames": 120,
+      "target_kbps": 425,
+      "attempts": 1,
+      "sha256": "b1d112d57d46d6c70141223fa99ee429805e6a08452410c149a0c9217f94fc76",
+      "seconds": 0.979,
+      "input_sha256": "d7496d4d401fe4556762b64db685a7f7ddf5677e9e4d8d47ff6ed722f4ecdf8f"
+    },
+    {
+      "input": "upload",
+      "size": 1164521,
+      "output": 347432,
+      "frames": 180,
+      "target_kbps": 352,
+      "attempts": 1,
+      "sha256": "613d6692d38cebe9765854c7d7da3dfc437cee899304b6d5d684f7e67061f4ee",
+      "seconds": 1.385,
+      "input_sha256": "8c35169e6ff37c3b283695ffeeddb01f87b4c4d0b39521b59ab5592eb7553dc2"
+    }
+  ],
+  "abr": [
+    {
+      "fps": 30,
+      "profile": "default",
+      "target_kbps": 300,
+      "actual_kbps": 305.818,
+      "frames": 120,
+      "ssim": 0.957804
+    },
+    {
+      "fps": 60,
+      "profile": "default",
+      "target_kbps": 300,
+      "actual_kbps": 303.854,
+      "frames": 240,
+      "ssim": 0.91061
+    },
+    {
+      "fps": 60,
+      "profile": "default",
+      "target_kbps": 250,
+      "actual_kbps": 254.786,
+      "frames": 240,
+      "ssim": 0.89419
+    },
+    {
+      "fps": 60,
+      "profile": "default",
+      "target_kbps": 450,
+      "actual_kbps": 453.3,
+      "frames": 240,
+      "ssim": 0.950367
+    },
+    {
+      "fps": 60,
+      "profile": "main",
+      "target_kbps": 300,
+      "actual_kbps": 304.082,
+      "frames": 240,
+      "ssim": 0.914236
+    },
+    {
+      "fps": 60,
+      "profile": "baseline",
+      "target_kbps": 300,
+      "actual_kbps": 304.118,
+      "frames": 240,
+      "ssim": 0.901815
+    }
+  ],
+  "armfinal": {
+    "arch": "aarch64",
+    "limit_bytes": 536870912,
+    "memory_peak": 192393216,
+    "oom": 0,
+    "oom_kill": 0,
+    "sha256": {
+      "ffmpeg": "f9af12654203885ee7b7ef5074d6d8a933a2566782c6bc668cfda1fd800de19c",
+      "ffprobe": "a68b8fc458e3c9945b57e580722ac2d6f35e538f478d1120500619d71eb7fa6a"
+    },
+    "jobs": [
+      "armfinal dci.mp4 ok 4912838 -> 1457440 29.67% attempts=1 time=7.50s",
+      "armfinal hevc-faststart.mp4 ok 623818 -> 184762 29.62% attempts=1 time=1.05s",
+      "armfinal hevc-noaudio.mp4 ok 584474 -> 170321 29.14% attempts=1 time=1.20s",
+      "armfinal hevc.mp4 ok 623818 -> 184762 29.62% attempts=1 time=1.05s"
+    ],
+    "regression": {
+      "total": 10,
+      "workers": 1,
+      "seconds": 26.1,
+      "peak_with_reference": 435769344,
+      "hashes_matched": 10
+    }
+  },
+  "amdfinal": {
+    "arch": "x86_64 (Rosetta)",
+    "limit_bytes": 536870912,
+    "memory_peak": 201797632,
+    "oom": 0,
+    "oom_kill": 0,
+    "sha256": {
+      "ffmpeg": "eeaa664b9fd3411a84bd605c7e99e84c19b3a3540c8159fc2a02f75b04f05554",
+      "ffprobe": "669ccdb2436576c5e294c784ad54b8bc6ce78bbd3be7fc1ac0b9560fe3843e8d"
+    },
+    "jobs": [
+      "amdfinal dci.mp4 ok 4912838 -> 1457440 29.67% attempts=1 time=15.39s",
+      "amdfinal hevc-faststart.mp4 ok 623818 -> 184762 29.62% attempts=1 time=2.14s",
+      "amdfinal hevc-noaudio.mp4 ok 584474 -> 170321 29.14% attempts=1 time=1.99s",
+      "amdfinal hevc.mp4 ok 623818 -> 184762 29.62% attempts=1 time=1.67s"
+    ],
+    "regression": {
+      "total": 10,
+      "workers": 1,
+      "seconds": 25.959,
+      "peak_with_reference": 451883008,
+      "hashes_matched": 10
+    }
+  },
+  "intermediate_arm64_endurance": {
+    "completed": 9613,
+    "cpu_seconds": 1081.126222,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "ffmpeg": "a1ade849dec8850c5a568d24ebd37e5c76d3900dd09c7246ff52b4465e432a3c",
+    "ffprobe": "7c264f73de0e8a0f90cfa670d5773ea5be68aa5ef97342f1eb0f804a549a0877",
+    "final": true,
+    "hashes": {
+      "audio": "27e125feba680b972c7cabf07b2ec856752f675f9003a5956372e2e0f163d249",
+      "clip": "fdfa0e66f8ac15c5d86d93483c2eccbb3f693b1bc9bf0d23ef47190b3cb87580",
+      "filter": "971ab176f232cde98680c8c52e46e21c6bc3530032de72e9c22780a1d79589b4",
+      "probe": "3.000000",
+      "transcode": "1fe994fa08789b671d7fb3f0fd9951e5be4fb3c15990ae0ce862348a50f80a86"
+    },
+    "jobs": {
+      "audio": 1922,
+      "clip": 1923,
+      "filter": 1923,
+      "probe": 1922,
+      "transcode": 1923
+    },
+    "memory_current": 46948352,
+    "memory_peak": 424144896,
+    "p50_ms": 432,
+    "p95_ms": 9107,
+    "p99_ms": 11159,
+    "peak_sample": 420335616,
+    "seconds": 602.53,
+    "throttled": 3643,
+    "workers": 32
+  },
+  "extra_uhd_arm64": {
+    "noisefinal": {
+      "seconds": 65.22,
+      "memory_peak": 490131456,
+      "oom": 0
+    },
+    "noiseisolated": {
+      "seconds": 45.1,
+      "memory_peak": 489676800,
+      "oom": 0
+    },
+    "output_sha256": "41dcbd0fa2692f4ba1f411565983e751818d5f0ec725cc3f9057fc3dbfb4df77",
+    "input_sha256": "c516dcd03de38212c78d1b071d83d346bd7e501df6a95de655fcac060a61947a"
+  }
+}

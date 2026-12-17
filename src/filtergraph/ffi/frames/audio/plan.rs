@@ -15,6 +15,7 @@ enum Effect {
         queue: VecDeque<OwnedFrame>,
     },
     Dsp(dsp::Dsp),
+    Hdcd(Box<hdcd::Hdcd>),
     Pan(pan::Pan),
     Fade(Fade),
     Rate,
@@ -184,11 +185,15 @@ fn format(kind: &str, args: &str, mut p: Params, settings: &mut Settings) -> Fal
 
 pub(in crate::filtergraph::ffi) fn validate(kind: &str, args: &str) -> Fallible<()> {
     match kind {
+        "hdcd" => {
+            hdcd::Config::parse(args)?;
+        }
         "pan" => {
             pan::Pan::parse(args, EMPTY_LAYOUT)?;
         }
-        "crystalizer" | "extrastereo" | "dcshift" | "earwax" => {
-            dsp::Dsp::parse(kind, args)?;
+        "crystalizer" | "extrastereo" | "dcshift" | "earwax" | "agate" | "tremolo"
+        | "aemphasis" | "stereotools" => {
+            dsp::Dsp::parse(kind, args, 48000)?;
         }
         "adelay" | "aecho" => {
             delay::Delay::parse(kind, args, 48000, 0)?;
@@ -224,6 +229,13 @@ pub(in crate::filtergraph::ffi) fn validate(kind: &str, args: &str) -> Fallible<
 }
 
 impl Plan {
+    pub(super) fn silence_reports(&mut self) {
+        for stage in &mut self.stages {
+            if let Effect::Hdcd(hdcd) = &mut stage.effect {
+                hdcd.quiet = true;
+            }
+        }
+    }
     pub(super) unsafe fn add(
         &mut self,
         node: *const Context,
@@ -245,6 +257,10 @@ impl Plan {
         let mut settings = Settings::default();
         let effect = match kind {
             "anull" => Effect::Pass,
+            "hdcd" => {
+                output.format = 2;
+                Effect::Hdcd(hdcd::Hdcd::new(args, p)?)
+            }
             "adelay" | "aecho" => {
                 output.format = dsp::format(kind, p.format);
                 if output.ch_layout.nb_channels > 8 {
@@ -257,15 +273,19 @@ impl Plan {
                     p.ch_layout.nb_channels as usize,
                 )?)
             }
-            "crystalizer" | "extrastereo" | "dcshift" | "earwax" => {
+            "crystalizer" | "extrastereo" | "dcshift" | "earwax" | "agate" | "tremolo"
+            | "aemphasis" | "stereotools" => {
                 output.format = dsp::format(kind, p.format);
-                if matches!(kind, "earwax" | "extrastereo") {
+                if matches!(kind, "earwax" | "extrastereo" | "stereotools") {
                     output.ch_layout = layout("stereo")?;
                 }
                 if kind == "earwax" {
                     output.sample_rate = 44100;
                 }
-                Effect::Dsp(dsp::Dsp::parse(kind, args)?)
+                if kind == "aemphasis" && p.ch_layout.nb_channels > 8 {
+                    return Err(EINVAL);
+                }
+                Effect::Dsp(dsp::Dsp::parse(kind, args, p.sample_rate)?)
             }
             "pan" => {
                 let pan = pan::Pan::parse(args, p.ch_layout)?;
@@ -327,7 +347,7 @@ impl Plan {
                     if let Some(next) = next.spec.as_deref() {
                         let name = next.split('=').next().unwrap_or_default();
                         output.format = dsp::format(name, p.format);
-                        if matches!(name, "earwax" | "extrastereo") {
+                        if matches!(name, "earwax" | "extrastereo" | "stereotools") {
                             output.ch_layout = layout("stereo")?;
                         }
                         if name == "earwax" {
@@ -352,25 +372,26 @@ impl Plan {
             || output.ch_layout.order != p.ch_layout.order
             || output.ch_layout.mask != p.ch_layout.mask
             || output.ch_layout.nb_channels != p.ch_layout.nb_channels;
-        let convert = if (changed && !matches!(kind, "asetrate" | "pan")) || kind == "aresample" {
-            if no_auto && kind != "aresample" {
-                return Err(EINVAL);
-            }
-            output.tb = Ratio {
-                num: 1,
-                den: output.sample_rate,
+        let convert =
+            if (changed && !matches!(kind, "asetrate" | "pan" | "hdcd")) || kind == "aresample" {
+                if no_auto && kind != "aresample" {
+                    return Err(EINVAL);
+                }
+                output.tb = Ratio {
+                    num: 1,
+                    den: output.sample_rate,
+                };
+                Some(FilterResampler::new(
+                    (&p.ch_layout, p.format, p.sample_rate),
+                    (&output.ch_layout, output.format, output.sample_rate),
+                    settings.internal,
+                    settings.exact,
+                    settings.linear,
+                    settings.opts,
+                )?)
+            } else {
+                None
             };
-            Some(FilterResampler::new(
-                (&p.ch_layout, p.format, p.sample_rate),
-                (&output.ch_layout, output.format, output.sample_rate),
-                settings.internal,
-                settings.exact,
-                settings.linear,
-                settings.opts,
-            )?)
-        } else {
-            None
-        };
         self.stages.try_reserve(4).map_err(|_| ENOMEM)?;
         let mut convert = convert;
         let mut input = p;
@@ -471,9 +492,9 @@ impl Plan {
                 // SAFETY: 优先继承最早输入帧的附加属性，队列在本轮预分配期间不出队。
                 frames.push_back(unsafe { allocate(stage.output, count, attrs, true)? });
             }
-            if matches!(stage.effect, Effect::Pan(_)) {
+            if matches!(stage.effect, Effect::Pan(_) | Effect::Hdcd(_)) {
                 frames.try_reserve(1).map_err(|_| ENOMEM)?;
-                // SAFETY: 矩阵只改变声道布局，样本数与上一级相同。
+                // SAFETY: 声道矩阵和 HDCD 都保留采样数，仅输出布局或位深会变化。
                 frames.push_back(unsafe { allocate(stage.output, count.max(1), src, true)? });
             }
             if let Some(convert) = &stage.convert {
@@ -550,14 +571,23 @@ impl Plan {
                         current = Some(owner);
                     }
                 }
-                if let Effect::Pan(pan) = &stage.effect {
+                if matches!(stage.effect, Effect::Pan(_) | Effect::Hdcd(_)) {
                     let owner = frames.pop_front().ok_or(EINVAL)?;
-                    pan.mix(&*current.as_ref().ok_or(EINVAL)?.ptr, &mut *owner.ptr)?;
+                    let input = &*current.as_ref().ok_or(EINVAL)?.ptr;
+                    match &mut stage.effect {
+                        Effect::Pan(pan) => pan.mix(input, &mut *owner.ptr)?,
+                        Effect::Hdcd(hdcd) => hdcd.apply(input, &mut *owner.ptr)?,
+                        _ => return Err(EINVAL),
+                    }
                     current = Some(owner);
                 }
                 let frame = &mut *current.as_ref().ok_or(EINVAL)?.ptr;
                 match &mut stage.effect {
-                    Effect::Pass | Effect::Chunks(_) | Effect::Pan(_) | Effect::Lead { .. } => {}
+                    Effect::Pass
+                    | Effect::Chunks(_)
+                    | Effect::Pan(_)
+                    | Effect::Hdcd(_)
+                    | Effect::Lead { .. } => {}
                     Effect::Dsp(dsp) => dsp.apply(frame)?,
                     Effect::Delay(delay) => delay.apply(frame)?,
                     Effect::Fade(fade) => fade.apply(frame, p)?,

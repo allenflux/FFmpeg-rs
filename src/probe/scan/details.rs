@@ -1,5 +1,6 @@
 //! 只有容器明确给出的色彩、显示矩阵和 HDR 数据才作为元数据输出。
 //! 普通的文件信息仍由已有的容器探测器负责，以下逻辑也为更多 RFF 容器提供回退。
+mod mov;
 use super::*;
 use rff_core::ColorRange;
 use std::fmt::Write as _;
@@ -54,9 +55,34 @@ pub(super) fn colors(row: &mut Row, s: &Stream) {
     }
 }
 
-fn display(row: &mut Row, s: &Stream, opts: &Options) {
+// 旋转与缩放可同时存在。分别归一化两列，再按逆时针为正计算角度。
+fn matrix_info(m: [i32; 9]) -> (Option<(u32, u32)>, Option<i32>) {
+    let (a, b, c, d) = (
+        f64::from(m[0]),
+        f64::from(m[1]),
+        f64::from(m[3]),
+        f64::from(m[4]),
+    );
+    let (x, y) = (a.hypot(c), b.hypot(d));
+    if x == 0. || y == 0. {
+        return (None, None);
+    }
+    let scale = if x > 1. && y > 1. && x < 16777216. && y < 16777216. && (x / y - 1.).abs() > 0.01 {
+        let q = crate::utility::av_d2q(x / y, i32::MAX);
+        Some((q.num as u32, q.den as u32))
+    } else {
+        None
+    };
+    (
+        scale,
+        Some((-(b / y).atan2(a / x).to_degrees()).round() as i32),
+    )
+}
+
+pub(in crate::probe) fn display(row: &mut Row, s: &Stream, opts: &Options) {
     let mut fields = Row::default();
-    if let Some((num, den)) = s.pixel_aspect.filter(|&(n, d)| n > 0 && d > 0) {
+    let (aspect, angle) = s.display_matrix.map(matrix_info).unwrap_or_default();
+    if let Some((num, den)) = aspect.or(s.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0) {
         fields.add("sample_aspect_ratio", format!("{num}:{den}"));
         let (w, h) = (
             u64::from(s.width) * u64::from(num),
@@ -97,14 +123,6 @@ fn display(row: &mut Row, s: &Stream, opts: &Options) {
             let _ = write!(text, "\n{i:08x}: {:12}{:12}{:12}", v[0], v[1], v[2]);
         }
         text.push('\n');
-        // ffprobe 的正方向为逆时针，RFF 的 rotation 为顺时针。
-        let angle = s.rotation().map(|x| {
-            if x > 180. {
-                (360. - x).round() as i32
-            } else {
-                -x.round() as i32
-            }
-        });
         let mut datum = json!({"side_data_type":"Display Matrix","displaymatrix":text});
         if let Some(degrees) = angle {
             datum["rotation"] = json!(degrees);
@@ -133,48 +151,170 @@ fn display(row: &mut Row, s: &Stream, opts: &Options) {
     }
 }
 
-fn stream(s: &Stream, section: &Section) -> Row {
+fn stream(s: &Stream, section: &Section, timing: Option<&mov::Timing>) -> Row {
     let mut row = Row::default();
     row.add("index", s.index);
     row.add("codec_name", s.codec_id.name());
+    if timing.is_some() {
+        match s.codec_id {
+            CodecId::Hevc if s.extradata.len() >= 23 && s.extradata[0] == 1 => {
+                let profile = match s.extradata[1] & 31 {
+                    1 => Some("Main"),
+                    2 => Some("Main 10"),
+                    3 => Some("Main Still Picture"),
+                    4 => Some("Rext"),
+                    _ => None,
+                };
+                row.add("profile", profile);
+                row.add("level", s.extradata[12]);
+            }
+            CodecId::Aac if !s.extradata.is_empty() => {
+                // AudioSpecificConfig 头五位为对象类型。
+                let profile = match s.extradata[0] >> 3 {
+                    1 => Some("Main"),
+                    2 => Some("LC"),
+                    3 => Some("SSR"),
+                    4 => Some("LTP"),
+                    5 => Some("HE-AAC"),
+                    29 => Some("HE-AACv2"),
+                    _ => None,
+                };
+                row.add("profile", profile);
+                row.add("level", -99);
+            }
+            _ => {}
+        }
+    }
     row.add("codec_type", s.media_type.to_string());
+    if timing.is_some()
+        && let Some(tag) = s.codec_tag
+    {
+        row.add(
+            "codec_tag_string",
+            String::from_utf8_lossy(&tag).into_owned(),
+        );
+        row.add("codec_tag", format!("0x{:04x}", u32::from_le_bytes(tag)));
+    }
     if s.media_type == MediaType::Video {
         row.add("width", s.width);
         row.add("height", s.height);
-        row.add("pix_fmt", s.pixel_format.map(|p| p.name()));
+        let mut pixels = s.pixel_format.map(|p| p.name().to_owned());
+        if timing.is_some() && section.entries.contains("pix_fmt") && pixels.is_none() {
+            let config = match s.codec_id {
+                CodecId::Hevc => rff_format::hvc::parse_hvcc(&s.extradata),
+                CodecId::H264 => rff_format::avc::parse_avcc(&s.extradata),
+                _ => None,
+            };
+            pixels = config.and_then(|c| {
+                crate::probe::transport::pixels(s.codec_id.name(), &c.headers_annexb)
+            });
+        }
+        row.add("pix_fmt", pixels);
     }
     if s.media_type == MediaType::Audio {
-        row.add("sample_fmt", s.sample_format.map(|p| p.name()));
+        let aac = timing.is_some() && s.codec_id == CodecId::Aac;
+        row.add(
+            "sample_fmt",
+            s.sample_format.map(|p| p.name()).or(aac.then_some("fltp")),
+        );
         row.add("sample_rate", s.sample_rate.to_string());
         row.add("channels", s.channels);
-        row.add("initial_padding", 0);
+        if aac {
+            row.add(
+                "channel_layout",
+                match s.channels {
+                    1 => Some("mono"),
+                    2 => Some("stereo"),
+                    6 => Some("5.1"),
+                    8 => Some("7.1"),
+                    _ => None,
+                },
+            );
+            row.add("bits_per_sample", 0);
+        }
+        row.add("initial_padding", timing.map_or(0, |t| t.padding));
         row.add("seek_preroll", 0);
     }
+    let mut flags = Map::new();
+    if let Some(t) = timing {
+        let average = t.average.as_deref().unwrap_or("0/0");
+        row.add("r_frame_rate", t.nominal.as_deref().unwrap_or(average));
+        row.add("avg_frame_rate", average);
+        for (name, enabled) in [
+            ("default", s.disposition.enabled.unwrap_or(true)),
+            ("forced", s.disposition.forced),
+            ("original", s.disposition.original),
+            ("comment", s.disposition.commentary),
+            ("hearing_impaired", s.disposition.hearing_impaired),
+            ("visual_impaired", s.disposition.visual_impaired),
+            ("attached_pic", false),
+            ("multilayer", t.layer_bytes.is_some()),
+        ] {
+            if section.disposition.contains(name) {
+                flags.insert(name.into(), json!(u8::from(enabled)));
+            }
+        }
+    }
+    let seconds = |d: i64| format!("{:.6}", d as f64 * s.time_base.as_f64());
     row.add("time_base", s.time_base.to_string());
-    row.add("duration_ts", s.duration);
-    row.add(
-        "duration",
-        s.duration
-            .map(|d| format!("{:.6}", d as f64 * s.time_base.as_f64())),
-    );
-    row.add("nb_frames", s.nb_frames.map(|n| n.to_string()));
+    if let Some(t) = timing {
+        row.add("start_pts", t.start);
+        row.add("start_time", t.start.map(seconds));
+    }
+    let duration = timing.and_then(|t| t.duration).or(s.duration);
+    row.add("duration_ts", duration);
+    row.add("duration", duration.map(seconds));
+    if let Some(t) = timing {
+        row.add("bit_rate", t.bit_rate.as_deref());
+    }
+    let count = timing.map_or(s.nb_frames, |t| t.frames);
+    row.add("nb_frames", count.map(|n| n.to_string()));
+    if let Some(t) = timing
+        && !s.extradata.is_empty()
+    {
+        row.add(
+            "extradata_size",
+            s.extradata.len() as u64 + t.layer_bytes.unwrap_or_default(),
+        );
+    }
     let mut tags = Map::new();
     if section.tags.contains("language")
         && let Some(lang) = &s.language
     {
         tags.insert("language".into(), json!(lang));
     }
-    row.finish(section, tags, Map::new());
+    row.finish(section, tags, flags);
     row
 }
 
-pub(super) fn fallback(source: &Source, opts: &Options) -> Report {
+pub(super) fn fallback(source: &mut Source, opts: &Options, movie: &mp4::Index) -> Report {
+    let mp4 = matches!(source.fmt, "mp4" | "mov");
+    let index = mp4.then(|| source.demux.sample_index()).flatten();
+    let timings: Vec<_> = source
+        .streams
+        .iter()
+        .map(|s| mov::Timing::read(s, index.as_deref()?, movie.by_stream(s)))
+        .collect();
     let mut format = Row::default();
     format.add("filename", opts.filename());
     format.add("nb_streams", source.streams.len());
     format.add("nb_programs", source.programs.len());
     format.add("nb_stream_groups", 0);
-    format.add("format_name", source.fmt);
+    let duration = if mp4 {
+        format.add("format_name", "mov,mp4,m4a,3gp,3g2,mj2");
+        format.add("format_long_name", "QuickTime / MOV");
+        let (start, duration) = mov::span(&source.streams, &timings);
+        format.add("start_time", start.map(|v| format!("{v:.6}")));
+        duration
+    } else {
+        format.add("format_name", source.fmt);
+        source
+            .streams
+            .iter()
+            .filter_map(|s| Some(s.duration? as f64 * s.time_base.as_f64()))
+            .reduce(f64::max)
+            .or_else(|| source.flv.as_ref()?.duration)
+    };
     if let Some(flv) = &source.flv {
         format.add("format_long_name", "FLV (Flash Video)");
         format.add(
@@ -186,12 +326,6 @@ pub(super) fn fallback(source: &Source, opts: &Options) -> Report {
                 .map(|v| format!("{:.6}", v as f64 / 1000.)),
         );
     }
-    let duration = source
-        .streams
-        .iter()
-        .filter_map(|s| Some(s.duration? as f64 * s.time_base.as_f64()))
-        .reduce(f64::max)
-        .or_else(|| source.flv.as_ref()?.duration);
     format.add("duration", duration.map(|v| format!("{v:.6}")));
     format.add("size", source.size.to_string());
     format.add("bit_rate", duration.and_then(|d| rate(source.size, d)));
@@ -212,13 +346,13 @@ pub(super) fn fallback(source: &Source, opts: &Options) -> Report {
         report.streams = source
             .selected
             .iter()
-            .map(|&i| stream(&source.streams[i], &opts.stream))
+            .map(|&i| stream(&source.streams[i], &opts.stream, timings[i].as_ref()))
             .collect();
     }
     report
 }
 
-pub(super) fn metadata(source: &Source, opts: &Options, report: &mut Report) -> io::Result<()> {
+pub(super) fn metadata(source: &mut Source, opts: &Options, report: &mut Report) -> io::Result<()> {
     let mut budget = (crate::limits::memory_bytes() / 32).min(16 << 20);
     if opts.chapter.enabled() {
         for c in source.demux.chapters() {
@@ -250,6 +384,46 @@ pub(super) fn metadata(source: &Source, opts: &Options, report: &mut Report) -> 
         }
     }
     for (&i, row) in source.selected.iter().zip(&mut report.streams) {
+        let s = &source.streams[i];
+        let want_mime = opts.stream.entries.contains("mime_codec_string");
+        let want_delay = s.media_type == MediaType::Video
+            && matches!(source.fmt, "mp4" | "mov")
+            && opts.stream.entries.contains("has_b_frames");
+        if want_mime || want_delay {
+            let mut pos = row
+                .0
+                .iter()
+                .take_while(|(k, _)| {
+                    matches!(
+                        *k,
+                        "index"
+                            | "codec_name"
+                            | "codec_long_name"
+                            | "profile"
+                            | "level"
+                            | "codec_type"
+                            | "codec_tag_string"
+                            | "codec_tag"
+                    )
+                })
+                .count();
+            if want_mime && let Some(mime) = crate::avformat::stream_mime(s) {
+                row.0.insert(pos, ("mime_codec_string", json!(mime)));
+                pos += 1;
+            }
+            if want_delay
+                && let Some(index) = source.demux.sample_index()
+                && let Some(delay) = mov::video_delay(s, index)
+            {
+                pos += row.0[pos..]
+                    .iter()
+                    .take_while(|(k, _)| {
+                        matches!(*k, "width" | "height" | "coded_width" | "coded_height")
+                    })
+                    .count();
+                row.0.insert(pos, ("has_b_frames", json!(delay)));
+            }
+        }
         if let Some(flv) = &source.flv {
             let ts = if source.streams[i].media_type == MediaType::Video {
                 flv.video
@@ -321,7 +495,7 @@ pub(super) fn metadata(source: &Source, opts: &Options, report: &mut Report) -> 
             if let Some(&pid) = source.pids.get(i)
                 && p.pids.contains(&pid)
             {
-                let mut member = stream(&source.streams[i], &opts.program_stream);
+                let mut member = stream(&source.streams[i], &opts.program_stream, None);
                 if opts.program_stream.entries.contains("id") {
                     member.add("id", format!("0x{pid:x}"));
                 }

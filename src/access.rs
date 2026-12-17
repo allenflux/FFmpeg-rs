@@ -192,6 +192,10 @@ impl Input {
         Ok(())
     }
 
+    pub fn has_pixel_limit(&self) -> bool {
+        self.pixels.is_some()
+    }
+
     pub fn restricted_format(&self) -> bool {
         self.formats.is_some()
     }

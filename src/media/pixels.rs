@@ -3,36 +3,57 @@
 use super::*;
 use crate::convert::pixels::{Format, Image, Size};
 use rff_core::Rational;
+mod cadence;
+use cadence::Cadence;
+
+fn kernel(name: &str) -> bool {
+    matches!(
+        name,
+        "convolution" | "prewitt" | "roberts" | "sobel" | "scharr" | "kirsch"
+    )
+}
 
 pub(crate) fn signal(spec: &str) -> bool {
     matches!(
         spec.split(['=', ',']).next(),
-        Some("rgbtestsrc" | "yuvtestsrc")
+        Some("rgbtestsrc" | "yuvtestsrc" | "testsrc2" | "nullsrc")
     )
 }
 
 pub(super) fn accepts(job: &Job, fmt: &str) -> bool {
-    if checksum::Kind::parse(fmt).is_none()
+    if job.input_fmt.as_deref() == Some("lavfi") && signal(&job.input.to_string_lossy()) {
+        return true;
+    }
+    if (fmt != "nut" && checksum::Kind::parse(fmt).is_none())
         || !matches!(job.video.as_deref(), None | Some("rawvideo"))
     {
         return false;
     }
     match job.input_fmt.as_deref() {
-        Some("lavfi") => signal(&job.input.to_string_lossy()),
-        Some("image2") => job.raw.pgmyuv,
+        Some("image2") | None => job.raw.pgmyuv,
         Some("rawvideo") => {
             job.raw.layout.is_some()
-                && (job.raw.format.is_none() || job.output_pixel_format.is_some())
-                && job
-                    .video_filter
-                    .split(',')
-                    .all(|f| f.is_empty() || f.starts_with("scale=") || f.starts_with("format="))
+                && (job.raw.format.is_none()
+                    || job.output_pixel_format.is_some()
+                    || fmt == "nut"
+                    || job.video_filter.contains("pixdesctest"))
+                && job.video_filter.split(',').all(|f| {
+                    matches!(f, "" | "scale" | "pixdesctest")
+                        || f.starts_with("removegrain=")
+                        || f.starts_with("fillborders=")
+                        || kernel(f.split('=').next().unwrap_or_default())
+                        || f.starts_with("geq=")
+                        || matches!(f, "swapuv" | "swapuv=")
+                        || f.starts_with("scale=")
+                        || f.starts_with("format=")
+                })
         }
         _ => false,
     }
 }
 
 enum Input {
+    Pattern(Cadence, Option<usize>),
     Signal(Vec<u8>),
     Raw(File, usize),
     Sequence(String, Option<Vec<u8>>, usize),
@@ -45,7 +66,15 @@ struct Pixels {
     size: Size,
     steps: Vec<Step>,
 }
-type Step = (Format, Size, bool, bool);
+enum Step {
+    Scale(Format, Size, bool, bool),
+    PixDesc(Format, Size),
+    SwapUv,
+    RemoveGrain(crate::filtergraph::grain::Grain),
+    FillBorders(crate::convert::pixels::FillBorders),
+    Geq(crate::convert::pixels::Geq),
+    Kernel(Box<crate::convert::pixels::Kernel>),
+}
 
 fn dimensions(value: &str) -> Result<Size> {
     let (w, h) = crate::avformat::video_size(&value.replace(':', "x")).ok_or("无效的视频尺寸")?;
@@ -73,14 +102,44 @@ fn chain(
         if steps.len() >= 32 {
             return Err("像素滤镜过多".into());
         }
-        if let Some(name) = filter.strip_prefix("format=") {
+        let (name, args) = filter.split_once('=').unwrap_or((filter, ""));
+        if kernel(name)
+            || matches!(
+                name,
+                "pixdesctest" | "swapuv" | "removegrain" | "fillborders" | "geq" | "null" | "copy"
+            )
+        {
+            if pending {
+                steps.push(Step::Scale(fmt, size, ordered, true));
+                ordered = true;
+                pending = false;
+            }
+            match (name, args) {
+                (name, opts) if kernel(name) => steps.push(Step::Kernel(Box::new(
+                    crate::convert::pixels::Kernel::parse(name, opts)?,
+                ))),
+                ("pixdesctest", "") => steps.push(Step::PixDesc(fmt, size)),
+                ("swapuv", "") => steps.push(Step::SwapUv),
+                ("geq", opts) => {
+                    steps.push(Step::Geq(crate::convert::pixels::Geq::parse(opts, fmt)?))
+                }
+                ("fillborders", opts) => steps.push(Step::FillBorders(
+                    crate::convert::pixels::FillBorders::parse(opts)?,
+                )),
+                ("removegrain", opts) => steps.push(Step::RemoveGrain(
+                    crate::filtergraph::grain::Grain::parse(opts)?,
+                )),
+                ("null" | "copy", "") => (),
+                _ => return Err("无效的像素滤镜参数".into()),
+            }
+        } else if let Some(name) = filter.strip_prefix("format=") {
             fmt = Format::parse(name.strip_prefix("pix_fmts=").unwrap_or(name))?;
-            steps.push((fmt, size, ordered, true));
+            steps.push(Step::Scale(fmt, size, ordered, true));
             ordered = true;
             pending = false;
         } else if filter == "scale" || filter.starts_with("scale=") {
             if pending {
-                steps.push((fmt, size, ordered, true));
+                steps.push(Step::Scale(fmt, size, ordered, true));
             }
             ordered = true;
             pending = true;
@@ -110,14 +169,23 @@ fn chain(
         }
     }
     if pending {
-        steps.push((fmt, size, ordered, true));
+        steps.push(Step::Scale(fmt, size, ordered, true));
     }
     Ok((fmt, size))
 }
 
-fn transform(mut image: Image, steps: &[Step]) -> Result<Vec<u8>> {
-    for &(fmt, size, dither, accurate) in steps {
-        image = image.scale(fmt, size, dither, accurate)?;
+fn transform(mut image: Image, steps: &mut [Step], index: i64, time: f64) -> Result<Vec<u8>> {
+    for step in steps {
+        image = match *step {
+            Step::Scale(fmt, size, dither, accurate) => image.scale(fmt, size, dither, accurate)?,
+            // 通过实际的步长和分量位移往返读写，检测半平面、字节序和共享字的描述。
+            Step::PixDesc(fmt, size) => Image::read(fmt, size, &image.pack()?)?,
+            Step::SwapUv => image.swap_uv()?,
+            Step::Kernel(ref filter) => image.kernel(filter)?,
+            Step::Geq(ref mut filter) => image.geq(filter, index, time)?,
+            Step::FillBorders(fill) => image.fill_borders(fill)?,
+            Step::RemoveGrain(grain) => image.remove_grain(grain)?,
+        };
     }
     image.pack()
 }
@@ -182,7 +250,7 @@ fn pgm(file: File) -> Result<(Size, Vec<u8>)> {
     Ok((size, data))
 }
 
-pub(super) fn open(job: &mut Job) -> Result<(Box<dyn Demuxer>, bool)> {
+pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)> {
     if job.complex.is_some() || job.extra_input.is_some() || job.fps.is_some() {
         return Err("裸像素图暂不支持多输入或改变帧率".into());
     }
@@ -197,6 +265,16 @@ pub(super) fn open(job: &mut Job) -> Result<(Box<dyn Demuxer>, bool)> {
     let (src, size, mut dst, mut dims) = match job.input_fmt.as_deref() {
         Some("lavfi") => {
             let spec = job.input.to_str().ok_or("无效的信号源")?;
+            let combined;
+            let spec = if !job.video_filter.is_empty()
+                && matches!(spec.split(['=', ',']).next(), Some("testsrc2" | "nullsrc"))
+            {
+                combined = format!("{spec},{}", job.video_filter);
+                job.video_filter.clear();
+                &combined
+            } else {
+                spec
+            };
             let mut filters = spec.split(',');
             let head = filters.next().ok_or("缺少信号源")?;
             let rgb = head.starts_with("rgb");
@@ -212,19 +290,58 @@ pub(super) fn open(job: &mut Job) -> Result<(Box<dyn Demuxer>, bool)> {
                 }
             }
             let mut rest = filters.peekable();
-            let default = Format::parse(if rgb { "rgb24" } else { "yuv444p" })?;
-            let mut src = default;
-            if let Some(name) = rest.peek().and_then(|f| f.strip_prefix("format=")) {
-                let selected = Format::parse(name.strip_prefix("pix_fmts=").unwrap_or(name))?;
-                if selected.rgb() == rgb && Image::can_generate(selected) {
-                    src = selected;
+            let null = head.split('=').next() == Some("nullsrc");
+            if null || head.split('=').next() == Some("testsrc2") {
+                let size = if null {
+                    size
+                } else {
+                    (size.0 & !1, size.1 & !1)
+                };
+                let mut src = Format::parse("yuv420p")?;
+                if null && let Some(name) = rest.peek().and_then(|f| f.strip_prefix("format=")) {
+                    src = Format::parse(name.strip_prefix("pix_fmts=").unwrap_or(name))?;
                     rest.next();
                 }
+                job.access
+                    .dimensions(size.0.try_into()?, size.1.try_into()?)?;
+                let bytes = src.bytes(size)?;
+                job.access.allocation(bytes)?;
+                let cadence = Cadence::parse(fps, duration, job, &mut rest)?;
+                count = Some(cadence.length.try_into()?);
+                fps = cadence.rate;
+                input = Some(Input::Pattern(cadence, null.then_some(bytes)));
+                let (fmt, dims) =
+                    chain(&rest.collect::<Vec<_>>().join(","), src, size, &mut steps)?;
+                (src, size, fmt, dims)
+            } else {
+                let default = Format::parse(if rgb { "rgb24" } else { "yuv444p" })?;
+                let mut src = default;
+                // 未指定中间格式时，信号源与输出直接协商分量精度和透明度。
+                if rest.peek().is_none()
+                    && job.video_filter.is_empty()
+                    && let Some(selected) = job
+                        .output_pixel_format
+                        .as_deref()
+                        .map(Format::parse)
+                        .transpose()?
+                    && selected.rgb() == rgb
+                    && Image::can_generate(selected)
+                {
+                    src = selected;
+                }
+                if let Some(name) = rest.peek().and_then(|f| f.strip_prefix("format=")) {
+                    let selected = Format::parse(name.strip_prefix("pix_fmts=").unwrap_or(name))?;
+                    if selected.rgb() == rgb && Image::can_generate(selected) {
+                        src = selected;
+                        rest.next();
+                    }
+                }
+                let (fmt, dims) =
+                    chain(&rest.collect::<Vec<_>>().join(","), src, size, &mut steps)?;
+                (src, size, fmt, dims)
             }
-            let (fmt, dims) = chain(&rest.collect::<Vec<_>>().join(","), src, size, &mut steps)?;
-            (src, size, fmt, dims)
         }
-        Some("image2") => {
+        Some("image2") | None if job.raw.pgmyuv => {
             let template = job.input.to_str().ok_or("无效的图片路径")?;
             let n = (0..5)
                 .find(|&n| path(template, n).is_ok_and(|p| p.is_file()))
@@ -269,7 +386,7 @@ pub(super) fn open(job: &mut Job) -> Result<(Box<dyn Demuxer>, bool)> {
     }
     dst = output.unwrap_or(dst);
     dst.bytes(dims)?;
-    steps.push((
+    steps.push(Step::Scale(
         dst,
         dims,
         true,
@@ -289,7 +406,10 @@ pub(super) fn open(job: &mut Job) -> Result<(Box<dyn Demuxer>, bool)> {
             return Err("测试信号源需要指定时长或帧数".into());
         }
         // 和原版的 draw_once 一样，静态测试图只生成一次，每帧重新赋予时间戳。
-        Input::Signal(transform(Image::bars(src, size)?, &steps)?)
+        if steps.iter().any(|step| matches!(step, Step::Geq(_))) {
+            return Err("静态色条暂不支持逐帧表达式".into());
+        }
+        Input::Signal(transform(Image::bars(src, size)?, &mut steps, 0, 0.)?)
     };
     let mut stream = Stream::new(0, CodecId::RawVideo);
     stream.width = dims.0 as u32;
@@ -298,11 +418,16 @@ pub(super) fn open(job: &mut Job) -> Result<(Box<dyn Demuxer>, bool)> {
     stream.nb_frames = count;
     stream.duration = count.map(i64::try_from).transpose()?;
     stream.pixel_format = rff_core::PixelFormat::from_name(dst.name());
-    if matches!(input, Input::Signal(_)) {
+    job.output_pixel_format = Some(dst.name().to_owned());
+    if matches!(input, Input::Signal(_) | Input::Pattern(..)) {
         stream.pixel_aspect = Some((1, 1));
     }
     job.video_filter.clear();
-    job.video = Some("copy".into());
+    if matches!(job.video.as_deref(), None | Some("rawvideo"))
+        && (fmt == "nut" || checksum::Kind::parse(fmt).is_some())
+    {
+        job.video = Some("copy".into());
+    }
     Ok((
         Box::new(Pixels {
             stream,
@@ -324,7 +449,23 @@ impl Demuxer for Pixels {
         if self.stream.duration.is_some_and(|n| self.pts >= n) {
             return Err(Error::Eof);
         }
+        let mut pts = self.pts;
         let raw = match &mut self.input {
+            Input::Pattern(cadence, blank) => {
+                pts += cadence.first;
+                let index = cadence
+                    .index(pts)
+                    .map_err(|_| Error::invalid("测试信号时间戳无效"))?;
+                let frame = if let Some(n) = blank {
+                    vec![0; *n]
+                } else {
+                    testsrc2::render(self.size, cadence.source, index)
+                };
+                if frame.is_empty() {
+                    return Err(Error::invalid("测试信号尺寸或内存预算无效"));
+                }
+                frame
+            }
             Input::Signal(data) => data.clone(),
             Input::Raw(file, bytes) => {
                 let mut data = vec![0; *bytes];
@@ -354,15 +495,35 @@ impl Demuxer for Pixels {
                 }
             }
         };
-        let bytes = if matches!(self.input, Input::Signal(_)) {
+        let bytes = if matches!(self.input, Input::Signal(_))
+            || (matches!(self.input, Input::Pattern(..))
+                && matches!(&self.steps[..],[Step::Scale(dst,size,..)] if dst.name()==self.src.name() && *size==self.size))
+        {
             raw
+        } else if let Some(Step::Scale(dst, _, _, _)) = self.steps.last()
+            && self.steps.iter().all(|step| match *step {
+                Step::PixDesc(fmt, size) | Step::Scale(fmt, size, ..) => {
+                    self.src.same_float_layout(fmt) && self.size == size
+                }
+                _ => false,
+            })
+        {
+            Image::float_words(self.src, *dst, self.size, &raw)
+                .map_err(|_| Error::invalid("浮点像素转换失败"))?
         } else {
             Image::read(self.src, self.size, &raw)
-                .and_then(|img| transform(img, &self.steps))
+                .and_then(|img| {
+                    transform(
+                        img,
+                        &mut self.steps,
+                        self.pts,
+                        pts as f64 * self.stream.time_base.as_f64(),
+                    )
+                })
                 .map_err(|_| Error::invalid("裸像素转换失败"))?
         };
         let mut p = Packet::from_data(0, bytes);
-        p.pts = Some(self.pts);
+        p.pts = Some(pts);
         p.dts = p.pts;
         p.time_base = self.stream.time_base;
         p.duration = 1;

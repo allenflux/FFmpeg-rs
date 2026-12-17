@@ -6,6 +6,7 @@ mod delay;
 mod dsp;
 mod effects;
 mod graph;
+mod hdcd;
 pub(crate) use graph::AudioGraph;
 mod pan;
 mod plan;
@@ -121,6 +122,19 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
 ) -> Fallible<()> {
     // SAFETY: 配置入口已检查连线和节点完整性，且本次仅允许单链。
     unsafe {
+        let mut no_auto = g.no_auto_convert;
+        if audio && !no_auto {
+            // HDCD 默认在整张图上禁止自动转换，避免控制码在重采样中损坏。
+            for &ctx in &g.contexts {
+                if let Some(spec) = (*ctx).spec.as_deref() {
+                    let (kind, args) = spec.split_once('=').unwrap_or((spec, ""));
+                    if kind == "hdcd" && hdcd::Config::parse(args)?.disable_auto {
+                        no_auto = true;
+                        break;
+                    }
+                }
+            }
+        }
         let mut p = (*source).params;
         let mut plan = Plan::default();
         let mut node = source;
@@ -146,7 +160,7 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
                 break;
             }
             if audio {
-                p = plan.add(node, p, g.no_auto_convert)?;
+                p = plan.add(node, p, no_auto)?;
             } else if (*(*node).filter).kind != "null" {
                 return Err(EINVAL);
             }

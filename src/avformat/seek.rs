@@ -6,12 +6,43 @@ use rff_format::SampleIndex;
 
 const BACKWARD: i32 = 1;
 const ANY: i32 = 4;
-const PREROLL: i32 = 16;
+pub(super) const PREROLL: i32 = 16;
 const DISCARD_ALL: i32 = 48;
 const MICROS: Ratio = Ratio {
     num: 1,
     den: 1_000_000,
 };
+
+// AVDictionary 中的标志支持整体赋值以及 +、- 的增量更新。
+pub(super) fn parse(mut value: &str, old: i32) -> Result<i32, i32> {
+    if value.is_empty() {
+        return Err(EINVAL);
+    }
+    let mut bits = if value.starts_with(['+', '-']) {
+        old
+    } else {
+        0
+    };
+    while !value.is_empty() {
+        let remove = value.starts_with('-');
+        if value.starts_with(['+', '-']) {
+            value = &value[1..];
+        }
+        let end = value.find(['+', '-']).unwrap_or(value.len());
+        let bit = match &value[..end] {
+            "any" => ANY,
+            "preroll" => PREROLL,
+            name => name.parse::<i32>().ok().filter(|v| *v >= 0).ok_or(EINVAL)?,
+        };
+        if remove {
+            bits &= !bit;
+        } else {
+            bits |= bit;
+        }
+        value = &value[end..];
+    }
+    Ok(bits)
+}
 
 // 采用有符号 128 位中间值，支持负时间戳，避免 MIN/MAX 在换算时溢出。
 fn ticks(ts: i64, src: Ratio, dst: Ratio, round: i32) -> Result<i64, i32> {
@@ -134,6 +165,14 @@ impl Input {
         if stream < -1 || stream >= self.tracks.len() as i32 {
             return Err(EINVAL);
         }
+        let ogg = matches!(self.demux, Source::Opus(_));
+        if ogg && flags & 2 != 0 {
+            if let Source::Opus(reader) = &mut self.demux {
+                reader.seek(w.min, w.ts, w.max, true, false);
+            }
+            self.clear_packets();
+            return Ok(());
+        }
         // MOV 公开接口设置了 AVFMT_NO_BYTE_SEEK，上游从通用入口返回 -1。
         if flags & 2 != 0 && self.demux.sample_index().is_some() {
             return Err(-1);
@@ -142,8 +181,9 @@ impl Input {
         if flags & !(BACKWARD | ANY | PREROLL) != 0 {
             return Err(ENOSYS);
         }
-        let index = self.demux.sample_index().ok_or(ENOSYS)?;
-        let selected = if stream == -1 {
+
+        let selected = if stream == -1 && matches!(self.demux, Source::Other(_)) {
+            let index = self.demux.sample_index().ok_or(ENOSYS)?;
             self.tracks
                 .iter()
                 .enumerate()
@@ -159,7 +199,7 @@ impl Input {
                 .map(|(i, _)| i)
                 .ok_or(NO_STREAM)?
         } else {
-            stream as usize
+            stream.max(0) as usize
         };
         let reference = &self.tracks[selected];
         let base = reference.stream.time_base;
@@ -168,6 +208,14 @@ impl Input {
         }
         // 预卷以参与读取的所有音轨中最长的一段为准。向上取整，保证不少读一个样本。
         let requested_base = if stream == -1 { MICROS } else { base };
+        let original_ts = w.ts;
+        if ogg && !ranged {
+            if flags & BACKWARD != 0 {
+                w.max = w.ts;
+            } else if flags & PREROLL == 0 {
+                w.min = w.ts;
+            }
+        }
         if flags & PREROLL != 0 {
             let mut advance = 0;
             for t in &self.tracks {
@@ -202,6 +250,9 @@ impl Input {
                 w.ts.saturating_sub(advance)
                     .max(w.min)
                     .max(beginning.min(w.ts));
+            if ogg && !ranged && flags & BACKWARD == 0 {
+                w.min = target;
+            }
             if w.max != i64::MAX {
                 w.max = w.max.saturating_sub(w.ts.saturating_sub(target));
             }
@@ -211,6 +262,38 @@ impl Input {
         if stream == -1 {
             w = w.convert(base)?;
         }
+        if let Source::Opus(reader) = &mut self.demux {
+            reader.seek(w.min, w.ts, w.max, false, flags & PREROLL != 0);
+            self.clear_packets();
+            return Ok(());
+        }
+        if let Source::Adts(reader) = &mut self.demux {
+            let back = if ranged {
+                w.ts.abs_diff(w.min) > w.ts.abs_diff(w.max)
+            } else {
+                flags & BACKWARD != 0
+            };
+            self.budget
+                .store(crate::limits::memory_bytes() / 8, Ordering::Relaxed);
+            let mut ok = reader.seek_packet(w.ts, back).map_err(io_error)?;
+            if !ok && original_ts != requested {
+                ok = reader
+                    .seek_packet(ticks(original_ts, requested_base, base, 0)?, back)
+                    .map_err(io_error)?;
+            }
+            if !ok {
+                return Err(-1);
+            }
+            let t = &mut self.tracks[0];
+            t.seek_skip = if flags & PREROLL != 0 {
+                t.params.seek_preroll
+            } else {
+                0
+            };
+            self.clear_packets();
+            return Ok(());
+        }
+        let index = self.demux.sample_index().ok_or(ENOSYS)?;
         let key_only = |t: &Track| flags & ANY == 0 && t.params.codec_type == 0;
         let backward = if ranged {
             w.ts.abs_diff(w.min) > w.ts.abs_diff(w.max)
@@ -308,7 +391,7 @@ unsafe fn seek(p: *mut Context, stream: i32, w: Window, flags: i32, ranged: bool
     let Some(input) = c.input.as_mut() else {
         return EINVAL;
     };
-    let flags = if ranged {
+    let flags = if ranged || matches!(input.demux, Source::Opus(_)) {
         flags | (c.seek_flags & (ANY | PREROLL))
     } else {
         flags

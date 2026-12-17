@@ -12,6 +12,7 @@ mod dual;
 pub(crate) use dual::SyncOptions;
 mod effects;
 mod geometry;
+pub(crate) mod grain;
 pub(crate) mod scale;
 mod temporal;
 pub(crate) use temporal::split;
@@ -69,7 +70,7 @@ fn arity(name: &str, args: &str) -> Result<(usize, usize)> {
     Ok(match name {
         "split" => (1, count("outputs=")?),
         "xstack" => (effects::stack_count(args)?, 1),
-        "drawbox" | "eq" | "boxblur" => (1, 1),
+        "drawbox" | "eq" | "boxblur" | "removegrain" => (1, 1),
         "overlay" => (2, 1),
         "hstack" | "vstack" => (dual::stack_inputs(args)?, 1),
         "afade" | "asetrate" | "aselect" | "apad" | "pan" | "crystalizer" | "extrastereo"
@@ -268,6 +269,17 @@ impl From<&rff_format::Stream> for Sampling {
 }
 
 impl Pipeline {
+    // 仅供已按 SPS 联合核算编解码内存的原尺寸 4:2:0 转码使用。
+    pub(crate) fn passthrough(size: Size) -> Self {
+        Self {
+            steps: vec![],
+            uses: vec![1],
+            sink: 0,
+            size,
+            dimensions: vec![(size, PixelFormat::Yuv420p)],
+        }
+    }
+
     pub fn compile(
         graph: &Graph,
         size: Size,
@@ -306,7 +318,7 @@ impl Pipeline {
             let (name, args) = node.filter.split_once('=').unwrap_or((&node.filter, ""));
             let (op, dims) = match name {
                 "split" => (Operation::Split, first),
-                "drawbox" | "eq" | "boxblur" => (
+                "drawbox" | "eq" | "boxblur" | "removegrain" => (
                     Operation::Pixel(effects::PixelEffect::new(
                         name, args, first, fmt, range, tb,
                     )?),

@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! 整数软件像素转换。用分量描述符解释位移、字节序和半平面布局，
+//! 软件像素转换。用分量描述符解释位移、字节序和半平面布局，
 //! 每个分量独立计算行宽，避免奇数高、奇数宽时吃掉最后一个色度样本。
+mod borders;
+mod geq;
+mod kernel;
 use super::image::{self, Descriptor, RGB};
 use crate::{filtergraph::scale::resample, media::Result};
+pub(crate) use borders::FillBorders;
+pub(crate) use geq::Geq;
+pub(crate) use kernel::Kernel;
 use std::ffi::CString;
 
 pub(crate) type Size = (usize, usize);
@@ -16,18 +22,23 @@ impl Format {
         // SAFETY: 字符串在本次查询期间有效且以零结尾。
         let id = unsafe { image::av_get_pix_fmt(s.as_ptr()) };
         let d = image::format_info(id).ok_or("未知像素格式")?;
-        let supported = matches!(d.count, 1 | 3 | 4)
-            && d.flags & !(1 | 16 | 32 | 128) == 0
-            && matches!(d.comp[0].depth, 8..=16)
+        let floating = d.flags & 512 != 0;
+        let supported = matches!(d.count, 1..=4)
+            && d.flags & !(1 | 16 | 32 | 128 | 512) == 0
+            && (if floating {
+                d.comp[0].depth == 32
+            } else {
+                matches!(d.comp[0].depth, 8..=16)
+            })
             && !d.name().to_bytes().starts_with(b"xyz")
             && d.comp[..d.count as usize].iter().all(|c| {
                 c.depth == d.comp[0].depth
                     && c.shift >= 0
-                    && c.depth + c.shift <= 16
+                    && c.depth + c.shift <= if floating { 32 } else { 16 }
                     && c.offset >= 0
                     && c.offset + (c.depth + c.shift + 7) / 8 <= c.step
             });
-        if !supported && !matches!(id, 9 | 10 | 36..=43 | 99 | 100) {
+        if !supported && !matches!(id, 9 | 10 | 17 | 19 | 20 | 22 | 36..=43 | 52..=55 | 99 | 100) {
             return Err(format!("未实现的像素布局 {name}").into());
         }
         Ok(Self(d))
@@ -35,11 +46,22 @@ impl Format {
     pub fn name(self) -> &'static str {
         self.0.name().to_str().unwrap_or_default()
     }
+    pub fn codec_tag(self) -> u32 {
+        // SAFETY: 名称来自静态像素描述表，查询期间始终有效。
+        let id = unsafe { image::av_get_pix_fmt(self.0.name().as_ptr()) };
+        crate::avformat::decoder::avcodec_pix_fmt_to_codec_tag(id)
+    }
+    pub fn same_float_layout(self, other: Self) -> bool {
+        self.float()
+            && other.float()
+            && self.0.count == other.0.count
+            && self.0.planes() == other.0.planes()
+    }
     pub fn rgb(self) -> bool {
         self.0.flags & RGB != 0
     }
     fn gray(self) -> bool {
-        self.0.count == 1
+        self.0.count <= 2
     }
     fn mono(self) -> bool {
         self.0.flags & 4 != 0
@@ -51,7 +73,10 @@ impl Format {
         self.0.flags & 1024 != 0
     }
     fn low_rgb(self) -> bool {
-        self.rgb() && self.0.comp[0].depth == 5
+        self.rgb() && self.0.comp[0].depth < 8
+    }
+    fn float(self) -> bool {
+        self.0.flags & 512 != 0
     }
     fn x2(self) -> bool {
         matches!(self.name(), "x2rgb10le" | "x2bgr10le")
@@ -59,6 +84,8 @@ impl Format {
     fn depth(self) -> i32 {
         if self.low_rgb() {
             8
+        } else if self.float() {
+            16
         } else {
             self.0.comp[0].depth
         }
@@ -91,8 +118,50 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    /// 原始浮点图像仅经过分量复制或字节序变换时，必须按位保留负零及 NaN 载荷。
+    pub fn float_words(fmt: Format, dst: Format, size: Size, raw: &[u8]) -> Result<Vec<u8>> {
+        if !fmt.same_float_layout(dst) || fmt.bytes(size)? != raw.len() {
+            return Err("浮点像素布局不兼容".into());
+        }
+        let mut out = vec![0; raw.len()];
+        let swap = (fmt.0.flags ^ dst.0.flags) & 1 != 0;
+        Self::samples(fmt, size, |_, _, p, _, _| {
+            out[p..p + 4].copy_from_slice(&raw[p..p + 4]);
+            if swap {
+                out[p..p + 4].reverse();
+            }
+        })?;
+        Ok(out)
+    }
+    pub fn remove_grain(mut self, grain: crate::filtergraph::grain::Grain) -> Result<Self> {
+        let fmt = self.fmt;
+        if fmt.0.comp[0].depth != 8 || fmt.0.planes() != fmt.0.count as usize {
+            return Err("removegrain 需要平面 8 位像素".into());
+        }
+        for (i, c) in fmt.0.comp.iter().take(fmt.0.count as usize).enumerate() {
+            let (w, h) = fmt.dims(self.size, i);
+            grain.plane(c.plane as usize, &mut self.planes[i], w, h, w)?;
+        }
+        Ok(self)
+    }
+    pub fn swap_uv(mut self) -> Result<Self> {
+        if self.fmt.rgb() || self.fmt.xyz() || self.fmt.0.planes() < 3 {
+            return Err("swapuv 需要平面 YUV 像素格式".into());
+        }
+        self.planes.swap(1, 2);
+        Ok(self)
+    }
     pub fn can_generate(fmt: Format) -> bool {
-        fmt.0.sx == 0 && fmt.0.sy == 0 && !fmt.gray() && !fmt.xyz()
+        fmt.0.sx == 0
+            && fmt.0.sy == 0
+            && !fmt.gray()
+            && !fmt.xyz()
+            && !fmt.float()
+            && fmt.0.flags & 1 == 0
+            && !matches!(
+                fmt.name(),
+                "0bgr" | "0rgb" | "bgr0" | "rgb0" | "rgb4_byte" | "bgr4_byte" | "rgb8" | "bgr8"
+            )
     }
     pub fn bars(fmt: Format, size: Size) -> Result<Self> {
         fmt.bytes(size)?;
@@ -104,7 +173,10 @@ impl Image {
         let level = 1usize << fmt.depth();
         for (i, plane) in planes.iter_mut().enumerate().take(fmt.0.count as usize) {
             plane.reserve(w * h);
-            let channel = if matches!(fmt.name(), "rgb48le" | "bgr48le") {
+            let channel = if i < 3
+                && (fmt.low_rgb()
+                    || matches!(fmt.name(), "rgb48le" | "bgr48le" | "rgba64le" | "bgra64le"))
+            {
                 2 - i
             } else {
                 i
@@ -135,7 +207,8 @@ impl Image {
             let (w, h) = fmt.dims(size, i);
             let stride = lines[c.plane as usize];
             let wide = c.depth + c.shift > 8;
-            if (w - 1) * c.step as usize + c.offset as usize + usize::from(wide) >= stride
+            let bytes = (c.depth + c.shift + 7) as usize / 8;
+            if (w - 1) * c.step as usize + c.offset as usize + bytes > stride
                 || h * stride > sizes[c.plane as usize]
             {
                 return Err("像素分量越过平面边界".into());
@@ -179,24 +252,44 @@ impl Image {
                 Vec::new()
             }
         });
+        if fmt.low_rgb() && fmt.0.comp[0].step == 1 {
+            for (k, &word) in data.iter().enumerate() {
+                for (i, c) in fmt.0.comp[..3].iter().enumerate() {
+                    planes[i][k] =
+                        (((word >> c.shift) & ((1 << c.depth) - 1)) << (8 - c.depth)) as u16;
+                }
+            }
+            return Ok(Self { fmt, size, planes });
+        }
         if fmt.low_rgb() {
+            let bits = fmt.0.comp[0].depth;
             let green = fmt.0.comp[1].depth;
             let red = if fmt.name().starts_with("rgb") { 0 } else { 2 };
-            // 555 和 565 共用一个字，按字读取也能处理大端描述符的负字节偏移。
+            // 444、555 和 565 共用一个字，按字读取也能处理大端描述符的负字节偏移。
             for (k, &word) in data.as_chunks::<2>().0.iter().enumerate() {
                 let value = if fmt.0.flags & 1 == 0 {
                     u16::from_le_bytes(word)
                 } else {
                     u16::from_be_bytes(word)
                 };
-                planes[red][k] = ((value >> (5 + green)) & 31) << 3;
-                planes[1][k] = ((value >> 5) & ((1 << green) - 1)) << (8 - green);
-                planes[2 - red][k] = (value & 31) << 3;
+                planes[red][k] = ((value >> (bits + green)) & ((1 << bits) - 1)) << (8 - bits);
+                planes[1][k] = ((value >> bits) & ((1 << green) - 1)) << (8 - green);
+                planes[2 - red][k] = (value & ((1 << bits) - 1)) << (8 - bits);
             }
             return Ok(Self { fmt, size, planes });
         }
         let mask = ((1u32 << fmt.depth()) - 1) as u16;
         Self::samples(fmt, size, |i, k, p, s, wide| {
+            if fmt.float() {
+                let bytes = [data[p], data[p + 1], data[p + 2], data[p + 3]];
+                let f = if fmt.0.flags & 1 != 0 {
+                    f32::from_be_bytes(bytes)
+                } else {
+                    f32::from_le_bytes(bytes)
+                };
+                planes[i][k] = (f * 65535.0).round_ties_even() as u16;
+                return;
+            }
             let word = if !wide {
                 data[p] as u16
             } else if fmt.0.flags & 1 != 0 {
@@ -224,7 +317,16 @@ impl Image {
             }
             return Ok(data);
         }
+        if self.fmt.low_rgb() && self.fmt.0.comp[0].step == 1 {
+            for (k, word) in data.iter_mut().enumerate() {
+                for (i, c) in self.fmt.0.comp[..3].iter().enumerate() {
+                    *word |= (self.planes[i][k] as u8 >> (8 - c.depth)) << c.shift;
+                }
+            }
+            return Ok(data);
+        }
         if self.fmt.low_rgb() {
+            let bits = self.fmt.0.comp[0].depth;
             let green = self.fmt.0.comp[1].depth;
             let red = if self.fmt.name().starts_with("rgb") {
                 0
@@ -232,9 +334,9 @@ impl Image {
                 2
             };
             for (k, word) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let value = (self.planes[red][k] >> 3) << (5 + green)
-                    | (self.planes[1][k] >> (8 - green)) << 5
-                    | (self.planes[2 - red][k] >> 3);
+                let value = (self.planes[red][k] >> (8 - bits)) << (bits + green)
+                    | (self.planes[1][k] >> (8 - green)) << bits
+                    | (self.planes[2 - red][k] >> (8 - bits));
                 let data = if self.fmt.0.flags & 1 == 0 {
                     value.to_le_bytes()
                 } else {
@@ -245,6 +347,17 @@ impl Image {
             return Ok(data);
         }
         Self::samples(self.fmt, self.size, |i, k, p, s, wide| {
+            if self.fmt.float() {
+                // 与 output.c 一样先将定点转换结果乘以单精度倒数，再按目标字节序写出。
+                let f = f32::from(self.planes[i][k]) * (1.0 / 65535.0);
+                let bytes = if self.fmt.0.flags & 1 != 0 {
+                    f.to_be_bytes()
+                } else {
+                    f.to_le_bytes()
+                };
+                data[p..p + 4].copy_from_slice(&bytes);
+                return;
+            }
             let word = self.planes[i][k] << s;
             if wide {
                 let [a, b] = if self.fmt.0.flags & 1 != 0 {
@@ -263,7 +376,19 @@ impl Image {
                 data.iter_mut().skip(3).step_by(4).for_each(|v| *v |= 192)
             }
             "v30xle" => data.iter_mut().step_by(4).for_each(|v| *v |= 3),
-            "vuyx" => data.iter_mut().skip(3).step_by(4).for_each(|v| *v = 255),
+            "vuyx" | "rgb0" | "bgr0" => data.iter_mut().skip(3).step_by(4).for_each(|v| *v = 255),
+            "0rgb" | "0bgr" => data.iter_mut().step_by(4).for_each(|v| *v = 255),
+            "xv36le" | "xv36be" | "xv48le" | "xv48be" => {
+                let mask = u16::MAX << self.fmt.0.comp[0].shift;
+                let fill = if self.fmt.0.flags & 1 != 0 {
+                    mask.to_be_bytes()
+                } else {
+                    mask.to_le_bytes()
+                };
+                for pixel in data.as_chunks_mut::<8>().0 {
+                    pixel[6..].copy_from_slice(&fill);
+                }
+            }
             _ => (),
         }
         Ok(data)
@@ -333,6 +458,17 @@ impl Image {
         if src.name() == fmt.name() && self.size == size {
             return Ok(self);
         }
+        if src.0.count == 2 {
+            // 两分量灰度的第 2 个分量是透明度，不能当作色度参与矩阵运算。
+            let mut gray = self;
+            gray.fmt = Format::parse(if src.depth() == 16 {
+                "gray16le"
+            } else {
+                "gray"
+            })?;
+            gray.planes.swap(1, 3);
+            return gray.convert(fmt, size, dither);
+        }
         if src.xyz() && fmt.xyz() && size == self.size {
             // 仅交换字节序时保留原始码值，无需往返色彩空间。
             return Ok(Self { fmt, ..self });
@@ -361,16 +497,6 @@ impl Image {
         }
         if fmt.mono() {
             // 黑白位流使用 libswscale/output.c 的 220 级有序抖动，首位在字节最高位。
-            const D: [[u16; 8]; 8] = [
-                [117, 62, 158, 103, 113, 58, 155, 100],
-                [34, 199, 21, 186, 31, 196, 17, 182],
-                [144, 89, 131, 76, 141, 86, 127, 72],
-                [0, 165, 41, 206, 10, 175, 52, 217],
-                [110, 55, 151, 96, 120, 65, 162, 107],
-                [28, 193, 14, 179, 38, 203, 24, 189],
-                [138, 83, 124, 69, 148, 93, 134, 79],
-                [7, 172, 48, 213, 3, 168, 45, 210],
-            ];
             let yuv = if src.rgb() || src.full() {
                 self.convert(Format::parse("yuv444p14le")?, size, false)?
             } else {
@@ -389,7 +515,7 @@ impl Image {
             planes[0] = luminance
                 .iter()
                 .enumerate()
-                .map(|(k, &v)| u16::from(v + D[k / size.0 % 8][k % size.0 % 8] >= 234))
+                .map(|(k, &v)| u16::from(v + D220[k / size.0 % 8][k % size.0 % 8] >= 234))
                 .collect();
             return Ok(Self { fmt, size, planes });
         }
@@ -401,7 +527,7 @@ impl Image {
                 && (fmt.0.planes() == 1 || src.0.planes() == 1)
                 && !(from == 16 && src.0.planes() == 1 && fmt.x2()));
         if src.rgb() != fmt.rgb() || (src.rgb() && (!direct || self.size != size)) {
-            let alpha = if fmt.0.count == 4 && !self.planes[3].is_empty() {
+            let alpha = if matches!(fmt.0.count, 2 | 4) && !self.planes[3].is_empty() {
                 let a = &self.planes[3];
                 Some(if self.size == size && from == to {
                     if from == 8 && src.rgb() && !fmt.rgb() && src.0.planes() == 1 {
@@ -427,12 +553,30 @@ impl Image {
             };
             let mut out = self.matrix(fmt, size, dither)?;
             if let Some(alpha) = alpha {
-                out.planes[3] = alpha;
+                out.planes[fmt.0.count as usize - 1] = alpha;
             }
             return Ok(out);
         }
         for (i, plane) in planes.iter_mut().enumerate().take(fmt.0.count as usize) {
             let (w, h) = fmt.dims(size, i);
+            if fmt.0.count == 2 && i == 1 {
+                *plane = if self.planes[3].is_empty() {
+                    vec![((1u32 << to) - 1) as u16; w * h]
+                } else {
+                    resample(&self.planes[3], self.size, size, from, to, None, None)?
+                };
+                continue;
+            }
+            if fmt.0.count == 2 && to == 16 {
+                *plane = crate::filtergraph::scale::ya_luma(
+                    &self.planes[0],
+                    self.size,
+                    size,
+                    from,
+                    src.full(),
+                )?;
+                continue;
+            }
             if self.planes[i].is_empty() {
                 *plane = vec![
                     if i == 3 {
@@ -671,7 +815,7 @@ impl Image {
             let half = fmt.0.planes() == 1
                 && size.0.is_multiple_of(2)
                 && (fmt.low_rgb() || yuv.fmt.0.sx != 0 || yuv.fmt.0.sy != 0);
-            let lookup = half && fmt.depth() == 8;
+            let lookup = half && (fmt.depth() == 8 || fmt.x2());
             let mut values = Vec::with_capacity(3);
             for i in 0..3 {
                 if yuv.planes[i].is_empty() {
@@ -704,7 +848,31 @@ impl Image {
                 for k in 0..size.0 * size.1 {
                     let index = if half { k / 2 } else { k };
                     if lookup && i < 3 {
-                        if fmt.low_rgb() {
+                        if fmt.x2() {
+                            plane.push(rgb_table(
+                                values[0][k],
+                                values[1][index],
+                                values[2][index],
+                                i,
+                                full,
+                                10,
+                            ));
+                        } else if fmt.low_rgb() && fmt.0.comp[0].depth < 5 {
+                            let (bias, shift, scale) =
+                                low_rgb_dither(fmt, i, k % size.0, k / size.0);
+                            let val = packed_rgb(
+                                values[0][k] + (bias << 9),
+                                values[1][index],
+                                values[2][index],
+                                i,
+                                full,
+                            );
+                            plane.push(if scale == 1 {
+                                val
+                            } else {
+                                ((val + scale.div_ceil(2)) / scale) << shift
+                            });
+                        } else if fmt.low_rgb() {
                             // 与 output.c 的 2×2 亮度表偏移一致，绿色通道单独处理 6 位精度。
                             let x = k % size.0 % 2;
                             let y = k / size.0 % 2;
@@ -766,6 +934,10 @@ impl Image {
 
 /// 子采样转打包 RGB 的原版查表路径。先量化色差索引，再偏移亮度表。
 fn packed_rgb(y: i32, u: i32, v: i32, component: usize, full: bool) -> u16 {
+    rgb_table(y, u, v, component, full, 8)
+}
+
+fn rgb_table(y: i32, u: i32, v: i32, component: usize, full: bool, bits: i32) -> u16 {
     let (cy, origin, bias) = if full {
         (65536i64, 384, 0)
     } else {
@@ -782,7 +954,62 @@ fn packed_rgb(y: i32, u: i32, v: i32, component: usize, full: bool) -> u16 {
         _ => offset(u, 132201),
     };
     let idx = ((y as i64 + 256) >> 9) + chroma + origin;
-    (((idx * cy + 32768) >> 16) - 384 - bias).clamp(0, 255) as u16
+    (((idx * cy + 32768 - ((384 + bias) << 16)) >> (24 - bits)).clamp(0, (1 << bits) - 1)) as u16
+}
+
+// libswscale/output.c 的有序抖动表和 yuv2rgb.c 量化表偏移。
+const D220: [[u16; 8]; 8] = [
+    [117, 62, 158, 103, 113, 58, 155, 100],
+    [34, 199, 21, 186, 31, 196, 17, 182],
+    [144, 89, 131, 76, 141, 86, 127, 72],
+    [0, 165, 41, 206, 10, 175, 52, 217],
+    [110, 55, 151, 96, 120, 65, 162, 107],
+    [28, 193, 14, 179, 38, 203, 24, 189],
+    [138, 83, 124, 69, 148, 93, 134, 79],
+    [7, 172, 48, 213, 3, 168, 45, 210],
+];
+const D32: [[i32; 8]; 8] = [
+    [17, 9, 23, 15, 16, 8, 22, 14],
+    [5, 29, 3, 27, 4, 28, 2, 26],
+    [21, 13, 19, 11, 20, 12, 18, 10],
+    [0, 24, 6, 30, 1, 25, 7, 31],
+    [16, 8, 22, 14, 17, 9, 23, 15],
+    [4, 28, 2, 26, 5, 29, 3, 27],
+    [20, 12, 18, 10, 21, 13, 19, 11],
+    [1, 25, 7, 31, 0, 24, 6, 30],
+];
+const D73: [[i32; 8]; 8] = [
+    [0, 55, 14, 68, 3, 58, 17, 72],
+    [37, 18, 50, 32, 40, 22, 54, 35],
+    [9, 64, 5, 59, 13, 67, 8, 63],
+    [46, 27, 41, 23, 49, 31, 44, 26],
+    [2, 57, 16, 71, 1, 56, 15, 70],
+    [39, 21, 52, 34, 38, 19, 51, 33],
+    [11, 66, 7, 62, 10, 65, 6, 60],
+    [48, 30, 43, 25, 47, 29, 42, 24],
+];
+
+fn low_rgb_dither(fmt: Format, i: usize, x: usize, y: usize) -> (i32, u32, u16) {
+    let depth = fmt.0.comp[i].depth;
+    let bias = match depth {
+        4 => {
+            let yy = if i == 2 { y ^ 3 } else { y };
+            let xx = if i == 1 { x ^ 1 } else { x };
+            [[8, 4], [2, 14], [10, 6], [0, 12]][yy & 3][xx & 1]
+        }
+        3 => D32[y & 7][x & 7] - 16,
+        2 => D73[y & 7][x & 7] - 37,
+        _ => i32::from(D220[y & 7][x & 7]) - 110,
+    };
+    (
+        bias,
+        (8 - depth) as u32,
+        match depth {
+            3 => 36,
+            2 => 85,
+            _ => 1,
+        },
+    )
 }
 
 fn threshold(x: usize, y: usize, shift: i32) -> u32 {
@@ -973,8 +1200,30 @@ mod tests {
     }
 
     #[test]
+    fn float_layout_preserves_ieee_words() -> Result<()> {
+        let le = Format::parse("gbrpf32le")?;
+        let be = Format::parse("gbrpf32be")?;
+        let words = [0x80000000u32, 0x7fc01234, 0x3f555555];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let swapped = Image::float_words(le, be, (1, 1), &bytes)?;
+        assert_eq!(
+            swapped,
+            words
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(Image::float_words(be, le, (1, 1), &swapped)?, bytes);
+        assert!(Image::float_words(le, be, (1, 1), &bytes[..11]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn reject_invalid_and_oversized_layouts() {
-        for name in ["pal8", "cuda", "gbrpf32le", "xyz12xx", "bad\0fmt"] {
+        for name in ["pal8", "cuda", "gbrpf32xx", "xyz12xx", "bad\0fmt"] {
             assert!(Format::parse(name).is_err());
         }
         let fmt = Format::parse("yuv444p16le").unwrap();

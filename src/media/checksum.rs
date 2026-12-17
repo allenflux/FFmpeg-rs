@@ -5,6 +5,39 @@ use rff_core::{CodecId, Error, MediaType, Packet, Rational, SampleFormat};
 use rff_format::{Muxer, Stream};
 use std::io::Write;
 
+// md5: 是协议层摘要，包含容器头和索引。封装器释放写端后才发布结果。
+#[derive(Clone, Default)]
+pub(super) struct Md5Writer(std::sync::Arc<std::sync::Mutex<md5::Md5>>);
+
+impl Md5Writer {
+    pub(super) fn open(job: &mut Job) -> Option<Self> {
+        let path = job.output.to_str()?.strip_prefix("md5:")?;
+        job.output = if path.is_empty() { "-" } else { path }.into();
+        Some(Self::default())
+    }
+    pub(super) fn finish(self, out: &mut dyn Write) -> Result<()> {
+        use md5::Digest;
+        let inner = std::sync::Arc::into_inner(self.0).ok_or("摘要写入尚未结束")?;
+        let state = inner.into_inner().map_err(|_| "摘要状态异常")?;
+        writeln!(out, "{:x}", state.finalize())?;
+        Ok(())
+    }
+}
+
+impl Write for Md5Writer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        use md5::Digest;
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("摘要状态异常"))?
+            .update(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Kind {
     FrameCrc,
@@ -230,6 +263,9 @@ impl Muxer for Output {
             let codec = match s.codec_id {
                 CodecId::Pcm => match s.sample_format {
                     Some(SampleFormat::F32) => "pcm_f32le",
+                    Some(SampleFormat::U8) => "pcm_u8",
+                    Some(SampleFormat::S24) => "pcm_s24le",
+                    Some(SampleFormat::S32) => "pcm_s32le",
                     _ => "pcm_s16le",
                 },
                 CodecId::Jpeg => "mjpeg",

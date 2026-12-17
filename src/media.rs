@@ -2,6 +2,7 @@
 pub(crate) mod adts;
 mod annexb;
 mod checksum;
+mod coded;
 mod concat;
 mod file_size;
 mod frame_limit;
@@ -9,10 +10,15 @@ mod hls;
 pub(crate) mod inputs;
 mod movie;
 pub(crate) mod mux;
+mod nut;
 pub(crate) mod pixels;
 pub(crate) mod raw;
 mod sine;
+mod staging;
+mod testsrc2;
+use staging::Staging;
 pub(crate) mod webm;
+use crate::avformat::audio_seek::{self, Timing};
 use crate::{audio::Audio, limits, options::Job, video::Video};
 use rff_core::{CodecId, Error, MediaType, Packet};
 use rff_format::{Demuxer, FormatRegistry, Muxer, Stream};
@@ -105,13 +111,14 @@ fn extension(path: &Path) -> String {
 
 pub(crate) fn input(reg: &FormatRegistry, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
     job.access.start(&job.input, job.input_fmt.as_deref())?;
-    input_probed(reg, job, &mut Vec::new())
+    input_probed(reg, job, &mut Vec::new(), &mut Timing::default())
 }
 
 fn input_probed(
     reg: &FormatRegistry,
     job: &Job,
     periods: &mut Vec<Option<rff_core::Rational>>,
+    timing: &mut Timing,
 ) -> Result<(Box<dyn Demuxer>, bool)> {
     if job.input_fmt.as_deref() == Some("concat") {
         return concat::open(reg, job);
@@ -128,16 +135,44 @@ fn input_probed(
     let mut head = [0; 16 * 1024];
     let n = file.read(&mut head)?;
     file.rewind()?;
+    if job.video.as_deref() == Some("copy") {
+        let fmt = job
+            .output_fmt
+            .clone()
+            .unwrap_or_else(|| extension(&job.output));
+        if let Some(format) = coded::elementary::Format::parse(&fmt) {
+            return format.open(file, job, &head[..n]);
+        }
+        if fmt == "vvc" && matches!(job.input_fmt.as_deref(), None | Some("vvc")) {
+            return annexb::vvc(file, job);
+        }
+        if fmt == "rawvideo"
+            && matches!(job.input_fmt.as_deref(), None | Some("ivf"))
+            && head.starts_with(b"DKIF")
+            && &head[8..12] == b"AV01"
+        {
+            return coded::ivf::av1(file, job);
+        }
+    }
     if let Some(codec) = annexb::detect(job.input_fmt.as_deref(), &head[..n]) {
         job.access.format(if codec == CodecId::H264 {
             "h264"
         } else {
             "hevc"
         })?;
-        return annexb::open(file, codec, job.raw.fps);
+        return annexb::open(file, codec, job.raw.fps, job.access.alloc);
     }
     if job.raw.fps.is_some() && job.input_fmt.as_deref() != Some("image2") {
         return Err("输入帧率只适用于裸视频和图片序列".into());
+    }
+    if matches!(job.input_fmt.as_deref(), None | Some("aac"))
+        && let Some(offset) = audio_seek::adts_offset(&head[..n])
+    {
+        job.access.format("aac")?;
+        let (reader, sbr) = crate::probe::AdtsReader::open(file, offset)?;
+        timing.sbr = sbr;
+        timing.format = Some("aac");
+        return Ok((Box::new(reader), false));
     }
     let fmt = job
         .input_fmt
@@ -149,6 +184,15 @@ fn input_probed(
         })
         .ok_or("无法识别输入格式")?;
     job.access.format(fmt)?;
+    if job.input_seek && (job.seek_flags != 0 || job.noaccurate_seek) {
+        let len = file.metadata()?.len();
+        timing.init(fmt, &mut file, &head[..n], len)?;
+    }
+    if fmt == "caf" && n >= 52 && head.starts_with(b"caff") && &head[28..32] == b"opus" {
+        let len = file.metadata()?.len();
+        let (reader, _) = crate::probe::CafReader::open(file, &head[..n], len)?;
+        return Ok((Box::new(reader), false));
+    }
     if matches!(fmt, "webm" | "matroska") {
         *periods = webm::periods(&head[..n]);
     }
@@ -171,75 +215,6 @@ fn input_probed(
     Ok((inputs::framed(fmt, demux), mp4))
 }
 
-// 仅在写完文件尾后发布。旧输出在失败、取消和磁盘写满时保持不变。
-struct Staging(PathBuf);
-impl Staging {
-    fn open(job: &Job) -> Result<(Self, File)> {
-        if job.output.exists() {
-            if !job.overwrite {
-                return Err("输出已存在，覆盖需要 -y".into());
-            }
-            if job
-                .input
-                .canonicalize()
-                .is_ok_and(|p| job.output.canonicalize().ok() == Some(p))
-                || job
-                    .extra_input
-                    .as_ref()
-                    .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|p| job.output.canonicalize().ok() == Some(p))
-            {
-                return Err("输入和输出不能是同一个文件".into());
-            }
-            if !job.output.is_file() {
-                return Err("目标不是普通文件".into());
-            }
-        }
-        let dir = job.output.parent().ok_or("输出路径无效")?;
-        for i in 0..128 {
-            let path = dir.join(format!(".ffmpeg-rs-{}-{i}.part", std::process::id()));
-            match File::create_new(&path) {
-                Ok(file) => return Ok((Self(path), file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err("无法分配临时文件".into())
-    }
-    fn publish(self, job: &Job) -> Result<()> {
-        if job.overwrite {
-            fs::rename(&self.0, &job.output)?;
-        } else {
-            #[cfg(target_os = "linux")]
-            {
-                use rustix::fs::{CWD, RenameFlags, renameat_with};
-                // 优先使用原子无覆盖重命名；不支持 renameat2 的文件系统再尝试硬链接。
-                if let Err(err) =
-                    renameat_with(CWD, &self.0, CWD, &job.output, RenameFlags::NOREPLACE)
-                {
-                    if !matches!(
-                        err,
-                        rustix::io::Errno::NOSYS
-                            | rustix::io::Errno::INVAL
-                            | rustix::io::Errno::OPNOTSUPP
-                    ) {
-                        return Err(io::Error::from(err).into());
-                    }
-                    fs::hard_link(&self.0, &job.output)?;
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            fs::hard_link(&self.0, &job.output)?;
-        }
-        Ok(())
-    }
-}
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 enum Mode {
     Copy {
         begin: i64,
@@ -258,11 +233,13 @@ struct Channel {
     mode: Mode,
     written: usize,
     copy_done: bool,
+    audio_shift: i64,
     video_limit: Option<u64>,
     audio_limit: Option<u64>,
     edit: Option<movie::Edit>,
     window: frame_limit::Window,
     superframes: Option<crate::video::vp9::Superframes>,
+    annex: Option<Box<coded::AnnexB>>,
 }
 
 impl Channel {
@@ -272,7 +249,9 @@ impl Channel {
         index: usize,
         fmt: &str,
         demux: &mut dyn Demuxer,
+        timing: &Timing,
     ) -> Result<Self> {
+        let mut audio_shift = 0;
         let video = stream.media_type == MediaType::Video;
         let subtitle = stream.media_type == MediaType::Subtitle;
         let name = if subtitle {
@@ -298,6 +277,11 @@ impl Channel {
             job.audio.as_deref().unwrap_or(match fmt {
                 "null" | "avi" | "wav" | "s16le" => "pcm_s16le",
                 "f32le" => "pcm_f32le",
+                "u8" => "pcm_u8",
+                "alaw" => "pcm_alaw",
+                "mulaw" => "pcm_mulaw",
+                "s24le" => "pcm_s24le",
+                "s32le" => "pcm_s32le",
                 f if checksum::Kind::parse(f).is_some() => "pcm_s16le",
                 "mp3" => "mp3",
                 "flac" => "flac",
@@ -311,9 +295,20 @@ impl Channel {
             {
                 return Err("输入 trim 当前只用于单路 VP9 解码".into());
             }
-            if let Some(spec) = job.video_bsf.as_deref() {
+            if name == "copy" && coded::handles(fmt, stream) {
+                // IVF 默认把隐藏帧收进下一个可见的超级帧；其他格式在写包时处理。
+                if fmt == "ivf" {
+                    let spec = match job.video_bsf.as_deref() {
+                        None | Some("vp9_metadata") => "vp9_superframe",
+                        Some(s) => s,
+                    };
+                    Some(crate::video::vp9::Superframes::new(spec)?)
+                } else {
+                    None
+                }
+            } else if let Some(spec) = job.video_bsf.as_deref() {
                 if stream.codec_id != CodecId::Vp9 || name != "copy" {
-                    return Err("VP9 超级帧位流滤镜要求复制 VP9 流".into());
+                    return Err("视频位流滤镜与编码或封装不匹配".into());
                 }
                 Some(crate::video::vp9::Superframes::new(spec)?)
             } else {
@@ -327,7 +322,7 @@ impl Channel {
             return Err("轨道时间基无效".into());
         }
         let (mode, output) = if name == "copy" {
-            if stream.codec_string.as_deref() == Some("Annex B") {
+            if stream.codec_string.as_deref() == Some("Annex B") && !coded::handles(fmt, stream) {
                 return Err("裸 H.264/HEVC 缺少可供流复制的显示时间戳，请先解码".into());
             }
             if (video && (!job.video_filter.is_empty() || job.fps.is_some()))
@@ -378,6 +373,9 @@ impl Channel {
                 output,
             )
         } else if video {
+            if job.input_seek && job.noaccurate_seek {
+                return Err("尚不支持视频的非精确定位".into());
+            }
             let codec = match name {
                 "h264" | "libx264" | "avc" | "h264_nvenc" => CodecId::H264,
                 "hevc_nvenc" => CodecId::Hevc,
@@ -400,6 +398,9 @@ impl Channel {
             (Mode::Video(Box::new(v)), o)
         } else {
             let mut opts = job.aopts.clone();
+            if job.quiet {
+                opts.set("quiet", "1");
+            }
             if job.no_auto_convert {
                 opts.set("noauto", "1");
             }
@@ -409,28 +410,33 @@ impl Channel {
                 "opus" | "libopus" => CodecId::Opus,
                 "vorbis" | "libvorbis" => CodecId::Vorbis,
                 "mp3" | "libmp3lame" => CodecId::Mp3,
-                "pcm_s16le" | "pcm_f32le" => {
+                "pcm_alaw" => CodecId::PcmAlaw,
+                "pcm_mulaw" => CodecId::PcmMulaw,
+                "pcm_s16le" | "pcm_f32le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8" => {
                     opts.set(
                         "sample_fmt",
-                        if name == "pcm_s16le" { "s16" } else { "flt" },
+                        match name {
+                            "pcm_f32le" => "flt",
+                            "pcm_u8" => "u8",
+                            "pcm_s24le" => "s24",
+                            "pcm_s32le" => "s32",
+                            _ => "s16",
+                        },
                     );
                     CodecId::Pcm
                 }
                 _ => return Err(format!("不支持音频编码器 {name}").into()),
             };
-            let (mut a, mut o) = Audio::new(
-                stream,
-                index,
-                codec,
-                &opts,
-                job.rate,
-                job.channels,
-                if stream.codec_id == CodecId::Mp3 && extension(&job.input) == "mp3" {
-                    crate::audio::mp3_window(&job.input, (job.start, job.end))
-                } else {
-                    (job.start, job.end)
-                },
-            )?;
+            let mut window = if stream.codec_id == CodecId::Mp3 && extension(&job.input) == "mp3" {
+                crate::audio::mp3_window(&job.input, (job.start, job.end))
+            } else {
+                (job.start, job.end)
+            };
+            let shift = timing.adjust(job, stream, &mut window)?;
+            let (mut a, mut o) =
+                Audio::new(stream, index, codec, &opts, job.rate, job.channels, window)?;
+            audio_shift =
+                (shift as f64 / stream.sample_rate as f64 / o.time_base.as_f64()).round() as i64;
             if stream.codec_id != CodecId::Mp3 && opts.get("af").is_none() {
                 a.trim_after_resample(stream.sample_rate, job.input_seek);
             }
@@ -441,7 +447,15 @@ impl Channel {
         };
         Ok(Self {
             source: stream.index,
+            audio_shift,
             superframes,
+            annex: if name == "copy" && video {
+                coded::Syntax::from_format(fmt)
+                    .map(|syntax| coded::AnnexB::new(syntax, job, stream).map(Box::new))
+                    .transpose()?
+            } else {
+                None
+            },
             output,
             mode,
             written: 0,
@@ -495,7 +509,12 @@ impl Channel {
                 if *first && output_start.is_some_and(|start| p.dts.unwrap_or(t) < start) {
                     return Ok(());
                 }
-                if *video && *first && (*shift > 0 || output_start.is_some()) && !p.flags.keyframe {
+                if *video
+                    && *first
+                    && (*shift > 0 || output_start.is_some())
+                    && !p.flags.keyframe
+                    && !coded::ivf::key(&self.output, &p.data)
+                {
                     return Ok(());
                 }
                 *first = false;
@@ -503,6 +522,11 @@ impl Channel {
                 p.pts = p.pts.map(|n| n.saturating_sub(*shift));
                 p.dts = p.dts.map(|n| n.saturating_sub(*shift));
                 p.stream_index = self.output.index;
+                if let Some(filter) = &mut self.annex
+                    && !filter.process(&mut p)?
+                {
+                    return Ok(());
+                }
                 if let Some(filter) = &mut self.superframes {
                     filter.process(p)?
                 } else {
@@ -530,6 +554,10 @@ impl Channel {
     fn write(&mut self, mut packet: Packet, mux: &mut file_size::Output) -> Result<()> {
         if mux.full() || self.audio_limit.is_some_and(|n| self.written as u64 >= n) {
             return Ok(());
+        }
+        if self.audio_shift != 0 {
+            packet.pts = packet.pts.map(|v| v.saturating_add(self.audio_shift));
+            packet.dts = packet.dts.map(|v| v.saturating_add(self.audio_shift));
         }
         if let Some(edit) = &mut self.edit {
             edit.observe(&mut packet)
@@ -571,8 +599,9 @@ fn adts_header(s: &Stream, size: usize) -> rff_core::Result<[u8; 7]> {
 struct Elementary {
     writer: Box<dyn Write + Send>,
     adts: bool,
-    wave: Option<bool>,
-    float: bool,
+    wave: Option<(bool, bool)>,
+    codec: CodecId,
+    pcm: rff_core::SampleFormat,
     stream: Option<Stream>,
 }
 impl Muxer for Elementary {
@@ -580,16 +609,13 @@ impl Muxer for Elementary {
         match streams {
             [s] if (self.adts && s.codec_id == CodecId::Aac)
                 || (!self.adts
-                    && s.codec_id == CodecId::Pcm
-                    && s.sample_format
-                        == Some(if self.float {
-                            rff_core::SampleFormat::F32
-                        } else {
-                            rff_core::SampleFormat::S16
-                        })) =>
+                    && s.codec_id == self.codec
+                    && (self.wave.is_some()
+                        || s.codec_id != CodecId::Pcm
+                        || s.sample_format == Some(self.pcm))) =>
             {
-                if let Some(exact) = self.wave {
-                    mux::wave_header(&mut self.writer, s, exact)?;
+                if let Some((exact, seekable)) = self.wave {
+                    mux::wave_header(&mut self.writer, s, exact, seekable)?;
                 }
                 self.stream = Some(s.clone());
                 Ok(())
@@ -650,6 +676,7 @@ fn seek_input(
 }
 
 fn execute(mut job: Job) -> Result<()> {
+    let md5 = checksum::Md5Writer::open(&mut job);
     job.access.start(&job.input, job.input_fmt.as_deref())?;
     if job.input_fmt.is_none() && job.raw.pgmyuv {
         job.access.format("image2")?;
@@ -667,8 +694,23 @@ fn execute(mut job: Job) -> Result<()> {
             _ => return Err("不支持的图片格式".into()),
         },
         "null" => "null",
+        "nut" => "nut",
+        f if coded::elementary::Format::parse(f).is_some()
+            && job.video.as_deref() == Some("copy") =>
+        {
+            f
+        }
+        "h264" | "264" => "h264",
+        "hevc" | "h265" | "265" => "hevc",
+        "vvc" | "h266" | "266" => "vvc",
+        "rawvideo" if job.video.as_deref() == Some("copy") => "rawvideo",
         f if checksum::Kind::parse(f).is_some() => f,
         "s16le" => "s16le",
+        "u8" => "u8",
+        "alaw" => "alaw",
+        "mulaw" => "mulaw",
+        "s24le" => "s24le",
+        "s32le" => "s32le",
         "f32le" => "f32le",
         "ipod" | "m4a" => "mp4",
         s => {
@@ -690,7 +732,21 @@ fn execute(mut job: Job) -> Result<()> {
     }
     if matches!(
         fmt,
-        "jpeg" | "png" | "webp" | "gif" | "avif" | "ivf" | "mjpeg" | "yuv4mpegpipe" | "rawvideo"
+        "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "ivf"
+            | "mjpeg"
+            | "yuv4mpegpipe"
+            | "rawvideo"
+            | "h264"
+            | "hevc"
+            | "vvc"
+            | "apv"
+            | "lcevc"
+            | "mpeg2video"
     ) {
         job.no_audio = true;
         if matches!(fmt, "jpeg" | "png" | "webp" | "avif") && job.max_frames.is_none() {
@@ -699,11 +755,25 @@ fn execute(mut job: Job) -> Result<()> {
     }
     let audio_only = matches!(
         fmt,
-        "wav" | "mp3" | "adts" | "s16le" | "f32le" | "flac" | "aiff" | "caf" | "ogg"
+        "wav"
+            | "mp3"
+            | "adts"
+            | "s16le"
+            | "s24le"
+            | "s32le"
+            | "f32le"
+            | "u8"
+            | "alaw"
+            | "mulaw"
+            | "flac"
+            | "aiff"
+            | "caf"
+            | "ogg"
     ) || matches!(ext.as_str(), "m4a" | "mka");
     let mut periods = vec![];
+    let mut timing = Timing::default();
     let (mut demux, mut mp4) = if pixels::accepts(&job, fmt) {
-        pixels::open(&mut job)?
+        pixels::open(&mut job, fmt)?
     } else if job.raw.pgmyuv
         || (job.raw.layout.is_some() && job.raw.format.is_none())
         || job.pixel_opts
@@ -712,7 +782,7 @@ fn execute(mut job: Job) -> Result<()> {
     } else if job.input_fmt.as_deref() == Some("lavfi") {
         sine::open(&mut job)?
     } else {
-        input_probed(&reg, &job, &mut periods)?
+        input_probed(&reg, &job, &mut periods, &mut timing)?
     };
     let mut streams = demux.read_header()?;
     job.access.header(&streams)?;
@@ -794,6 +864,7 @@ fn execute(mut job: Job) -> Result<()> {
             channels.len(),
             fmt,
             &mut *demux,
+            &timing,
         )?);
     }
     if channels.is_empty() {
@@ -861,6 +932,15 @@ fn execute(mut job: Job) -> Result<()> {
         .map(|s| !channels.iter().any(|c| c.source == s.index))
         .collect::<Vec<_>>();
     demux.set_discard(&discard);
+    if fmt == "h264"
+        && job.video.as_deref() == Some("copy")
+        && channels
+            .iter()
+            .any(|c| c.output.extradata.first() == Some(&1))
+        && !demux.set_raw_samples(true)
+    {
+        return Err("无法取得原始 AVC 样本".into());
+    }
     let mut cursor = if mp4 && job.input_seek && job.start > 0.0 {
         seek_input(&job, &mut *demux, &streams, &channels)?
     } else {
@@ -883,6 +963,9 @@ fn execute(mut job: Job) -> Result<()> {
     let pipe = job.output == Path::new("-") || job.output == Path::new("pipe:1");
     let label = job.output.to_str().unwrap_or_default();
     let network = rff_io::is_udp(label) || rff_io::is_rtmp(label);
+    if md5.is_some() && (network || matches!(fmt, "null" | "hls" | "dash")) {
+        return Err("md5 协议需要单个本地文件或标准输出".into());
+    }
     if network
         && (!crate::source::network_enabled()
             || !matches!(
@@ -918,18 +1001,69 @@ fn execute(mut job: Job) -> Result<()> {
         None
     };
     let meter = file_size::Meter::new(&job, fmt);
+    let sink = || -> Result<rff_format::Output> {
+        Ok(match (&md5, &staging) {
+            (Some(hash), _) => meter.sink(hash.clone()),
+            (_, Some((_, file))) => meter.sink(file.try_clone()?),
+            _ => meter.sink(io::stdout()),
+        })
+    };
     // -fs 计入 WAV 的 LIST/INFO、扩展格式等头部字节，使用与管道相同的布局。
     let wave_file = fmt == "wav"
-        && job.file_size.is_some()
+        && md5.is_none()
+        && !pipe
         && channels.len() == 1
-        && channels[0].output.sample_format == Some(rff_core::SampleFormat::S16);
-    let mut mux: Box<dyn Muxer> = if fmt == "null" {
-        Box::new(mux::Null)
-    } else if let Some(kind) = checksum::Kind::parse(fmt) {
-        let writer: Box<dyn Write + Send> = match &staging {
-            Some((_, f)) => meter.sink(f.try_clone()?),
-            None => meter.sink(io::stdout()),
+        && matches!(
+            channels[0].output.codec_id,
+            CodecId::Pcm | CodecId::PcmAlaw | CodecId::PcmMulaw
+        )
+        && (job.file_size.is_some()
+            || channels[0].output.sample_format != Some(rff_core::SampleFormat::S16));
+    let opus_copy = fmt == "ogg"
+        && channels.len() == 1
+        && channels[0].output.codec_id == CodecId::Opus
+        && job.audio.as_deref() == Some("copy");
+    if !opus_copy && (job.page_duration.is_some() || job.serial_offset.is_some()) {
+        return Err("当前 Ogg 分页选项仅支持单路 Opus 流复制".into());
+    }
+    let mut mux: Box<dyn Muxer> = if opus_copy {
+        let writer = if network {
+            meter.sink(rff_io::create(label)?)
+        } else {
+            sink()?
         };
+        Box::new(crate::avformat::ogg::Writer::new(writer, &job, &metadata))
+    } else if fmt == "null" {
+        Box::new(mux::Null)
+    } else if let Some(format) = coded::elementary::Format::parse(fmt) {
+        Box::new(coded::elementary::Writer::new(
+            sink()?,
+            format,
+            job.video_bsf.as_deref(),
+        )?)
+    } else if let Some(syntax) = coded::Syntax::from_format(fmt) {
+        Box::new(coded::Raw(sink()?, syntax))
+    } else if fmt == "rawvideo"
+        && job.video.as_deref() == Some("copy")
+        && channels.iter().any(|c| coded::handles(fmt, &c.output))
+    {
+        Box::new(coded::ivf::Av1::new(sink()?, job.video_bsf.as_deref())?)
+    } else if fmt == "ivf"
+        && job.video.as_deref() == Some("copy")
+        && channels.iter().any(|c| coded::handles(fmt, &c.output))
+    {
+        let destination = match (&staging, &md5) {
+            (Some((_, f)), None) => coded::ivf::Destination::File(meter.file(f)?),
+            _ => coded::ivf::Destination::Stream(sink()?),
+        };
+        Box::new(coded::ivf::Vp9::new(
+            destination,
+            job.video_bsf.as_deref() == Some("vp9_metadata"),
+        ))
+    } else if fmt == "nut" {
+        Box::new(nut::RawVideo::new(sink()?, &job)?)
+    } else if let Some(kind) = checksum::Kind::parse(fmt) {
+        let writer = sink()?;
         Box::new(checksum::Output::new(
             writer, fmt, kind, &job, &streams, &channels, &periods,
         )?)
@@ -941,19 +1075,43 @@ fn execute(mut job: Job) -> Result<()> {
         }
     } else if network {
         reg.open_muxer(fmt, meter.sink(rff_io::create(label)?))?
-    } else if matches!(fmt, "adts" | "s16le" | "f32le") || (fmt == "wav" && pipe) || wave_file {
-        let writer: Box<dyn Write + Send> = match &staging {
-            Some((_, f)) => meter.sink(f.try_clone()?),
-            None => meter.sink(io::stdout()),
-        };
+    } else if matches!(
+        fmt,
+        "adts" | "s16le" | "s24le" | "s32le" | "f32le" | "u8" | "alaw" | "mulaw"
+    ) || (fmt == "wav" && (pipe || md5.is_some()))
+        || wave_file
+    {
+        let writer = sink()?;
         Box::new(Elementary {
             writer,
             adts: fmt == "adts",
-            wave: (fmt == "wav").then_some(job.bitexact),
-            float: fmt == "f32le",
+            wave: (fmt == "wav").then_some((job.bitexact, wave_file)),
+            codec: match fmt {
+                "alaw" => CodecId::PcmAlaw,
+                "mulaw" => CodecId::PcmMulaw,
+                "wav"
+                    if channels.len() == 1
+                        && matches!(
+                            channels[0].output.codec_id,
+                            CodecId::PcmAlaw | CodecId::PcmMulaw
+                        ) =>
+                {
+                    channels[0].output.codec_id
+                }
+                _ => CodecId::Pcm,
+            },
+            pcm: match fmt {
+                "u8" => rff_core::SampleFormat::U8,
+                "s24le" => rff_core::SampleFormat::S24,
+                "s32le" => rff_core::SampleFormat::S32,
+                "f32le" => rff_core::SampleFormat::F32,
+                _ => rff_core::SampleFormat::S16,
+            },
             stream: None,
         })
-    } else if let Some((_, file)) = &staging {
+    } else if let Some((_, file)) = &staging
+        && md5.is_none()
+    {
         reg.open_muxer_seekable(fmt, meter.file(file)?)?
     } else {
         if !matches!(
@@ -971,7 +1129,7 @@ fn execute(mut job: Job) -> Result<()> {
         ) {
             return Err("该封装需要可寻址的输出文件".into());
         }
-        reg.open_muxer(fmt, meter.sink(io::stdout()))?
+        reg.open_muxer(fmt, sink()?)?
     };
     let movie_scale = movie::timescale(channels.iter().map(|c| c.output.time_base));
     if matches!(fmt, "mp4" | "mov") && !mux.set_option("movie_timescale", &movie_scale.to_string())
@@ -1011,7 +1169,13 @@ fn execute(mut job: Job) -> Result<()> {
             .collect::<Vec<_>>(),
     )?;
     let mut sync = frame_limit::Limits::new(&job, &channels);
-    let mut mux = meter.start(mux, &job, fmt, &channels, staging.is_some());
+    let mut mux = meter.start(
+        mux,
+        &job,
+        fmt,
+        &channels,
+        staging.is_some() && md5.is_none(),
+    );
     let mut last_report = std::time::Instant::now();
     let mut elapsed = 0.;
     while !mux.full() {
@@ -1092,12 +1256,24 @@ fn execute(mut job: Job) -> Result<()> {
         let raw_empty = fmt == "rawvideo"
             && job.input_fmt.as_deref() == Some("rawvideo")
             && streams[ch.source].nb_frames == Some(0);
-        if ch.written == 0 && !raw_empty && !full {
+        let empty_copy = matches!(ch.mode, Mode::Copy { video: true, .. })
+            && coded::handles(fmt, &ch.output)
+            && (job.video_bsf.is_some() || job.output_seek || job.input_seek);
+        let signal_empty = job.input_fmt.as_deref() == Some("lavfi")
+            && streams[ch.source].nb_frames == Some(0)
+            && checksum::Kind::parse(fmt).is_some();
+        if ch.written == 0 && !raw_empty && !full && !empty_copy && !signal_empty {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }
     }
     mux.write_trailer()?;
     drop(mux);
+    if let Some(hash) = md5 {
+        match &staging {
+            Some((_, file)) => hash.finish(&mut &*file)?,
+            None => hash.finish(&mut io::stdout())?,
+        }
+    }
     if let Some((temp, file)) = staging {
         if let Some(directory) = &segments {
             if fmt == "dash" {
@@ -1120,9 +1296,7 @@ fn execute(mut job: Job) -> Result<()> {
         if wave_file {
             mux::finish_wave(&file, &channels[0].output, job.bitexact)?;
         }
-        file.sync_all()?;
-        drop(file);
-        temp.publish(&job)?;
+        temp.publish(&job, file)?;
         if let Some(directory) = &mut segments {
             directory.commit()
         }
@@ -1192,7 +1366,13 @@ pub fn run_cli(args: &[OsString]) -> std::result::Result<(), (i32, String)> {
             err.0
         } else if strict && matches!(e.downcast_ref::<Error>(), Some(Error::InvalidData(_))) {
             -1094995529
-        } else if let Some(err) = e.downcast_ref::<io::Error>() {
+        } else if let Some(err) =
+            e.downcast_ref::<io::Error>()
+                .or_else(|| match e.downcast_ref::<Error>() {
+                    Some(Error::Io(io)) => Some(io),
+                    _ => None,
+                })
+        {
             match err.kind() {
                 io::ErrorKind::OutOfMemory => -12,
                 io::ErrorKind::InvalidInput => -22,
@@ -1241,7 +1421,7 @@ pub(crate) fn listing(option: &str) -> bool {
             }
             if option != "-muxers" {
                 println!(
-                    " D  concat          Virtual concatenation script\n D  lavfi           Audio filter input (sine)\n D  s24le           PCM signed 24-bit little-endian\n D  s32le           PCM signed 32-bit little-endian\n D  f64le           PCM floating-point 64-bit little-endian\n D  u8              PCM unsigned 8-bit"
+                    " D  concat          Virtual concatenation script\n D  lavfi           Audio filter input (sine)\n D  f64le           PCM floating-point 64-bit little-endian"
                 )
             }
             let flags = match option {
@@ -1250,11 +1430,11 @@ pub(crate) fn listing(option: &str) -> bool {
                 _ => "DE",
             };
             println!(
-                " {flags} rawvideo        Raw video\n {flags} s16le           PCM signed 16-bit little-endian\n {flags} f32le           PCM floating-point 32-bit little-endian"
+                " {flags} rawvideo        Raw video\n {flags} u8              PCM unsigned 8-bit\n {flags} s16le           PCM signed 16-bit little-endian\n {flags} s24le           PCM signed 24-bit little-endian\n {flags} s32le           PCM signed 32-bit little-endian\n {flags} f32le           PCM floating-point 32-bit little-endian"
             );
             if option != "-demuxers" {
                 println!(
-                    "  E adts            ADTS AAC\n  E null            Discard output\n  E framecrc        Per-packet checksums\n  E framemd5        Per-packet MD5\n  E framehash       Per-packet hashes\n  E streamhash      Per-stream hashes\n  E hash            Whole-stream hash\n  E md5             MD5 checksum\n  E crc             Adler-32 checksum"
+                    "  E alaw            PCM A-law\n  E mulaw           PCM mu-law\n  E adts            ADTS AAC\n  E null            Discard output\n  E framecrc        Per-packet checksums\n  E framemd5        Per-packet MD5\n  E framehash       Per-packet hashes\n  E streamhash      Per-stream hashes\n  E hash            Whole-stream hash\n  E md5             MD5 checksum\n  E crc             Adler-32 checksum"
                 )
             }
         }

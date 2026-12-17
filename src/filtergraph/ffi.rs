@@ -216,6 +216,37 @@ static FILTERS: &[Filter] = &[
     Filter {
         inputs: AUDIO.as_ptr(),
         outputs: AUDIO.as_ptr(),
+        ..filter!("aemphasis", "Audio emphasis.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("agate", "Audio gate.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("tremolo", "Apply tremolo effect.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("stereotools", "Apply various stereo tools.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "hdcd",
+            "Apply High Definition Compatible Digital decoding.",
+            1,
+            1,
+            0
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
         ..filter!("anull", "Pass audio unchanged.", 1, 1, 8)
     },
     Filter {
@@ -295,6 +326,7 @@ static FILTERS: &[Filter] = &[
     ),
     filter!("drawbox", "Draw a colored box on the input.", 1, 1, 0),
     filter!("boxblur", "Blur the input.", 1, 1, 0),
+    filter!("removegrain", "Remove grain.", 1, 1, 0),
     filter!("hstack", "Stack video inputs horizontally.", 0, 1, 1),
     filter!("vstack", "Stack video inputs vertically.", 0, 1, 1),
     filter!("crop", "Crop the input video.", 1, 1, 0),
@@ -673,8 +705,9 @@ unsafe fn init(p: *mut Context, args: &str) -> Fallible<()> {
         }
         "volume" => c.gain = frames::audio::gain(args)?,
         "afade" | "asetrate" | "aselect" | "apad" | "pan" | "crystalizer" | "extrastereo"
-        | "dcshift" | "earwax" | "adelay" | "aecho" | "atrim" | "asetpts" | "asetnsamples"
-        | "asettb" | "aresample" | "aformat" => frames::audio::validate(kind, args)?,
+        | "dcshift" | "earwax" | "adelay" | "aecho" | "aemphasis" | "agate" | "tremolo"
+        | "stereotools" | "hdcd" | "atrim" | "asetpts" | "asetnsamples" | "asettb"
+        | "aresample" | "aformat" => frames::audio::validate(kind, args)?,
         "buffer" => {
             c.params.parse(args)?;
             c.params.validate()?;

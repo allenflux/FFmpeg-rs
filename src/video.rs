@@ -90,7 +90,6 @@ fn open_decoder(
     avc: Option<avc::Avc>,
     raw: bool,
 ) -> Result<Box<dyn Decoder>> {
-    check_size((input.width, input.height))?;
     let h264 = input.codec_id == CodecId::H264;
     let hevc = input.codec_id == CodecId::Hevc;
     if let Some(decoder) = avc
@@ -98,6 +97,7 @@ fn open_decoder(
     {
         return Ok(Box::new(decoder.output_8bit(!raw)));
     }
+    check_size((input.width, input.height))?;
     if h264
         && input.codec_string.as_deref() == Some("Annex B")
         && matches!(job.hwaccel.as_deref(), None | Some("none"))
@@ -182,7 +182,25 @@ impl Video {
         job: &Job,
         raw: bool,
     ) -> Result<(Self, Stream)> {
-        let avc = avc::Avc::container(input, job.xerror)?;
+        let nvenc = matches!(job.video.as_deref(), Some("h264_nvenc" | "hevc_nvenc"));
+        let software = !nvenc
+            && codec == CodecId::H264
+            && (job.vopts.get("x264-params").is_some()
+                || job.vopts.get("tune").is_some()
+                || (job.vopts.get("b").is_some()
+                    && input.color_range != rff_core::ColorRange::Full));
+        let direct = software
+            && input.codec_id == CodecId::H264
+            && job.xerror
+            && matches!(job.hwaccel.as_deref(), None | Some("auto" | "none"))
+            && job.complex.is_none()
+            && job.video_filter.is_empty()
+            && job.sws_flags.is_none()
+            && job.fps.is_none();
+        let encoder_bytes = direct
+            .then(|| crate::avc_encoder::working_set(job, input))
+            .transpose()?;
+        let avc = avc::Avc::transcode(input, job.xerror, encoder_bytes)?;
         let internal =
             avc.is_some() && matches!(job.hwaccel.as_deref(), None | Some("auto" | "none"));
         let source_format = avc
@@ -201,7 +219,7 @@ impl Video {
         register(&mut registry);
         let decoder = open_decoder(input, job, &registry, avc, raw_planes.is_some())?;
         let device = job.hw_device.as_deref().unwrap_or("0").parse::<u16>()? as i32;
-        let mut encoder = if matches!(job.video.as_deref(), Some("h264_nvenc" | "hevc_nvenc")) {
+        let mut encoder = if nvenc {
             let fps = job
                 .fps
                 .map(|(a, b)| (a as u32, b as u32))
@@ -213,12 +231,7 @@ impl Video {
                 })
                 .unwrap_or((30, 1));
             crate::gpu::encoder(codec, device, &job.vopts, fps)?
-        } else if codec == CodecId::H264
-            && (job.vopts.get("x264-params").is_some()
-                || job.vopts.get("tune").is_some()
-                || (job.vopts.get("b").is_some()
-                    && input.color_range != rff_core::ColorRange::Full))
-        {
+        } else if software {
             crate::avc_encoder::open(job, input)?
         } else {
             registry.find_encoder(codec)?
@@ -260,6 +273,14 @@ impl Video {
             let (dual, filters) = dual::Dual::open(input, graph, job, &registry, codec, internal)?;
             let (tb, aspect) = (dual.output_tb, dual.aspect);
             (Some(Box::new(dual)), filters, tb, aspect)
+        } else if direct && internal && source_format == PixelFormat::Yuv420p {
+            // 解码器逐包复查 SPS。无需额外的缩放或格式转换缓冲。
+            (
+                None,
+                Pipeline::passthrough((input.width, input.height)),
+                input.time_base,
+                input.pixel_aspect,
+            )
         } else {
             let filters = Pipeline::compile(
                 graph,

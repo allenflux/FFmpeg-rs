@@ -29,6 +29,8 @@ pub(crate) struct Job {
     pub raw: RawInput,
     pub output_fmt: Option<String>,
     pub bitexact: bool,
+    pub page_duration: Option<i64>,
+    pub serial_offset: Option<u32>,
     pub pixel_opts: bool,
     copy_ts: bool,
     pub hash: Option<String>,
@@ -54,6 +56,8 @@ pub(crate) struct Job {
     pub fps: Option<(i32, i32)>,
     pub start: f64,
     pub input_seek: bool,
+    pub seek_flags: i32,
+    pub noaccurate_seek: bool,
     // 显式输出侧 -ss 0 也要排除负 DTS 的预卷包，与未指定 -ss 不同。
     pub output_seek: bool,
     pub end: Option<f64>,
@@ -150,6 +154,8 @@ impl Job {
                     no_auto_convert: job.no_auto_convert,
                     overwrite: job.overwrite,
                     input_seek: job.input_seek,
+                    seek_flags: job.seek_flags,
+                    noaccurate_seek: job.noaccurate_seek,
                     hwaccel: job.hwaccel.clone(),
                     hw_device: job.hw_device.clone(),
                     start: if job.input_seek { job.start } else { 0. },
@@ -168,11 +174,14 @@ impl Job {
             let mut value = || next()?.to_str().ok_or_else(|| format!("无效的 {key} 参数"));
             match key {
                 "-i" if job.input.as_os_str().is_empty() => {
+                    // -bitexact 属于紧随其后的文件，输入端设置不应隐藏输出的软件标识。
+                    job.bitexact = false;
                     job.input = next()?.into();
                     job.access = std::mem::take(&mut pending);
                     has_pending = false;
                 }
                 "-i" if job.extra_input.is_none() => {
+                    job.bitexact = false;
                     job.extra_input = Some(next()?.into());
                     job.second_access = std::mem::take(&mut pending);
                     has_pending = false;
@@ -281,6 +290,12 @@ impl Job {
                 }
                 "-f" if job.input.as_os_str().is_empty() => job.input_fmt = Some(value()?.into()),
                 "-f" => job.output_fmt = Some(value()?.into()),
+                "-seek_flags" if job.input.as_os_str().is_empty() => {
+                    job.seek_flags = crate::avformat::audio_seek::parse(value()?, job.seek_flags)?;
+                }
+                "-noaccurate_seek" | "-accurate_seek" if job.input.as_os_str().is_empty() => {
+                    job.noaccurate_seek = key == "-noaccurate_seek";
+                }
                 "-ss" => {
                     job.input_seek = job.input.as_os_str().is_empty();
                     job.output_seek = !job.input_seek;
@@ -376,8 +391,19 @@ impl Job {
                     if job.complex.is_some() {
                         return Err("-vf 与 -filter_complex 不能同时使用".into());
                     }
+                    let filters = value()?;
+                    if job.input_fmt.as_deref() == Some("lavfi")
+                        && matches!(
+                            job.input.to_string_lossy().split(['=', ',']).next(),
+                            Some("testsrc2" | "nullsrc")
+                        )
+                    {
+                        // 合成源可以先选帧再绘制，保留 fps 的起点、舍入和尾帧选项。
+                        job.video_filter = filters.to_owned();
+                        continue;
+                    }
                     let mut chain = Vec::new();
-                    for token in crate::filtergraph::split(value()?)? {
+                    for token in crate::filtergraph::split(filters)? {
                         if let Some(f) = token.trim().strip_prefix("fps=") {
                             job.fps = Some(frame_rate(f.strip_prefix("fps=").unwrap_or(f))?);
                         } else {
@@ -452,6 +478,22 @@ impl Job {
                     job.aopts.set("guess_layout_max", v)
                 }
                 "-af" | "-filter:a" => job.aopts.set("af", value()?),
+                "-page_duration" => {
+                    job.page_duration = Some(
+                        value()?
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|n| *n >= 0)
+                            .ok_or("分页时长不能为负数")?,
+                    )
+                }
+                "-serial_offset" => {
+                    let value = value()?.parse::<i32>()?;
+                    job.serial_offset = match value {
+                        -1 => None,
+                        _ => Some(u32::try_from(value)?),
+                    };
+                }
                 "-movflags" if matches!(value()?, "+faststart" | "faststart") => {
                     job.faststart = true
                 }

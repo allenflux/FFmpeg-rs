@@ -103,7 +103,7 @@ impl Protocols {
     /// 不在遍历时修改原字典。上游保留未知键、重复项及它们的相对次序。
     pub(super) unsafe fn apply(
         &mut self,
-        mut format: Option<(&mut Field, &mut i32)>,
+        mut format: Option<(&mut Field, &mut i32, &mut i32)>,
         options: *mut *mut c_void,
     ) -> Result<Remaining, i32> {
         let mut remaining = Remaining(null_mut());
@@ -130,8 +130,11 @@ impl Protocols {
                 match (CStr::from_ptr(entry.key).to_bytes(), format.as_mut()) {
                     (b"protocol_whitelist", _) => self.allow.set(value)?,
                     (b"protocol_blacklist", _) => self.deny.set(value)?,
-                    (b"format_whitelist", Some((field, _))) => field.set(value)?,
-                    (b"max_streams", Some((_, limit))) => {
+                    (b"format_whitelist", Some((field, _, _))) => field.set(value)?,
+                    (b"seek_flags", Some((_, _, flags))) => {
+                        **flags = seek::parse(value.to_str().map_err(|_| EINVAL)?, **flags)?;
+                    }
+                    (b"max_streams", Some((_, limit, _))) => {
                         **limit = access::max_streams(value.to_str().map_err(|_| EINVAL)?)?;
                     }
                     _ => {
@@ -201,7 +204,7 @@ const fn option(name: &'static CStr, help: &'static CStr, offset: usize) -> Opti
     }
 }
 
-pub(super) static OPTIONS: [OptionDesc; 5] = [
+pub(super) static OPTIONS: [OptionDesc; 8] = [
     option(
         c"format_whitelist",
         c"List of demuxers that are allowed to be used",
@@ -225,6 +228,40 @@ pub(super) static OPTIONS: [OptionDesc; 5] = [
             c"max_streams",
             c"maximum number of streams",
             std::mem::offset_of!(Context, max_streams),
+        )
+    },
+    OptionDesc {
+        kind: 1, // AV_OPT_TYPE_FLAGS
+        unit: c"seek_flags".as_ptr(),
+        max: i32::MAX as f64,
+        ..option(
+            c"seek_flags",
+            c"flags added to every seek",
+            std::mem::offset_of!(Context, seek_flags),
+        )
+    },
+    OptionDesc {
+        kind: 11, // AV_OPT_TYPE_CONST
+        unit: c"seek_flags".as_ptr(),
+        default_value: 4,
+        min: i32::MIN as f64,
+        max: i32::MAX as f64,
+        ..option(
+            c"any",
+            c"allow seeking to non-keyframes on demuxer level when supported",
+            0,
+        )
+    },
+    OptionDesc {
+        kind: 11,
+        unit: c"seek_flags".as_ptr(),
+        default_value: seek::PREROLL as i64,
+        min: i32::MIN as f64,
+        max: i32::MAX as f64,
+        ..option(
+            c"preroll",
+            c"move the target of a seek back by the audio pre-roll, for decoding",
+            0,
         )
     },
     // SAFETY: 空名称终止表，仅含整数、浮点数和可空指针。

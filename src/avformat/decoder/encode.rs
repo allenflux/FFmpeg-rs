@@ -281,6 +281,9 @@ pub(super) unsafe fn open(c: &mut CodecContext, opts: *mut *mut Dict) -> Result<
     };
     if let Some(q) = qp {
         cfg.qp = q;
+        cfg.bitrate = 0;
+    } else {
+        crate::avc_encoder::configure_abr(&mut cfg);
     }
     if c.level > 0 {
         cfg.level_idc = c.level.try_into().map_err(|_| EINVAL)?;

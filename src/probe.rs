@@ -3,6 +3,15 @@
 mod mp4;
 mod scan;
 mod transport;
+pub(crate) use scan::{
+    AdtsReader, CafReader, id3_len, mp3_padding, mp3_preroll, ogg_pages, opus_samples,
+};
+
+pub(crate) fn itunes_delay(file: &mut (impl Read + Seek), len: u64) -> Option<u32> {
+    let index = mp4::Index::read(file, len).ok()?;
+    let value = index.tags.get("iTunSMPB")?;
+    scan::itunes_padding(value.as_bytes())
+}
 
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -698,6 +707,14 @@ fn disposition(track: &Track, mp4: Option<&mp4::Track>, fields: &Fields) -> Map<
     if fields.contains("attached_pic") {
         values.insert("attached_pic".into(), Value::from(0));
     }
+    if fields.contains("multilayer")
+        && let Some(entry) = mp4
+    {
+        values.insert(
+            "multilayer".into(),
+            Value::from(u8::from(entry.layer_bytes.is_some())),
+        );
+    }
     values
 }
 
@@ -726,7 +743,12 @@ fn audio_fields(
     delay: u64,
 ) -> Option<String> {
     let channels = audio.channels.as_ref().map(|c| c.count());
-    let bits = audio.bits_per_sample.unwrap_or(0);
+    // G.711 的 A 律与 μ 律在文件里每采样占一个字节，解码后才展开为 S16。
+    let bits = if matches!(codec, "pcm_alaw" | "pcm_mulaw") {
+        8
+    } else {
+        audio.bits_per_sample.unwrap_or(0)
+    };
     let sample_fmt = match codec {
         "pcm_u8" => "u8",
         "pcm_f32le" => "flt",
@@ -781,7 +803,9 @@ impl Clock {
         let mut ticks = track.duration.map(|d| d.get());
         let mut start = (format != "wave").then_some(track.start_ts.get());
         if let (Some(tb), Some(entry)) = (base, mp4) {
-            if entry.fragment_ticks > 0 {
+            if let Some(raw) = entry.media_ticks.filter(|_| entry.priming.is_none()) {
+                ticks = Some(raw);
+            } else if entry.fragment_ticks > 0 {
                 ticks = Some(entry.fragment_ticks);
                 start = i64::try_from(entry.fragment_start.unwrap_or(0)).ok();
             } else if let Some(length) = entry.duration {
@@ -848,7 +872,20 @@ fn stream_row(
         ("aac", Some(1)) => Some("LC"),
         _ => None,
     };
-    row.add("profile", profile_name);
+    // 没有可用访问单元时，AAC 对象类型不足以证明解码器实际采用的配置。
+    let empty_aac =
+        name == "aac" && mp4.is_some_and(|t| t.media_ticks.is_some() && t.count.is_none());
+    row.add(
+        "profile",
+        if empty_aac {
+            Some("unknown")
+        } else {
+            profile_name
+        },
+    );
+    if empty_aac {
+        row.add("level", -99);
+    }
     if let Some(CodecParameters::Video(video)) = &track.codec_params {
         row.add("level", video.level);
     }
@@ -891,7 +928,28 @@ fn stream_row(
             row.add("width", video.width);
             row.add("height", video.height);
             if let Some(config) = config {
-                row.add("pix_fmt", transport::pixels(name, &config.headers_annexb));
+                let mut pixels = transport::pixels(name, &config.headers_annexb);
+                if name == "hevc"
+                    && mp4.is_some_and(|t| t.media_ticks.is_some())
+                    && let Some(nal) = rff_format::hvc::find_nal_annexb(&config.headers_annexb, 33)
+                    && (2..=65536).contains(&nal.len())
+                {
+                    // 配置记录中的级别可能已过期，以编码序列参数为准。
+                    let rbsp = rusty_h265::nal::unescape(&nal[2..]);
+                    if let Ok(Ok(sps)) =
+                        std::panic::catch_unwind(|| rusty_h265::ps::parse_sps(&rbsp.data))
+                    {
+                        if let Some((_, value)) = row.0.iter_mut().find(|(k, _)| *k == "level") {
+                            *value = json!(sps.ptl.level_idc);
+                        }
+                        if sps.vui.is_some_and(|v| v.video_full_range_flag)
+                            && pixels.as_deref() == Some("yuv420p")
+                        {
+                            pixels = Some("yuvj420p".into());
+                        }
+                    }
+                }
+                row.add("pix_fmt", pixels);
                 if name == "h264" {
                     row.add("is_avc", "true");
                     row.add("nal_length_size", config.nal_len.to_string());
@@ -922,6 +980,14 @@ fn stream_row(
             .calc_duration(duration)
             .and_then(|d| rate(bytes, d.as_secs_f64()));
     }
+    if let Some(t) = mp4
+        && let (Some(bytes), Some(d), Some(tb)) = (t.bytes, t.media_ticks, base)
+    {
+        bit_rate = rate(
+            bytes,
+            d as f64 * f64::from(tb.numer.get()) / f64::from(tb.denom.get()),
+        );
+    }
     let count = mp4.and_then(|t| t.count);
     let fps = if kind == "video" {
         count
@@ -935,7 +1001,11 @@ fn stream_row(
         None
     }
     .unwrap_or_else(|| "0/0".into());
-    row.add("r_frame_rate", fps.as_str());
+    let nominal = mp4
+        .and_then(|t| t.nominal)
+        .and_then(|(n, d)| frame_rate(n, base?, d))
+        .filter(|_| kind == "video");
+    row.add("r_frame_rate", nominal.as_deref().unwrap_or(fps.as_str()));
     row.add("avg_frame_rate", fps);
     row.add(
         "time_base",
@@ -951,7 +1021,10 @@ fn stream_row(
     row.add("bit_rate", bit_rate);
     row.add("nb_frames", count.map(|n| n.to_string()));
     if let Some(size) = extra_size.filter(|&n| n > 0) {
-        row.add("extradata_size", size);
+        row.add(
+            "extradata_size",
+            size as u64 + mp4.and_then(|t| t.layer_bytes).unwrap_or_default(),
+        );
     }
     let mut tags = Map::new();
     if section.tags.contains("language") && (track.language.is_some() || mp4.is_some()) {
@@ -1007,8 +1080,7 @@ impl MediaSource for ProbeSource {
     }
 }
 
-fn inspect(opts: &Options, mut file: File) -> io::Result<Report> {
-    let mut index = mp4::Index::default();
+fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result<Report> {
     let len = file.metadata()?.len();
     let mut periods = Vec::new();
     let mut head = [0u8; 377];
@@ -1030,8 +1102,24 @@ fn inspect(opts: &Options, mut file: File) -> io::Result<Report> {
                 file.rewind()?;
             }
             "mp4" | "mov" => {
-                crate::avformat::check_mp4_budget(&mut file, &opts.access)?;
-                index = mp4::Index::read(&mut file, len)?;
+                *index = match crate::avformat::check_mp4_budget(&mut file, &opts.access) {
+                    Ok(()) => mp4::Index::read(&mut file, len)?,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::InvalidData
+                            && !(opts.packet.enabled()
+                                || opts.frame.enabled()
+                                || opts.count_packets
+                                || opts.count_frames
+                                || opts.chapter.enabled()
+                                || opts.program.enabled()
+                                || opts.program_stream.enabled()) =>
+                    {
+                        let end = mp4::header_end(&mut file, len)?;
+                        crate::avformat::check_mp4_header_budget(&mut file, end, &opts.access)?;
+                        mp4::Index::read_header(&mut file, end)?
+                    }
+                    Err(e) => return Err(e),
+                };
                 file.rewind()?;
             }
             _ => {}
@@ -1051,7 +1139,7 @@ fn inspect_source(
     opts: &Options,
     source: Box<dyn MediaSource>,
     size: Option<u64>,
-    index: mp4::Index,
+    index: &mp4::Index,
     periods: &[Option<rff_core::Rational>],
 ) -> io::Result<Report> {
     let path = Path::new(&opts.input);
@@ -1125,7 +1213,7 @@ fn inspect_source(
         for (i, track) in reader.tracks().iter().enumerate() {
             let (kind, _, _) = codec_names(track.codec_params.as_ref());
             if opts.select.matches(kind, &mut ordinal) {
-                report.streams.push(stream_row(
+                let mut row = stream_row(
                     i,
                     track,
                     index.tracks.get(&track.id),
@@ -1133,7 +1221,19 @@ fn inspect_source(
                     &opts.stream,
                     first.get(&track.id).copied(),
                     periods.get(i).copied().flatten(),
-                ));
+                );
+                // 缺尾文件不允许用逐包器补元数据，直接复用完整轨道头内的显示矩阵。
+                if index.partial
+                    && let Some(matrix) = index.tracks.get(&track.id).and_then(|t| t.matrix)
+                    && let Some(CodecParameters::Video(v)) = &track.codec_params
+                {
+                    let mut s = rff_format::Stream::new(i, rff_core::CodecId::None);
+                    s.width = v.width.unwrap_or_default().into();
+                    s.height = v.height.unwrap_or_default().into();
+                    s.display_matrix = Some(matrix);
+                    scan::display(&mut row, &s, opts);
+                }
+                report.streams.push(row);
             }
         }
     }
@@ -1189,9 +1289,9 @@ fn inspect_source(
             .and_then(|(bytes, secs)| rate(bytes, secs)),
     );
     let mut tags = Map::new();
-    for (k, v) in index.tags {
-        if opts.format.tags.contains(&k) {
-            tags.insert(k, Value::String(v));
+    for (k, v) in &index.tags {
+        if opts.format.tags.contains(k) {
+            tags.insert(k.clone(), Value::String(v.clone()));
         }
     }
     if opts.format.tags.enabled()
@@ -1347,7 +1447,7 @@ mod tests {
         data.resize(16044, 0);
         let src = Box::new(Cursor::new(data));
         let mut out = Vec::new();
-        inspect_source(opts, src, Some(16044), mp4::Index::default(), &[])
+        inspect_source(opts, src, Some(16044), &mp4::Index::default(), &[])
             .unwrap()
             .write(opts, &mut out)
             .unwrap();

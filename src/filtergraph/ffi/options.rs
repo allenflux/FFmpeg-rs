@@ -84,6 +84,7 @@ fn recognized(kind: &str, key: &str) -> bool {
             key,
             "brightness" | "contrast" | "saturation" | "gamma" | "enable"
         ),
+        "removegrain" => matches!(key, "m0" | "m1" | "m2" | "m3" | "enable"),
         "boxblur" => matches!(
             key,
             "lr" | "lp"
@@ -132,6 +133,9 @@ fn recognized(kind: &str, key: &str) -> bool {
         "extrastereo" => matches!(key, "m" | "c"),
         "dcshift" => matches!(key, "shift" | "limitergain"),
         "adelay" => matches!(key, "delays" | "all"),
+        "hdcd" | "aemphasis" | "agate" | "tremolo" | "stereotools" => {
+            parse::segment::keys(kind).contains(&key)
+        }
         "aecho" => matches!(key, "in_gain" | "out_gain" | "delays" | "decays"),
         "asetnsamples" => matches!(key, "nb_out_samples" | "n" | "pad" | "p"),
         "atrim" => matches!(

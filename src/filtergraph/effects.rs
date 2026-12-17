@@ -214,6 +214,7 @@ enum Effect {
     },
     Equalize(Box<[[u8; 256]; 3]>),
     Blur([(usize, usize); 2]),
+    RemoveGrain(grain::Grain),
 }
 pub(super) struct PixelEffect {
     operation: Effect,
@@ -312,6 +313,7 @@ impl PixelEffect {
                 }
                 Effect::Equalize(lut)
             }
+            "removegrain" => Effect::RemoveGrain(grain::Grain::parse(&args)?),
             "boxblur" => {
                 let [lr, lp, cr, cp] = geometry::parameters(
                     &args,
@@ -383,6 +385,7 @@ impl PixelEffect {
                         }
                     }
                 }
+                Effect::RemoveGrain(grain) => grain.plane(i, data, width, height, stride)?,
                 Effect::Blur(values) => {
                     let (radius, count) = values[usize::from(i != 0)];
                     if radius == 0 || count == 0 {

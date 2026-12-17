@@ -337,7 +337,12 @@ impl Segments {
 }
 
 // 管道不能回填 RIFF 长度。文件先用同样的未知长度标记，写完再回填。
-pub(super) fn wave_header(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_core::Result<()> {
+pub(super) fn wave_header(
+    w: &mut dyn Write,
+    s: &Stream,
+    exact: bool,
+    seekable: bool,
+) -> rff_core::Result<()> {
     let mask: u32 = match s.channels {
         1 => 4,
         2 => 3,
@@ -349,24 +354,41 @@ pub(super) fn wave_header(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_cor
         8 => 0x63f,
         _ => return Err(Error::unsupported("WAV 需要 1 到 8 声道")),
     };
-    let ext = s.sample_rate > 48000 || s.channels > 2;
-    let align = 2 * s.channels;
+    let (tag, bits) = wave_format(s)?;
+    let ext = s.sample_rate > 48000 || s.channels > 2 || (tag == 1 && bits > 16);
+    let align = (bits / 8) * s.channels;
     let bytes = s
         .sample_rate
         .checked_mul(u32::from(align))
         .ok_or_else(|| Error::invalid("WAV 字节率过大"))?;
     w.write_all(b"RIFF\xff\xff\xff\xffWAVEfmt ")?;
-    w.write_all(&(if ext { 40_u32 } else { 16 }).to_le_bytes())?;
-    w.write_all(&(if ext { 0xfffe_u16 } else { 1 }).to_le_bytes())?;
+    w.write_all(
+        &(if ext {
+            40_u32
+        } else if tag == 1 {
+            16
+        } else {
+            18
+        })
+        .to_le_bytes(),
+    )?;
+    w.write_all(&(if ext { 0xfffe_u16 } else { tag }).to_le_bytes())?;
     w.write_all(&s.channels.to_le_bytes())?;
     w.write_all(&s.sample_rate.to_le_bytes())?;
     w.write_all(&bytes.to_le_bytes())?;
     w.write_all(&align.to_le_bytes())?;
-    w.write_all(&16_u16.to_le_bytes())?;
+    w.write_all(&bits.to_le_bytes())?;
     if ext {
-        w.write_all(&[22, 0, 16, 0])?;
+        w.write_all(&[22, 0, bits as u8, 0])?;
         w.write_all(&mask.to_le_bytes())?;
-        w.write_all(&[1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113])?;
+        w.write_all(&[
+            tag as u8, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113,
+        ])?;
+    } else if tag != 1 {
+        w.write_all(&[0, 0])?;
+    }
+    if seekable && tag != 1 {
+        w.write_all(b"fact\x04\0\0\0\0\0\0\0")?;
     }
     if !exact {
         w.write_all(b"LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.21.102\0")?;
@@ -377,15 +399,52 @@ pub(super) fn wave_header(w: &mut dyn Write, s: &Stream, exact: bool) -> rff_cor
 
 pub(super) fn finish_wave(mut file: &File, stream: &Stream, exact: bool) -> Result<()> {
     let mut header = Vec::with_capacity(102);
-    wave_header(&mut header, stream, exact)?;
+    wave_header(&mut header, stream, exact, true)?;
     let total = file.metadata()?.len();
     let data = total
         .checked_sub(header.len() as u64)
         .ok_or("WAV 输出头不完整")?;
     let len = header.len();
-    header[4..8].copy_from_slice(&u32::try_from(total - 8).unwrap_or(u32::MAX).to_le_bytes());
+    let (tag, bits) = wave_format(stream)?;
+    if tag != 1 {
+        let count = data / (u64::from(bits / 8) * u64::from(stream.channels));
+        let pos = if stream.sample_rate > 48000 || stream.channels > 2 {
+            68
+        } else {
+            46
+        };
+        header[pos..pos + 4]
+            .copy_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    // RIFF 块需偶数字节对齐，补齐字节不计入 data 长度。
+    if total & 1 != 0 {
+        file.write_all(&[0])?;
+    }
+    header[4..8].copy_from_slice(
+        &u32::try_from(total + (total & 1) - 8)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     header[len - 4..].copy_from_slice(&u32::try_from(data).unwrap_or(u32::MAX).to_le_bytes());
     file.rewind()?;
     file.write_all(&header)?;
     Ok(())
+}
+
+fn wave_format(s: &Stream) -> rff_core::Result<(u16, u16)> {
+    match (s.codec_id, s.sample_format) {
+        (CodecId::PcmAlaw, _) => Ok((6, 8)),
+        (CodecId::PcmMulaw, _) => Ok((7, 8)),
+        (CodecId::Pcm, Some(SampleFormat::F32)) => Ok((3, 32)),
+        (
+            CodecId::Pcm,
+            Some(
+                fmt
+                @ (SampleFormat::U8 | SampleFormat::S16 | SampleFormat::S24 | SampleFormat::S32),
+            ),
+        ) => Ok((1, fmt.bytes_per_sample() as u16 * 8)),
+        _ => Err(Error::unsupported(
+            "WAV 需要交错整数、单精度浮点或 G.711 音频",
+        )),
+    }
 }

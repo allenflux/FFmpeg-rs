@@ -12,6 +12,7 @@ mod index;
 mod programs;
 mod spec;
 mod tags;
+pub(crate) use tags::stream_mime;
 mod text;
 mod transport;
 pub(super) use index::StreamState;

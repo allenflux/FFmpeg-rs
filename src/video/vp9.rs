@@ -280,7 +280,7 @@ impl Superframes {
 // VP9 可以在帧内更新尺寸，也能引用八个旧画面之一。逐个检查隐藏帧和
 // 可见帧，在解码器为参考图、运动矢量及重建面分配空间之前执行预算校验。
 #[derive(Default)]
-pub(super) struct Guard {
+pub(crate) struct Guard {
     refs: [(u32, u32); 8],
 }
 impl Guard {

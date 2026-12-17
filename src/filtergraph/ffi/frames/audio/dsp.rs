@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 在连线格式协商阶段确定数据类型，滤镜运行期间跨帧保存各声道的独立历史。
 use super::*;
+mod analog;
+mod stereo;
 
 pub(super) enum Dsp {
     Crystal {
@@ -16,7 +18,11 @@ pub(super) enum Dsp {
         shift: f64,
         limiter: f64,
     },
+    StereoTools(Box<stereo::Stereo>),
     Earwax(Box<History>),
+    Emphasis(Box<analog::Emphasis>),
+    Gate(analog::Gate),
+    Tremolo(analog::Tremolo),
 }
 pub(super) fn format(kind: &str, input: i32) -> i32 {
     match kind {
@@ -28,6 +34,8 @@ pub(super) fn format(kind: &str, input: i32) -> i32 {
         "extrastereo" => 3,
         "earwax" => 6,
         "dcshift" => 7,
+        "aemphasis" => 9,
+        "tremolo" | "agate" | "stereotools" => 4,
         "aecho" | "adelay" => match av_get_packed_sample_fmt(input) {
             0 if kind == "adelay" => 5,
             v @ 1..=4 => v + 5,
@@ -44,7 +52,8 @@ fn ranged(value: &str, lo: f64, hi: f64) -> Fallible<f64> {
         .ok_or(EINVAL)
 }
 impl Dsp {
-    pub(super) fn parse(kind: &str, args: &str) -> Fallible<Self> {
+    pub(super) fn parse(kind: &str, args: &str, rate: i32) -> Fallible<Self> {
+        let sr = f64::from(rate);
         let mut effect = match kind {
             "crystalizer" => Self::Crystal {
                 intensity: 2.,
@@ -59,6 +68,10 @@ impl Dsp {
                 shift: 0.,
                 limiter: 0.,
             },
+            "stereotools" => return stereo::Stereo::parse(args, sr).map(Self::StereoTools),
+            "aemphasis" => return analog::Emphasis::parse(args, sr).map(Self::Emphasis),
+            "agate" => return analog::Gate::parse(args, sr).map(Self::Gate),
+            "tremolo" => return analog::Tremolo::parse(args, sr).map(Self::Tremolo),
             "earwax" if args.is_empty() => Self::Earwax(Box::default()),
             _ => return Err(EINVAL),
         };
@@ -148,6 +161,30 @@ impl Dsp {
                             };
                             *v = y as i32;
                         }
+                    }
+                }
+                Self::Emphasis(emphasis) if f.format == 9 && ch <= 8 => {
+                    for (c, plane) in f.data[..ch].iter().enumerate() {
+                        let samples = std::slice::from_raw_parts_mut(plane.cast::<f64>(), n);
+                        emphasis.process(c, samples);
+                    }
+                }
+                Self::Gate(gate) if f.format == 4 && ch > 0 => {
+                    let data = std::slice::from_raw_parts_mut(f.data[0].cast::<f64>(), n * ch);
+                    for frame in data.chunks_exact_mut(ch) {
+                        gate.process(frame);
+                    }
+                }
+                Self::Tremolo(tremolo) if f.format == 4 && ch > 0 => {
+                    let data = std::slice::from_raw_parts_mut(f.data[0].cast::<f64>(), n * ch);
+                    for frame in data.chunks_exact_mut(ch) {
+                        tremolo.process(frame);
+                    }
+                }
+                Self::StereoTools(stereo) if f.format == 4 && ch == 2 => {
+                    let data = std::slice::from_raw_parts_mut(f.data[0].cast::<f64>(), n * ch);
+                    for pair in data.as_chunks_mut::<2>().0 {
+                        stereo.process(pair);
                     }
                 }
                 Self::Earwax(history) if f.format == 6 && ch == 2 => {

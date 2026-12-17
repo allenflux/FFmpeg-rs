@@ -187,12 +187,27 @@ impl Format {
         if self.key == "ipod" { "mp4" } else { self.key }
     }
 }
+// 裸 ADTS 读取器的输入名是 aac，输出 ADTS 仍由已有输出路径管理。
+static AAC_INPUT: Format = format_entry!(
+    "aac",
+    c"aac",
+    c"raw ADTS AAC (Advanced Audio Coding)",
+    c"audio/aac",
+    c"aac",
+    86018,
+    0,
+    0
+);
+fn inputs() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().chain(std::iter::once(&AAC_INPUT))
+}
+
 fn outputs() -> impl Iterator<Item = &'static Format> {
     FORMATS.iter().chain(std::iter::once(&IPOD))
 }
 
 pub(super) fn input_name(p: *const InputFormat) -> Option<&'static str> {
-    FORMATS.iter().find(|f| ptr::eq(&f.input, p)).map(|f| f.key)
+    inputs().find(|f| ptr::eq(&f.input, p)).map(|f| f.key)
 }
 unsafe fn string<'a>(p: *const c_char) -> &'a [u8] {
     if p.is_null() {
@@ -241,8 +256,7 @@ unsafe extern "C" fn av_guess_format(
 pub(super) unsafe extern "C" fn av_find_input_format(name: *const c_char) -> *const InputFormat {
     // SAFETY: name 由调用方持有。
     let name = unsafe { string(name) };
-    FORMATS
-        .iter()
+    inputs()
         .find(|f| {
             // SAFETY: 输入名来自静态表。
             unsafe { string(f.input.name) }
@@ -266,12 +280,14 @@ unsafe fn next(pp: *mut *mut c_void, input: bool) -> *const c_void {
         } else {
             ptr::from_ref(&f.output).cast()
         }
-    } else {
-        if !input && i == FORMATS.len() {
-            ptr::from_ref(&IPOD.output).cast()
+    } else if i == FORMATS.len() {
+        if input {
+            ptr::from_ref(&AAC_INPUT.input).cast()
         } else {
-            extension::device::lookup(input, None, i - FORMATS.len() - usize::from(!input))
+            ptr::from_ref(&IPOD.output).cast()
         }
+    } else {
+        extension::device::lookup(input, None, i - FORMATS.len() - 1)
     };
     if !found.is_null() {
         *p = ptr::without_provenance_mut(i + 1)

@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -17,27 +18,27 @@ FIELDS = ("stream=codec_type,codec_name,width,height,channels,bit_rate,nb_frames
           "avg_frame_rate,r_frame_rate:stream_disposition=attached_pic:format=duration")
 
 
-def invoke(binary, args, reference=False, expected=0):
+def invoke(binary, args, reference=False, expected=0, guard=()):
     env = dict(os.environ, FFMPEG_RS_NETWORK="0")
     if reference:
         env["LD_LIBRARY_PATH"] = str(binary.parent.parent / "lib")
-    child = subprocess.run([binary, *args], env=env, stdin=subprocess.DEVNULL,
+    child = subprocess.run([*guard, binary, *args], env=env, stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=90)
     if child.returncode != expected or (expected == 0 and child.stderr):
         raise RuntimeError(f"{binary} {args} 退出 {child.returncode}，预期 {expected}，{child.stderr[:500]!r}")
     return child.stdout
 
 
-def probe(binary, path, reference=False):
+def probe(binary, path, reference=False, guard=()):
     data = invoke(binary / "ffprobe", [*OPTIONS, "-show_entries", FIELDS,
-                                      "-of", "json=compact=1", path], reference)
+                                      "-of", "json=compact=1", path], reference, guard=guard)
     assert 0 < len(data) <= 16384
     return json.loads(data)
 
 
 def compare(args, path):
     ref = probe(args.reference, path, True)
-    actual = probe(args.bin, path)
+    actual = probe(args.bin, path, guard=args.guard)
     if actual != ref:
         raise ValueError(f"{path.name} 的探测字段不同 {actual} {ref}")
     return actual
@@ -85,7 +86,8 @@ def compress(args, path, info, frames):
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "result.mp4"
         for attempt in range(2):
-            invoke(args.bin / "ffmpeg", [*prefix, "-b:v", f"{target}k", *tail, out])
+            invoke(args.bin / "ffmpeg", [*prefix, "-b:v", f"{target}k", *tail, out],
+                   guard=args.guard)
             length = out.stat().st_size
             if length <= budget:
                 break
@@ -112,10 +114,19 @@ def main():
     parser.add_argument("--reference", type=Path, default=Path("target/native/dist/bin"))
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--address-space-mib", type=int,
+                        help="通过 Linux prlimit 限制每个候选 ffmpeg 和 ffprobe 的虚拟地址空间")
     parser.add_argument("samples", type=Path, nargs="+")
     args = parser.parse_args()
     if not __debug__ or not 1 <= args.workers <= 32 or args.repeat < 1:
         parser.error("请保留断言，并设置 1 至 32 路并发与正整数轮次")
+    # 不在多线程池内使用 preexec_fn。只对候选子进程应用上限，独立解码器保持原配置。
+    args.guard = ()
+    if args.address_space_mib is not None:
+        prlimit = shutil.which("prlimit")
+        if not prlimit or args.address_space_mib <= 0:
+            parser.error("需要 prlimit 和正整数 MiB 上限")
+        args.guard = (prlimit, f"--as={args.address_space_mib << 20}", "--")
     assert not (args.bin / "ffmpeg").samefile(args.reference / "ffmpeg")
     cases = [(path, compare(args, path), count(args.reference, path)) for path in args.samples]
     seen = {}

@@ -122,7 +122,7 @@ extern "C" fn av_packet_side_data_name(kind: i32) -> *const c_char {
     SIDES.get(kind as usize).map_or(ptr::null(), |s| s.0)
 }
 #[unsafe(no_mangle)]
-extern "C" fn avcodec_pix_fmt_to_codec_tag(fmt: i32) -> u32 {
+pub(crate) extern "C" fn avcodec_pix_fmt_to_codec_tag(fmt: i32) -> u32 {
     PIXELS.get(fmt as usize).map_or(0, |s| s.0)
 }
 #[unsafe(no_mangle)]

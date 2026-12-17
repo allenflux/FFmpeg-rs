@@ -13,6 +13,18 @@ def cases():
               "dese desi losi sinc isinc quat quatr qsin2 hsin2")
     for curve in curves.split():
         yield f"fade-{curve}", f"afade=t=out:ss=211:ns=8191:c={curve}"
+    for curve in ("col","emi","bsi","riaa","cd","50fm","75fm","50kf","75kf"):
+        for mode in ("production", "reproduction"):
+            yield f"emphasis-{curve}-{mode}", f"aemphasis=0.6:0.8:{mode}:{curve}"
+    yield "tremolo", "tremolo"
+    yield "tremolo-fast", "tremolo=f=312.5:d=0.8,atrim=end_sample=5701"
+    yield "agate", "agate"
+    yield "agate-up", "agate=mode=upward:link=maximum:detection=peak:knee=4:ratio=2"
+    yield "agate-slow", "agate=attack=5000:threshold=0.35:release=5:range=0"
+    for mode in range(11):
+        yield f"stereotools-{mode}", (f"stereotools=mode={mode}:mlev=0.3:slev=0.6:sbal=-0.2:"
+                                     f"mpan=0.3:balance_in=0.5:balance_out=-0.7:bmode_in={mode % 3}:"
+                                     f"bmode_out={mode % 3}:softclip=1:delay={mode - 4}:phase=30")
     yield "echo", "aecho=0.35:0.64:21|53:0.23|0.66"
     yield "delay", "adelay=13S|0S"
     yield "delay-all", "adelay=2300S:all=1"

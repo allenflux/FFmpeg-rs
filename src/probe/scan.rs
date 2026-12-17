@@ -61,8 +61,12 @@ impl Interval {
 }
 
 mod audio_timing;
-pub(super) use audio_timing::{itunes_padding, mp3_preroll};
+pub(super) use audio_timing::itunes_padding;
+pub(crate) use audio_timing::{
+    AdtsReader, CafReader, id3_len, mp3_padding, mp3_preroll, ogg_pages, opus_samples,
+};
 mod details;
+pub(super) use details::display;
 mod flv;
 mod frame;
 mod input;
@@ -349,16 +353,24 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     let packets =
         opts.packet.enabled() || opts.frame.enabled() || opts.count_frames || opts.count_packets;
     let details = opts.chapter.enabled() || opts.program.enabled() || opts.program_stream.enabled();
+    // 备用读取器也需要静态样本表与分片的区分，保留已校验的盒子摘要。
+    let mut movie = mp4::Index::default();
     let original = if opts.raw_format() {
         Err(invalid("裸输入没有容器头"))
     } else {
-        inspect(opts, file.try_clone()?)
+        inspect(opts, file.try_clone()?, &mut movie)
     };
+    if movie.partial {
+        original?.write(opts, out)?;
+        return Ok(0);
+    }
     let wants_audio = opts.stream.entries.contains("initial_padding")
         || opts.stream.entries.contains("seek_preroll")
         || opts.stream.entries.contains("sample_rate");
     let wants_colors = opts.stream.side.enabled()
         || [
+            "mime_codec_string",
+            "has_b_frames",
             "color_range",
             "color_space",
             "color_transfer",
@@ -396,13 +408,20 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         }
     };
     opts.access.header(&source.streams)?;
+    for stream in &mut source.streams {
+        if let Some(track) = movie.by_stream(stream)
+            && stream.media_type == MediaType::Video
+        {
+            stream.display_matrix = track.matrix;
+        }
+    }
     let mut report = if opts.raw_format() {
         raw::report(&source, opts)
     } else {
-        original.unwrap_or_else(|_| details::fallback(&source, opts))
+        original.unwrap_or_else(|_| details::fallback(&mut source, opts, &movie))
     };
     let mut counts = vec![Counts::default(); source.streams.len()];
-    details::metadata(&source, opts, &mut report)?;
+    details::metadata(&mut source, opts, &mut report)?;
     let mut events = Events::new(opts, out)?;
     let mut status = 0;
     if packets {

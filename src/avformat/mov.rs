@@ -170,7 +170,8 @@ impl Track {
         } else {
             0
         };
-        if pkt.pts < self.stream.start_time
+        if !index.edit_list(i).is_empty()
+            && pkt.pts < self.stream.start_time
             && pkt.pts.saturating_add(pkt.duration) <= self.stream.start_time
         {
             pkt.flags |= 4; // AV_PKT_FLAG_DISCARD，仍需送入解码器建立重叠窗口。

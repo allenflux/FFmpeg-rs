@@ -970,67 +970,99 @@ unsafe extern "C" fn av_mime_codec_str(
         } else {
             &[]
         };
-        let tag = par.codec_tag.to_le_bytes();
-        let s = match par.codec_id {
-            139 => "vp8".into(),
-            166 if par.profile >= 0 && par.level >= 0 => format!(
-                "vp09.{:02}.{:02}.{:02}",
-                par.profile,
-                par.level,
-                match par.format {
-                    62 | 64 | 68 => 10,
-                    123 | 127 | 131 => 12,
-                    _ => 8,
-                }
-            ),
-            166 => "vp9".into(),
-            86021 => "vorbis".into(),
-            86076 => "opus".into(),
-            86028 => "flac".into(),
-            27 => {
-                let start = match data {
-                    [0, 0, 0, 1, n, ..] if n & 31 == 7 => 5,
-                    [0, 0, 1, n, ..] if n & 31 == 7 => 4,
-                    [1, ..] => 1,
-                    _ => return EINVAL,
-                };
-                let Some(v) = data.get(start..start + 3) else {
-                    return EINVAL;
-                };
-                format!(
-                    "{}.{:02x}{:02x}{:02x}",
-                    if tag == *b"avc3" { "avc3" } else { "avc1" },
-                    v[0],
-                    v[1],
-                    v[2]
-                )
-            }
-            172 => match mime::hevc(tag, data) {
-                Ok(s) => s,
-                Err(code) => return code,
-            },
-            12 => "mp4v.20".into(),
-            86016 => "mp4a.40.33".into(),
-            86017 => "mp4a.40.34".into(),
-            86018 => {
-                let object = if data.len() >= 2 {
-                    let mut ty = i32::from(data[0] >> 3);
-                    if ty == 31 {
-                        ty = 32 + i32::from((u16::from_be_bytes([data[0], data[1]]) >> 5) & 63)
-                    }
-                    ty
-                } else if par.profile == -99 {
-                    2
-                } else {
-                    par.profile.saturating_add(1)
-                };
-                format!("mp4a.40.{object}")
-            }
-            86019 => "ac-3".into(),
-            86056 => "ec-3".into(),
-            _ => return EINVAL,
+        let s = match codec_string(
+            par.codec_id,
+            par.codec_tag.to_le_bytes(),
+            data,
+            par.profile,
+            par.level,
+            par.format,
+        ) {
+            Ok(s) => s,
+            Err(code) => return code,
         };
         crate::bprint::append(out, s.as_bytes());
         0
     }
+}
+
+// 命令行与公开 ABI 使用相同的 RFC 6381 生成规则。只读解复用器给出的配置记录。
+pub(crate) fn stream_mime(stream: &Stream) -> Option<String> {
+    codec_string(
+        codec_id(stream),
+        stream.codec_tag.unwrap_or_default(),
+        &stream.extradata,
+        -99,
+        -99,
+        -1,
+    )
+    .ok()
+}
+
+fn codec_string(
+    id: i32,
+    tag: [u8; 4],
+    data: &[u8],
+    profile: i32,
+    level: i32,
+    format: i32,
+) -> Result<String, i32> {
+    let s = match id {
+        139 => "vp8".into(),
+        166 if profile >= 0 && level >= 0 => format!(
+            "vp09.{:02}.{:02}.{:02}",
+            profile,
+            level,
+            match format {
+                62 | 64 | 68 => 10,
+                123 | 127 | 131 => 12,
+                _ => 8,
+            }
+        ),
+        166 => "vp9".into(),
+        86021 => "vorbis".into(),
+        86076 => "opus".into(),
+        86028 => "flac".into(),
+        27 => {
+            let start = match data {
+                [0, 0, 0, 1, n, ..] if n & 31 == 7 => 5,
+                [0, 0, 1, n, ..] if n & 31 == 7 => 4,
+                [1, ..] => 1,
+                _ => return Err(EINVAL),
+            };
+            let Some(v) = data.get(start..start + 3) else {
+                return Err(EINVAL);
+            };
+            format!(
+                "{}.{:02x}{:02x}{:02x}",
+                if tag == *b"avc3" { "avc3" } else { "avc1" },
+                v[0],
+                v[1],
+                v[2]
+            )
+        }
+        172 => mime::hevc(tag, data)?,
+        12 => "mp4v.20".into(),
+        86016 => "mp4a.40.33".into(),
+        86017 => "mp4a.40.34".into(),
+        86018 => {
+            let object = if data.len() >= 2 {
+                let mut ty = i32::from(data[0] >> 3);
+                if ty == 31 {
+                    ty = 32 + i32::from((u16::from_be_bytes([data[0], data[1]]) >> 5) & 63)
+                }
+                ty
+            } else if profile == -99 {
+                2
+            } else {
+                profile.saturating_add(1)
+            };
+            format!("mp4a.40.{object}")
+        }
+        86019 => "ac-3".into(),
+        86056 => "ec-3".into(),
+        _ => return Err(EINVAL),
+    };
+
+    Ok(s)
 }

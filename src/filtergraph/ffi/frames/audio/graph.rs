@@ -50,8 +50,9 @@ impl AudioGraph {
     ) -> Result<Self, String> {
         let name = match format {
             SampleFormat::S16 => "s16",
+            SampleFormat::S32 => "s32",
             SampleFormat::F32 => "flt",
-            _ => return Err("音频滤镜仅接受交错 S16 或 F32".into()),
+            _ => return Err("音频滤镜仅接受交错 S16、S32 或 F32".into()),
         };
         if !(1..=32).contains(&channels)
             || !(1..=768000).contains(&rate)
@@ -97,8 +98,10 @@ impl AudioGraph {
         };
         let format = match av_get_packed_sample_fmt(output.format) {
             1 => SampleFormat::S16,
+            2 => SampleFormat::S32,
             3 => SampleFormat::F32,
-            _ => return Err("音频滤镜输出需要 S16、S16P、FLT 或 FLTP".into()),
+            4 => SampleFormat::F64,
+            _ => return Err("音频滤镜输出需要 16/32 位整数或单、双精度浮点".into()),
         };
         Ok(Self {
             graph,
@@ -122,6 +125,9 @@ impl AudioGraph {
             text(buf.as_ptr()).ok().map(str::to_owned)
         }
     }
+    pub(crate) fn silence_reports(&mut self) {
+        self.graph.audio_plan.silence_reports();
+    }
     pub(crate) fn ended(&self) -> bool {
         self.graph.eof || self.graph.audio_plan.ended
     }
@@ -143,7 +149,7 @@ impl AudioGraph {
                     || self.input.ch_layout.nb_channels != i32::from(f.channels)
                     || !matches!(
                         (self.input.format, f.format),
-                        (1, SampleFormat::S16) | (3, SampleFormat::F32)
+                        (1, SampleFormat::S16) | (2, SampleFormat::S32) | (3, SampleFormat::F32)
                     )
                 {
                     return Err(EINVAL);
