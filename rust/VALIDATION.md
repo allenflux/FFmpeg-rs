@@ -4,12 +4,14 @@
 
 [原版 FATE](FATE.md) 已对全部 6,891 个非硬件目标进行验收。候选构建未通过。普通项目回归、导出清单及下列局部对照均不能替代这项验收。
 
+[本轮压缩服务验收](SERVICE.md)另含协议与格式限制、High 10、按包限制大小及解码异常退出对照。
+
 ## 构建与接口
 
 | 检查 | 本轮结果 |
 |---|---|
-| 依赖与构建 | Rust 1.100。macOS ARM64 通过严格 Clippy。Linux ARM64 和 x86_64 均复验 GNU 共享库与 CLI。x86_64 使用 Rosetta 模拟执行。musl 静态 CLI 和 Linux x86_64 严格 Clippy 为早期构建记录。GNU 运行时仍需要操作系统库，GPU 功能需要 NVIDIA 驱动。参考 FFmpeg、C 客户端和独立解码器只用于验证 |
-| Rust 测试 | macOS ARM64 与 Linux ARM64 各 169 项 release 测试，包括 138 项单测、4 项校验输出、2 项拼接、6 项双输入、10 项滤镜、1 项录制回放、8 项工作流。真机 x86_64 的独立测试构建另见下文 |
+| 依赖与构建 | Rust 1.100。macOS ARM64 通过严格 Clippy。Linux ARM64 和 x86_64 均复验 GNU 共享库与 CLI。x86_64 使用 Rosetta 模拟执行。两个架构的 musl 静态 CLI 均通过[服务样片复验](SERVICE.md)。Linux x86_64 严格 Clippy 为早期构建记录。GNU 运行时仍需要操作系统库，GPU 功能需要 NVIDIA 驱动。参考 FFmpeg、C 客户端和独立解码器只用于验证 |
+| Rust 测试 | macOS ARM64 与 Linux ARM64 各 187 项 release 测试，包括 148 项单测、4 项校验输出、2 项拼接、6 项双输入、10 项滤镜、4 项文件大小、4 项输入限制、1 项录制回放、8 项工作流。真机 x86_64 的独立测试构建另见下文 |
 | rust-anything | [数值函数](../scripts/verify_migration.sh) 1,160/1,160，[NTSC 时间码](../scripts/verify_timecode.sh) 154/154。两者均通过 gate。另有 2 条 ffmpeg、4 条 ffprobe、30 组逐帧或逐流校验、36 组音频效果、12 组裸流和 [64 组 C 客户端](../scripts/verify_abi_migration.sh)的进程回放 |
 | Linux 导出 | [原清单](linux-exports.txt) 1,140 个符号，其中 16 个为数据对象。两种架构均用 [readelf 检查](../scripts/check_elf_abi.py)对比固定 ARM64 原版基准的名称、默认版本、类型、绑定、可见性、对象大小和库别名。修复了 6 个版本字符串的长度差异 |
 | 预链接程序 | [66 个 C 客户端](../scripts/check_abi.sh)在 Linux ARM64 先链接原版动态库，再切换到 Rust 库，检查依赖路径并立即解析导入。macOS 和模拟执行的 Linux x86_64 直接链接 Rust 接口。覆盖的调用见[迁移记录](MAP.md) |

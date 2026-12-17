@@ -1,0 +1,215 @@
+{
+  "commit": "5b2a2dd0e65385db131d1a56ca5cedfa75f8bba2",
+  "samples": [
+    {
+      "encoded_sha256": "086d930607f13ce012f4eec030ec309c762f7d27e66c5222a3ed6d49d5d8ad3f",
+      "ssim": 0.963899,
+      "psnr": 36.651717,
+      "file": "silent.mkv",
+      "input_sha256": "a0d06c9354b19fab4aa4d0f142c579e22e3c82604e753c75781b3b9fd8728377",
+      "output_bytes": 317470,
+      "input_bytes": 1086160,
+      "decoded_frames": 180,
+      "video_bps": 420150
+    },
+    {
+      "encoded_sha256": "0dab220a828613130d968f3f5587a2f20c07529fe7d4535798bd102049091a8d",
+      "ssim": 0.960705,
+      "psnr": 35.728715,
+      "file": "sixty.mp4",
+      "input_sha256": "c435526c0872d5eb02a570c194464b73a87d29a2948295cb23d263f2407bbdcd",
+      "output_bytes": 354506,
+      "input_bytes": 1213748,
+      "decoded_frames": 240,
+      "video_bps": 705738
+    },
+    {
+      "encoded_sha256": "613d6692d38cebe9765854c7d7da3dfc437cee899304b6d5d684f7e67061f4ee",
+      "ssim": 0.954845,
+      "psnr": 35.466792,
+      "aac": "SHA256=d737243687fc4eff97e2e0d5f5d95444b9757c24edcde48fb793ebddcecbc2b4",
+      "file": "source.mp4",
+      "input_sha256": "8c35169e6ff37c3b283695ffeeddb01f87b4c4d0b39521b59ab5592eb7553dc2",
+      "output_bytes": 347432,
+      "input_bytes": 1164521,
+      "decoded_frames": 180,
+      "video_bps": 356580
+    },
+    {
+      "encoded_sha256": "eeceb45b7196ebcb65e41dffc8a2c3f2370ba35be7bcfe431d9f10bee509ee3b",
+      "ssim": 0.97442,
+      "psnr": 37.664248,
+      "file": "tenbit.mp4",
+      "input_sha256": "f9551a24cd92c083f2c5a4abd130b548e6fcc55d63e991a146d601a1fda390aa",
+      "output_bytes": 94221,
+      "input_bytes": 315089,
+      "decoded_frames": 48,
+      "video_bps": 373408
+    },
+    {
+      "encoded_sha256": "b1d112d57d46d6c70141223fa99ee429805e6a08452410c149a0c9217f94fc76",
+      "ssim": 0.96987,
+      "psnr": 37.152456,
+      "file": "thirty.mp4",
+      "input_sha256": "d7496d4d401fe4556762b64db685a7f7ddf5677e9e4d8d47ff6ed722f4ecdf8f",
+      "output_bytes": 217175,
+      "input_bytes": 737404,
+      "decoded_frames": 120,
+      "video_bps": 432036
+    },
+    {
+      "encoded_sha256": "613d6692d38cebe9765854c7d7da3dfc437cee899304b6d5d684f7e67061f4ee",
+      "ssim": 0.954845,
+      "psnr": 35.466792,
+      "aac": "SHA256=d737243687fc4eff97e2e0d5f5d95444b9757c24edcde48fb793ebddcecbc2b4",
+      "file": "upload",
+      "input_sha256": "8c35169e6ff37c3b283695ffeeddb01f87b4c4d0b39521b59ab5592eb7553dc2",
+      "output_bytes": 347432,
+      "input_bytes": 1164521,
+      "decoded_frames": 180,
+      "video_bps": 356580
+    }
+  ],
+  "linux_cli": {
+    "gnu_arm64": {
+      "total": 6,
+      "workers": 1,
+      "seconds": 9.134,
+      "memory_peak": 67678208,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "ffmpeg": "352e632ed0d7064c41f331d1fb0c339b4251efb533312adf24abb9bd1f8649c2",
+      "ffprobe": "3d2b177fd669315a4f6277d754561e22aa67e621111dcb8b07e9ad1600108f48"
+    },
+    "gnu_amd64": {
+      "total": 6,
+      "workers": 1,
+      "seconds": 17.152,
+      "memory_peak": 66596864,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "ffmpeg": "edafaf55efbaafb11786acf59848eab260bc23487e24edbf671244310c53422c",
+      "ffprobe": "b7c642b12fd1a710db8035346247f9e9b0271bb32bc8427482352a0b6bef5e09"
+    },
+    "musl_arm64": {
+      "total": 6,
+      "workers": 1,
+      "seconds": 6.104,
+      "memory_peak": 73084928,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "ffmpeg": "6994ee08e591c01bb71758be9e61b33b85097c9dd5c4046ac9aca45c0bd90e9d",
+      "ffprobe": "015ca1b57c536a0fcafcc1abdb05e71db13fc4f20187a5d01e8bf88c986545b7"
+    },
+    "musl_amd64": {
+      "total": 6,
+      "workers": 1,
+      "seconds": 9.712,
+      "memory_peak": 73314304,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "ffmpeg": "c6a9cc425545e82b07feb20956ee98a053ce32315da31f89dd840c7046a1df31",
+      "ffprobe": "0575facfc7581f7260d363865b67779b9a4a2793373102712f43f4f8258a4e5d"
+    }
+  },
+  "linux_api": {
+    "seconds": 85.24,
+    "final": true,
+    "result": "workers=16 loops=1500 packets=4272000 frames=864000 samples=3456000000",
+    "rss_peak": 29048832,
+    "rss_last_sample": 27312128,
+    "memory_peak": 56033280,
+    "library": "711b1bc9d1302f3565629f19af1de8e080ff7d7c7cf11e5c3e5e92eacf45ac52",
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    }
+  },
+  "intermediate": {
+    "mixed": {
+      "completed": 9970,
+      "cpu_seconds": 1077.632013,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "ffmpeg": "b431173068d407780adf706b161b409901b3af2c9982b2e3fca7b5f1ee29d8e6",
+      "ffprobe": "24582bab74986266aeace82325f43f6ac3495e4d1dd1bf42a7431bbcc191aa3f",
+      "final": true,
+      "hashes": {
+        "audio": "27e125feba680b972c7cabf07b2ec856752f675f9003a5956372e2e0f163d249",
+        "clip": "fdfa0e66f8ac15c5d86d93483c2eccbb3f693b1bc9bf0d23ef47190b3cb87580",
+        "filter": "971ab176f232cde98680c8c52e46e21c6bc3530032de72e9c22780a1d79589b4",
+        "probe": "3.000000",
+        "transcode": "0d04313fe4c30123ae9c8982b498923a7817e0d573b6cfe58db360714f4f9610"
+      },
+      "jobs": {
+        "audio": 1994,
+        "clip": 1994,
+        "filter": 1994,
+        "probe": 1994,
+        "transcode": 1994
+      },
+      "memory_current": 65429504,
+      "memory_peak": 455139328,
+      "p50_ms": 379,
+      "p95_ms": 8642,
+      "p99_ms": 12617,
+      "peak_sample": 451006464,
+      "seconds": 606.99,
+      "throttled": 3764,
+      "workers": 32
+    },
+    "service": {
+      "total": 300,
+      "workers": 8,
+      "seconds": 314.568,
+      "memory_peak": 194330624,
+      "memory_events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "ffmpeg": "85489525cea4f3a45e33d170fea87f61b3dcba5e9346ec6372a267d9819c3f8c",
+      "ffprobe": "67e6232b81e1a261f298057f5c21f0ca4e2977c535b6d82a12c699762adb0446"
+    }
+  },
+  "linux_libraries": {
+    "aarch64": "711b1bc9d1302f3565629f19af1de8e080ff7d7c7cf11e5c3e5e92eacf45ac52",
+    "x86_64": "8ef25dd6cbbcdf354aa40740691f63c91a9e92baaee841c51457efea11c2499c"
+  }
+}

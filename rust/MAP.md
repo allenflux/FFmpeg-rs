@@ -1,12 +1,12 @@
 # FFmpeg 9.1.git 迁移记录
 
-本轮新增 1,640 项 Rust 路径的 FATE 通过记录，仍有 4,629 项未通过或未验证。
+[本轮压缩服务回归](SERVICE.md)覆盖输入限制、输出大小控制、编码参数与容器内 High 10 解码。六个合成输入的业务流程已通过。新增 63 个 Rust 路径的 FATE 通过记录，仍有 4,566 项未通过或未验证。
 
 [非硬件 FATE 实测](FATE.md)区分原生辅助程序、Rust CLI 和公开 API。已验证的目标及未覆盖部分可在[逐项报告](fate-results.tsv)中查询。
 
 基准为 FFmpeg 提交 `a969c0ca8ab42e99afa652baf1b724a241893a39` 的一份 64 位 Linux 构建。项目提供 Rust 编写的命令行程序和动态库兼容接口。构建媒体处理程序时无需链接原版 FFmpeg。原版源码、头文件、动态库与 C 客户端只用于离线核对。
 
-**基准的 1,140 个导出名称已全部覆盖。** 这个数字包括数据对象和 46 个以 `avpriv_` 开头的私有符号。它不衡量编解码器、滤镜、协议、结构字段或参数组合的覆盖率。尚未用上层服务的完整调用和生产素材验证直接替换。
+**基准的 1,140 个导出名称已全部覆盖。** 这个数字包括数据对象和 46 个以 `avpriv_` 开头的私有符号。它不衡量编解码器、滤镜、协议、结构字段或参数组合的覆盖率。已用一个 Java 调用方复验压缩流程，尚未覆盖所有上层业务与生产素材。
 
 ## Linux 动态库
 
@@ -111,7 +111,7 @@ RTX 5090 上使用独立测试构建，4 路并发完成 3,535 次 [CUDA 设备]
 ## 对应上游实现与调用边界
 
 - [像素转换](../src/convert/pixels.rs)与[重采样](../src/filtergraph/scale.rs)对照 libavfilter/vsrc_testsrc.c、libswscale 的 input.c、output.c、swscale.c、swscale_unscaled.c 和 yuv2rgb.c。测试源只生成一次静态图，帧时间戳单独递增。转换复用描述表，色度尺寸向上取整，水平核按行缓存。[裸图像差分](../tests/pixel_compare.py)使用两帧不同数据检查尾行、大小端、位移、透明度及失败状态。
-- [Annex B 拆包](../src/media/annexb.rs)按访问单元读入。[H.264 解码](../src/video/avc.rs)使用 Rust 的 OxideAV，既有容器路径保持原有解码器。裸码流缺少容器显示时间戳，暂不支持流复制和动态分辨率切换。输入侧定位、单色扩展为 4:2:0 等仍与原版有差别。
+- [Annex B 拆包](../src/media/annexb.rs)按访问单元读入。[H.264 解码](../src/video/avc.rs)使用 Rust 的 OxideAV，容器内逐行 4:2:0 High 10 及启用严格错误处理的部分 AVC 流也使用该后端。裸码流缺少容器显示时间戳，暂不支持流复制和动态分辨率切换。输入侧定位、单色扩展为 4:2:0 等仍与原版有差别。
 - [音频图](../src/filtergraph/ffi/frames/audio/plan.rs)增加 afade、asetrate、aselect、apad、pan、crystalizer、extrastereo、dcshift、earwax、adelay、aecho。单入单出，apad 要求有限补齐。多路 amix 和多输出 aselect 尚未实现。[混音矩阵](../src/convert/resample/matrix.rs)支持自定义映射，当前音频转换主路径最多 8 声道。
 - [查询与预卷](../src/probe/scan/input.rs)增加裸 PCM、裸图像、CAF、ADTS、Matroska 多帧块与 Ogg 定位。TS Opus 的专用处理限单轨、每个 PES 一个访问单元。
 - [选项深复制](../src/filtergraph/ffi/options/generic.rs)在分配前分离浅拷贝的所有动态字段，避免中途失败时清理源对象。另校验 PAL8 与单色图像平面、加密信息首次追加、极小浮点数和 HEVC MIME 字符串。截断的 hvcC 记录仍有接受条件和错误码差异。
