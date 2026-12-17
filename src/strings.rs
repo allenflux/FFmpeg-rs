@@ -1,7 +1,7 @@
 //! FFmpeg 字符串接口逐字节处理，文件名和元数据不要求是有效 UTF-8。
 use crate::{
-    avutil::{av_malloc, av_strdup},
-    utility::log::body,
+    avutil::{av_malloc, av_mallocz, av_realloc, av_strdup},
+    utility::log::text,
 };
 use std::{
     ffi::{CStr, c_char},
@@ -72,12 +72,25 @@ unsafe extern "C" fn av_strlcat(dst: Out, src: Str, n: usize) -> usize {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_strlcatf(dst: Out, n: usize, fmt: Str, args: ...) -> usize {
     // SAFETY: 变参类型由格式串约定，格式化后再追加。
-    unsafe { cat(dst, n, &body(fmt, args)) }
+    unsafe {
+        let len = bytes(dst).len();
+        let room = n.saturating_sub(len);
+        let (data, logical) = text(fmt, args, room.saturating_sub(1));
+        if room > 0 && !dst.is_null() {
+            copy(dst.add(len), room, &data);
+        }
+        len.saturating_add(logical)
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_asprintf(fmt: Str, args: ...) -> Out {
     // SAFETY: 本次调用中消费参数表，返回可由 av_free 释放的独立副本。
-    unsafe { join(&[&body(fmt, args)]) }
+    let (data, logical) = unsafe { text(fmt, args, i32::MAX as usize) };
+    if data.len() == logical {
+        join(&[&data])
+    } else {
+        null_mut()
+    }
 }
 unsafe fn prefix(s: Str, p: Str, out: *mut Str, fold: bool) -> i32 {
     if s.is_null() || p.is_null() {
@@ -199,54 +212,74 @@ unsafe extern "C" fn av_strireplace(src: Str, from: Str, to: Str) -> Out {
         dst.cast()
     }
 }
+// 与 av_get_token 一致，反斜线保护下一个字节，单引号保护一段原文。
+// 只移除未受保护的首尾空白。输出缓冲区至少比剩余输入多一个字节。
+pub(crate) fn token(input: &mut &[u8], separators: &[u8], out: &mut [u8]) -> usize {
+    const SPACE: &[u8] = b" \n\t\r";
+    let mut n = 0;
+    let mut keep = 0;
+    while input.first().is_some_and(|b| SPACE.contains(b)) {
+        *input = &input[1..];
+    }
+    while let Some((&b, rest)) = input.split_first() {
+        if separators.contains(&b) {
+            break;
+        }
+        *input = rest;
+        match b {
+            b'\\' if !rest.is_empty() => {
+                out[n] = rest[0];
+                n += 1;
+                *input = &rest[1..];
+                keep = n;
+            }
+            b'\'' => {
+                while let Some((&quoted, rest)) = input.split_first() {
+                    *input = rest;
+                    if quoted == b'\'' {
+                        keep = n;
+                        break;
+                    }
+                    out[n] = quoted;
+                    n += 1;
+                }
+            }
+            _ => {
+                out[n] = b;
+                n += 1;
+            }
+        }
+    }
+    while n > keep && SPACE.contains(&out[n - 1]) {
+        n -= 1;
+    }
+    out[n] = 0;
+    n
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_get_token(slot: *mut Str, term: Str) -> Out {
-    if slot.is_null() {
-        return null_mut();
-    }
-    // SAFETY: 返回独立分配的字符数组，游标仍借用原始字符串。
+    // SAFETY: slot 由调用方独占，原输入和分隔符在本次调用期间以零结尾。
     unsafe {
-        let s = bytes(*slot);
-        let stop = bytes(term);
-        let ws = b" \t\r\n";
-        let out = av_malloc(s.len() + 1).cast::<u8>();
+        if slot.is_null() || (*slot).is_null() {
+            return null_mut();
+        }
+        let mut input = bytes(*slot);
+        let capacity = input.len() + 1;
+        let out = av_mallocz(capacity).cast::<u8>();
         if out.is_null() {
             return null_mut();
         }
-        let mut i = s.iter().take_while(|c| ws.contains(c)).count();
-        let (mut pos, mut keep) = (0, 0);
-        while i < s.len() && !stop.contains(&s[i]) {
-            let b = s[i];
-            i += 1;
-            match b {
-                b'\\' if i < s.len() => {
-                    *out.add(pos) = s[i];
-                    i += 1;
-                    pos += 1;
-                    keep = pos
-                }
-                b'\'' => {
-                    while i < s.len() && s[i] != b'\'' {
-                        *out.add(pos) = s[i];
-                        pos += 1;
-                        i += 1
-                    }
-                    if i < s.len() {
-                        i += 1;
-                        keep = pos
-                    }
-                }
-                _ => {
-                    *out.add(pos) = b;
-                    pos += 1
-                }
+        let buffer = std::slice::from_raw_parts_mut(out, capacity);
+        let len = token(&mut input, bytes(term), buffer);
+        *slot = input.as_ptr().cast();
+        // 令小字段只保留实际使用的空间。缩容失败也不丢失已经解析好的内容。
+        if len + 1 < capacity {
+            let small = av_realloc(out.cast(), len + 1);
+            if !small.is_null() {
+                return small.cast();
             }
         }
-        while pos > keep && ws.contains(&*out.add(pos - 1)) {
-            pos -= 1
-        }
-        *out.add(pos) = 0;
-        *slot = (*slot).wrapping_add(i);
         out.cast()
     }
 }
@@ -319,7 +352,7 @@ unsafe extern "C" fn av_append_path_component(path: Str, extra: Str) -> Out {
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_match_name(name: Str, names: Str) -> i32 {
+pub(crate) unsafe extern "C" fn av_match_name(name: Str, names: Str) -> i32 {
     if name.is_null() || names.is_null() {
         return 0;
     }
@@ -459,30 +492,29 @@ unsafe extern "C" fn av_utf8_decode(
         }
     }
 }
-fn uuid(s: &[u8]) -> Option<[u8; 16]> {
-    if s.len() != 36 {
-        return None;
+unsafe fn parse_uuid(s: &[u8], dst: *mut u8) -> i32 {
+    if s.len() != 36 || dst.is_null() {
+        return -22;
     }
-    let mut id = [0; 16];
+    let mut id = [0u8; 16];
     let mut pos = 0;
+    let mut written = 0;
     for (i, x) in id.iter_mut().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
             pos += 1
         }
         let digit = |b: u8| (b as char).to_digit(16).map(|x| x as u8);
-        *x = digit(s[pos])? << 4 | digit(s[pos + 1])?;
-        pos += 2
+        let (Some(hi), Some(lo)) = (digit(s[pos]), digit(s[pos + 1])) else {
+            break;
+        };
+        *x = hi << 4 | lo;
+        written += 1;
+        pos += 2;
     }
-    Some(id)
-}
-unsafe fn parse_uuid(s: &[u8], dst: *mut u8) -> i32 {
-    let Some(id) = uuid(s) else { return -22 };
-    if dst.is_null() {
-        return -22;
-    }
-    // SAFETY: AVUUID 固定占 16 个字节。
-    unsafe { dst.cast::<[u8; 16]>().write(id) }
-    0
+    // SAFETY: 目标为 16 字节 AVUUID。原版遇到无效字符时保留完整解析的字节，
+    // 当前半字节和后续未解析部分都不能覆盖。
+    unsafe { ptr::copy_nonoverlapping(id.as_ptr(), dst, written) };
+    if written == id.len() { 0 } else { -22 }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_uuid_parse_range(p: Str, end: Str, dst: *mut u8) -> i32 {

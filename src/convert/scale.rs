@@ -42,8 +42,8 @@ extern "C" fn sws_isSupportedEndiannessConversion(_fmt: i32) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
-extern "C" fn sws_test_hw_format(_fmt: i32) -> i32 {
-    0
+extern "C" fn sws_test_hw_format(fmt: i32) -> i32 {
+    i32::from(fmt == -1)
 }
 #[unsafe(no_mangle)]
 extern "C" fn sws_test_colorspace(space: i32, _out: i32) -> i32 {
@@ -147,6 +147,8 @@ impl SwsOptions {
             && matches!(self.chroma(), 1..=4 | 7)
             && self.flags & (1 << 19) == 0
             && self.params.iter().all(|x| x.is_finite())
+            && descriptor(self.sf).is_some()
+            && descriptor(self.df).is_some()
             && av_image_get_buffer_size(self.sf, self.sw, self.sh, 1) > 0
             && av_image_get_buffer_size(self.df, self.dw, self.dh, 1) > 0
     }
@@ -236,6 +238,8 @@ unsafe extern "C" fn sws_init_context(p: *mut Sws, sf: *mut c_void, df: *mut c_v
         return EINVAL;
     };
     s.stage = None;
+    s.opt.src_range |= full_range(s.opt.sf);
+    s.opt.dst_range |= full_range(s.opt.df);
     s.initialized = sf.is_null() && df.is_null() && s.opt.valid();
     if s.initialized { 0 } else { EINVAL }
 }
@@ -269,6 +273,8 @@ unsafe extern "C" fn sws_getCachedContext(
             dh,
             df,
             flags: flags as u32,
+            src_range: full_range(sf),
+            dst_range: full_range(df),
             params,
             ..Default::default()
         };
@@ -841,12 +847,68 @@ unsafe extern "C" fn sws_scale(
     o.dh
 }
 
+fn full_range(fmt: i32) -> i32 {
+    i32::from(
+        descriptor(fmt).is_some_and(|d| d.flags & RGB != 0) || matches!(fmt, 8 | 12..=14 | 32),
+    )
+}
+
+#[derive(PartialEq)]
+struct FrameColor {
+    range: i32,
+    space: i32,
+    primaries: i32,
+    transfer: i32,
+    location: i32,
+}
+
+impl FrameColor {
+    // 无色度子采样时忽略采样位置。RGB 与灰度帧不采纳无关的 YUV 矩阵。
+    fn read(f: &AvFrame) -> Option<Self> {
+        let d = descriptor(f.format)?;
+        let gray = d.count < 3;
+        Some(Self {
+            range: if full_range(f.format) != 0 {
+                2
+            } else {
+                f.color_range
+            },
+            space: if d.flags & RGB != 0 {
+                0
+            } else if gray {
+                2
+            } else {
+                f.colorspace
+            },
+            primaries: if gray { 2 } else { f.color_primaries },
+            transfer: f.color_trc,
+            location: if d.sx == 0 && d.sy == 0 {
+                0
+            } else {
+                f.chroma_location
+            },
+        })
+    }
+    fn valid(&self, out: i32) -> bool {
+        sws_test_colorspace(self.space, out) != 0
+            && sws_test_primaries(self.primaries, out) != 0
+            && sws_test_transfer(self.transfer, out) != 0
+            && (0..=2).contains(&self.range)
+            && (0..=6).contains(&self.location)
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sws_test_frame(frame: *const AvFrame, out: i32) -> i32 {
     // SAFETY: 仅在当前调用中读取帧的描述字段。
-    unsafe { frame.as_ref() }.map_or(0, |f| {
-        sws_test_format(f.format, out) & sws_test_colorspace(f.colorspace, out)
-    })
+    let Some(f) = (unsafe { frame.as_ref() }) else {
+        return 0;
+    };
+    i32::from(
+        f.width > 0
+            && f.height > i32::from(f.flags & 8 != 0)
+            && FrameColor::read(f).is_some_and(|c| c.valid(out)),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -855,14 +917,22 @@ unsafe extern "C" fn sws_is_noop(dst: *const AvFrame, src: *const AvFrame) -> i3
     let (Some(a), Some(b)) = (unsafe { (src.as_ref(), dst.as_ref()) }) else {
         return 0;
     };
+    let (Some(mut src), Some(mut dst)) = (FrameColor::read(a), FrameColor::read(b)) else {
+        return 0;
+    };
+    // 只有一端明确指定色度位置时，另一端沿用该位置。
+    if src.location == 0 {
+        src.location = dst.location
+    }
+    if dst.location == 0 {
+        dst.location = src.location
+    }
     i32::from(
         a.width == b.width
             && a.height == b.height
             && a.format == b.format
-            && a.colorspace == b.colorspace
-            && a.color_range == b.color_range
-            && a.color_trc == b.color_trc
-            && a.color_primaries == b.color_primaries,
+            && (a.flags ^ b.flags) & 8 == 0
+            && src == dst,
     )
 }
 
@@ -883,13 +953,16 @@ unsafe extern "C" fn sws_frame_setup(p: *mut Sws, dst: *const AvFrame, src: *con
         return EINVAL;
     }
     if !s.initialized {
-        if sws_test_colorspace(a.colorspace, 0) == 0 || sws_test_colorspace(b.colorspace, 1) == 0 {
+        let (Some(input), Some(output)) = (FrameColor::read(a), FrameColor::read(b)) else {
+            return EINVAL;
+        };
+        if !input.valid(0) || !output.valid(1) {
             return EINVAL;
         }
-        o.src_range = i32::from(a.color_range == 2);
-        o.dst_range = i32::from(b.color_range == 2);
-        s.input = *matrix(a.colorspace);
-        s.output = *matrix(b.colorspace);
+        o.src_range = i32::from(input.range == 2);
+        o.dst_range = i32::from(output.range == 2);
+        s.input = *matrix(input.space);
+        s.output = *matrix(output.space);
         s.opt = o;
     }
     0

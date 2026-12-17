@@ -3,6 +3,7 @@
 //! 只支持本库分配的对象。公开结构的未移植字段不能用来安装外部回调或硬件设备。
 
 mod audio;
+mod avc_cpu;
 mod bsf;
 pub(super) mod catalog;
 mod dct;
@@ -35,6 +36,29 @@ use std::collections::VecDeque;
 
 const H264: i32 = 27;
 const HEVC: i32 = 172;
+
+// 只读流描述里的原始配置，不为探测首帧提前分配解码器的参考图像。
+pub(super) fn stream_info(p: &mut Parameters, data: &[u8]) {
+    match p.codec_id {
+        H264 if data.len() <= 1 << 20 => {
+            if data.first() == Some(&1) {
+                if let Some(cfg) = avc::parse_avcc(data) {
+                    headers::avc_info(&cfg.headers_annexb, p);
+                }
+            } else if data
+                .windows(3)
+                .filter(|w| *w == [0, 0, 1])
+                .nth(4096)
+                .is_none()
+            {
+                headers::avc_info(data, p);
+            }
+        }
+        86018 => headers::aac_info(data, p),
+        _ => (),
+    }
+}
+
 #[cfg(target_os = "macos")]
 const AGAIN: i32 = -35;
 #[cfg(not(target_os = "macos"))]
@@ -312,7 +336,15 @@ impl AvFrame {
 
     unsafe fn require_host(&self) -> Result<(), i32> {
         // SAFETY: 在帧引用被调用者持有期间检查其所有缓冲，防止只改 format 后误读显存。
-        if self.hardware() || self.buf.iter().any(|&p| unsafe { device_buffer(p) }) {
+        let extra = unsafe { self.extra_refs()? };
+        if self.hardware()
+            || self
+                .buf
+                .iter()
+                .chain(extra)
+                // SAFETY: 所有引用已经由当前帧持有，只查询其私有缓冲的类型。
+                .any(|&p| unsafe { device_buffer(p) })
+        {
             Err(ENOSYS)
         } else {
             Ok(())
@@ -353,14 +385,17 @@ pub(crate) unsafe extern "C" fn av_frame_unref(p: *mut AvFrame) {
     // SAFETY: 仅接收本库的帧和引用，调用方在此期间不能并发访问。
     unsafe {
         if let Some(f) = p.as_mut() {
+            // 回调可观察释放顺序。边带先于像素缓冲，用户引用最后释放。
+            frame_side::av_frame_side_data_free(&mut f.side_data, &mut f.nb_side_data);
             for buf in &mut f.buf {
                 av_buffer_unref(buf);
             }
-            frame_side::av_frame_side_data_free(&mut f.side_data, &mut f.nb_side_data);
+            f.unref_extra();
             crate::dict::av_dict_free((&raw mut f.metadata).cast());
-            crate::convert::layout::av_channel_layout_uninit(&mut f.ch_layout);
-            av_buffer_unref(&mut f.opaque_ref);
             av_buffer_unref(&mut f.hw_frames_ctx);
+            av_buffer_unref(&mut f.opaque_ref);
+            queues::pools::av_refstruct_unref(&mut f.private_ref);
+            crate::convert::layout::av_channel_layout_uninit(&mut f.ch_layout);
             f.reset();
         }
     }
@@ -410,9 +445,11 @@ extern "C" fn avcodec_alloc_context3(codec: *const c_void) -> *mut CodecContext 
             c.execute = utils::avcodec_default_execute as *const c_void;
             c.execute2 = utils::avcodec_default_execute2 as *const c_void;
             c.thread_count = 1;
-            c.color_primaries = 2;
-            c.color_trc = 2;
-            c.colorspace = 2;
+            if c.codec_type != 1 {
+                c.color_primaries = 2;
+                c.color_trc = 2;
+                c.colorspace = 2;
+            }
             c.profile = -99;
             c.level = -99;
             c.sample_fmt = -1;
@@ -522,9 +559,11 @@ unsafe extern "C" fn avcodec_parameters_to_context(
     c.profile = s.profile;
     c.level = s.level;
     c.field_order = s.field_order;
-    c.color_primaries = s.color_primaries;
-    c.color_trc = s.color_trc;
-    c.colorspace = s.color_space;
+    if s.codec_type == 0 {
+        c.color_primaries = s.color_primaries;
+        c.color_trc = s.color_trc;
+        c.colorspace = s.color_space;
+    }
     c.color_range = s.color_range;
     c.chroma_sample_location = s.chroma_location;
     c.has_b_frames = s.video_delay;
@@ -667,16 +706,28 @@ struct Timing {
     dts: i64,
     duration: i64,
     key: bool,
-    tb: Ratio,
+}
+
+struct Picture {
+    video: VideoFrame,
+    time: Timing,
+    pict_type: i32,
+    discard: bool,
+    messages: Vec<Vec<u8>>,
+}
+
+enum VideoBackend {
+    Avc(Box<avc_cpu::Avc>),
+    Other(Box<dyn Decoder>),
 }
 
 struct State {
-    decoder: Box<dyn Decoder>,
+    decoder: VideoBackend,
     prefix: usize,
     hevc: bool,
     headers: Vec<u8>,
     drained: bool,
-    pending: Option<VideoFrame>,
+    pending: Option<Picture>,
     timing: VecDeque<Timing>,
     reorder: Option<i32>,
 }
@@ -725,31 +776,33 @@ impl State {
             headers::reorder(&headers)
         };
         let mut headers = headers;
-        let mut decoder = if hardware::identify(c.codec).is_some() {
-            crate::gpu::decoder(id, c.device).map_err(|_| ENOSYS)?
+        let device = hardware::identify(c.codec).is_some();
+        let decoder = if !hevc && !device {
+            VideoBackend::Avc(Box::new(avc_cpu::Avc::new(c.has_b_frames)))
         } else {
-            let mut registry = CodecRegistry::new();
-            if hevc {
-                rff_codec_hevc::register(&mut registry);
+            let mut decoder = if device {
+                crate::gpu::decoder(id, c.device).map_err(|_| ENOSYS)?
             } else {
-                rff_codec_h264::register(&mut registry);
-            }
-            registry.find_decoder(id).map_err(media_error)?
+                let mut registry = CodecRegistry::new();
+                rff_codec_hevc::register(&mut registry);
+                registry.find_decoder(id).map_err(media_error)?
+            };
+            decoder
+                .configure(&CodecParams {
+                    codec_id: id,
+                    // 硬件接口直接接收 Annex B，参数集在送入首包时附加一次。
+                    extradata: if device {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut headers)
+                    },
+                    width: c.width as u32,
+                    height: c.height as u32,
+                    ..Default::default()
+                })
+                .map_err(media_error)?;
+            VideoBackend::Other(decoder)
         };
-        decoder
-            .configure(&CodecParams {
-                codec_id: id,
-                // 硬件接口直接接收 Annex B，参数集在送入首包时附加一次。
-                extradata: if hardware::identify(c.codec).is_some() {
-                    Vec::new()
-                } else {
-                    std::mem::take(&mut headers)
-                },
-                width: c.width as u32,
-                height: c.height as u32,
-                ..Default::default()
-            })
-            .map_err(media_error)?;
         Ok(Self {
             decoder,
             prefix,
@@ -762,12 +815,36 @@ impl State {
         })
     }
 
-    fn receive(&mut self) -> Result<VideoFrame, i32> {
+    fn receive(&mut self) -> Result<Picture, i32> {
         if let Some(frame) = self.pending.take() {
             return Ok(frame);
         }
-        match self.decoder.receive_frame() {
-            Ok(Frame::Video(frame)) => Ok(frame),
+        let decoder = match &mut self.decoder {
+            VideoBackend::Avc(decoder) => return decoder.receive(self.drained),
+            VideoBackend::Other(decoder) => decoder,
+        };
+        match decoder.receive_frame() {
+            Ok(Frame::Video(video)) => {
+                let pts = video.pts.unwrap_or(NOPTS);
+                let time = self
+                    .timing
+                    .iter()
+                    .position(|t| t.pts == pts)
+                    .and_then(|i| self.timing.remove(i))
+                    .unwrap_or(Timing {
+                        pts,
+                        dts: NOPTS,
+                        duration: 0,
+                        key: false,
+                    });
+                Ok(Picture {
+                    video,
+                    time,
+                    pict_type: 0,
+                    discard: false,
+                    messages: Vec::new(),
+                })
+            }
             Ok(_) => Err(INVALID),
             Err(Error::Again) => Err(AGAIN),
             Err(e) => Err(media_error(e)),
@@ -779,7 +856,9 @@ impl State {
             return Err(EOF);
         }
         let Some(pkt) = p.filter(|p| p.size != 0 || !p.data.is_null()) else {
-            self.decoder.flush();
+            if let VideoBackend::Other(decoder) = &mut self.decoder {
+                decoder.flush();
+            }
             self.drained = true;
             return Ok(());
         };
@@ -816,12 +895,20 @@ impl State {
         } else {
             None
         };
+        let decoder = match &mut self.decoder {
+            VideoBackend::Avc(decoder) => {
+                decoder.send(&data, pkt)?;
+                self.reorder = reorder.or(self.reorder);
+                return Ok(());
+            }
+            VideoBackend::Other(decoder) => decoder,
+        };
         let mut input = rff_core::Packet::from_data(0, data);
         input.pts = (pkt.pts != NOPTS).then_some(pkt.pts);
         input.dts = (pkt.dts != NOPTS).then_some(pkt.dts);
         input.duration = pkt.duration;
         input.flags.keyframe = pkt.flags & 1 != 0;
-        self.decoder.send_packet(&input).map_err(media_error)?;
+        decoder.send_packet(&input).map_err(media_error)?;
         self.reorder = reorder.or(self.reorder);
         // H.264 的显示重排最多保留 16 帧。限制无图像配置包导致的时间戳积压。
         if self.timing.len() == 32 {
@@ -832,7 +919,6 @@ impl State {
             dts: pkt.dts,
             duration: pkt.duration,
             key: input.flags.keyframe,
-            tb: pkt.time_base,
         });
         Ok(())
     }
@@ -911,7 +997,12 @@ unsafe extern "C" fn avcodec_open2(
         } else {
             0
         };
-        c.sw_pix_fmt = c.pix_fmt;
+        if c.state.is_some() {
+            c.coded_width = c.width;
+            c.coded_height = c.height;
+        } else {
+            c.sw_pix_fmt = c.pix_fmt;
+        }
         Ok(())
     })
 }
@@ -935,10 +1026,14 @@ unsafe extern "C" fn avcodec_flush_buffers(p: *mut CodecContext) {
             .ok()
             .and_then(Result::ok);
     } else if c.audio.as_ref().is_some_and(audio::Session::decoding) {
-        c.audio = None;
+        let old = c.audio.take();
         c.audio = catch_unwind(AssertUnwindSafe(|| audio::Session::open(c, false)))
             .ok()
             .and_then(Result::ok);
+        // 上游清空包与解码状态，但跨帧的跳过计数仍生效。
+        if let (Some(dec), Some(prev)) = (&mut c.audio, old) {
+            dec.reset(&prev);
+        }
     }
 }
 
@@ -977,7 +1072,8 @@ unsafe extern "C" fn avcodec_receive_frame_flags(
     let (Some(c), Some(f)) = (unsafe { (p.as_mut(), frame.as_mut()) }) else {
         return EINVAL;
     };
-    if flags != 0 {
+    // 此处不使用 FFmpeg 的帧级线程队列，SYNCHRONOUS 与常规接收走同一条路径。
+    if flags & !1 != 0 {
         return ENOSYS;
     }
     guarded(|| {
@@ -990,20 +1086,33 @@ unsafe extern "C" fn avcodec_receive_frame_flags(
             return Ok(());
         }
         let s = c.state.as_mut().ok_or(EINVAL)?;
-        f.fill(s.receive()?)?;
-        if let Some(i) = s.timing.iter().position(|t| t.pts == f.pts)
-            && let Some(t) = s.timing.remove(i)
-        {
-            f.pkt_dts = t.dts;
-            f.duration = t.duration;
-            f.time_base = t.tb;
-            if t.key {
-                f.flags |= 2;
+        let picture = s.receive()?;
+        f.fill(picture.video)?;
+        f.pkt_dts = picture.time.dts;
+        f.duration = picture.time.duration;
+        f.pict_type = picture.pict_type;
+        if picture.time.key {
+            f.flags |= 2;
+        }
+        if f.pts == NOPTS {
+            f.best_effort_timestamp = f.pkt_dts;
+        }
+        for msg in &picture.messages {
+            // SAFETY: 未注册 SEI 各自持有独立条目，调用者可在解码上下文释放后保留帧。
+            unsafe {
+                let side = frame_side::av_frame_new_side_data(f, 20, msg.len());
+                if side.is_null() {
+                    av_frame_unref(f);
+                    return Err(ENOMEM);
+                }
+                ptr::copy_nonoverlapping(msg.as_ptr(), (*side).data, msg.len());
             }
         }
-        if c.pkt_timebase.num > 0 && c.pkt_timebase.den > 0 {
-            f.time_base = c.pkt_timebase;
-        }
+        f.chroma_location = c.chroma_sample_location;
+        f.color_range = c.color_range;
+        f.color_primaries = c.color_primaries;
+        f.color_trc = c.color_trc;
+        f.colorspace = c.colorspace;
         f.sample_aspect_ratio = c.sample_aspect_ratio;
         c.width = f.width;
         c.height = f.height;

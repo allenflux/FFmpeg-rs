@@ -2,11 +2,13 @@
 
 **当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
 
-**固定 Linux 基准的同名导出已达 1,140/1,140。** 本轮补齐了原先缺少的 671 个名称。两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 38 个 C ABI 客户端和 8 个原版示例的运行检查，其中 25 组客户端还做了 rust-anything 录制回放。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
+**固定 Linux 基准的同名导出已达 1,140/1,140。** 两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 64 个 C ABI 客户端和 8 个原版示例的运行检查，其中 62 组客户端做了 rust-anything 录制回放。Linux ARM64 加入私有设备测试后，63 组程序先链接原版，再切换到 Rust 库运行，直接引用 1,128 个不同名称。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
 
 **请勿覆盖系统动态库或将兼容库路径写入全局加载器配置。** 先按[移植清单](rust/MAP.md)核对业务需要的编解码器、设备和参数，再对照[验证结果和已知差异](rust/VALIDATION.md)在隔离进程里回放实际调用。
 
 媒体处理与兼容层使用 Rust 编写。Cargo 构建不需要原工程、C 版 FFmpeg、x264 或 OpenH264。原版头文件、C 示例和独立解码器只用于对照测试。兼容接口 `av_hex_dump` 和 `av_pkt_dump2` 通过系统运行时的 `fwrite` 写入调用者传入的 `FILE *`。Linux 静态 CLI 使用 Rust 目标自带的 musl 运行时，GNU 版和 macOS 版使用系统运行时。NVIDIA 功能还需要机器安装的驱动。
+
+[WAV 封装接口](src/avformat/output/wave_aac.rs)增加了通过 libavformat 写入单轨 AAC 的路径，支持文件和自定义 AVIO。当前范围限 32 位 RIFF 文件长度。这个扩展不包括命令行的 AAC→WAV 流复制、RF64 或该格式的 AAC 读回。
 
 ## 快速试用
 
@@ -41,7 +43,7 @@ target/release/ffmpeg -y -i tests/fixtures/av.mp4 -t 1 -c:v vp9 -c:a libopus tar
 
 ### DASH 和 WebM 的已知差异
 
-DASH 逐轨缓存当前分片，视频在关键帧切分。实际分片可能比请求时长更长。超过内存预算会停止写入，可缩短分片或关键帧间隔。3 秒样片的 AAC 末包保留 640 个采样点，清单时长为 3 秒。按清单连续合并每条轨道的初始化段和媒体段后，音频共 142 包、141 个解码帧，音视频解码散列均与源文件相同。**系统 FFmpeg 8.0 直接读取 MPD 时只得到 136 个音频帧**，同版本原生封装得到 135 帧。依赖该读取路径时需另验音频结尾。
+DASH 逐轨缓存当前分片，视频在关键帧切分。实际分片可能比请求时长更长。超过内存预算会停止写入，可缩短分片或关键帧间隔。3 秒样片的 AAC 末包保留 640 个采样点，清单时长为 3 秒。按清单连续合并每条轨道的初始化段和媒体段后，音频共 142 包、141 个解码帧，音视频解码散列均与源文件相同。系统 FFmpeg 8.0 直接读取 MPD 时，本项目和同版本原生封装均得到 135 个音频帧。依赖该读取路径时需另验音频结尾。
 
 WebM 和 MKV 的 Opus 编码会写入起始延迟并排空末端音频。1 秒 VP9 与 Opus 样片经原项目 9.1.git 解码得到 12 个视频帧和 48,000 个音频采样点。系统 FFmpeg 8.0 对 Rust 和原生封装均可能报告 `Error parsing Opus packet header.`。[容器测试](tests/containers.py)保留普通解析检查，只有原生对照复现相同诊断时才额外关闭解析器验证完整解码，并检查音频首、中、尾的脉冲位置。
 
@@ -84,7 +86,7 @@ docker compose -f compose.yaml -f compose.gpu.yaml build
 docker compose -f compose.yaml -f compose.gpu.yaml run --rm ffmpeg -hwaccel cuda -hwaccel_device 0 -i av.mp4 -c:v h264_nvenc -preset p4 -b:v 2M -c:a copy gpu.mp4
 ```
 
-**RTX 5090 上的 CUDA NV12 帧上传和下载连续通过 10 次。整条硬件转码路径尚未通过验收。** 实测自动回退软件解码后，连续 12 轮共 900 帧的显示时间戳和独立解码检查通过。测试环境仅开放 `compute` 和 `utility`，NVDEC 初始化返回 100，NVENC 初始化返回 2。独立的 libavcodec 测试在相同环境中也得到这两个错误码。部署环境还需提供 `video` 能力，并使用[实机验证脚本](tests/nvidia.sh)复测硬件编码与解码。
+**RTX 5090 上 4 路并发的 CUDA NV12 帧传输在 600.31 秒内通过 3,535 次。整条硬件转码路径尚未通过验收。** 实机使用[早期测试构建](rust/VALIDATION.md)，自动回退软件解码后，连续 12 轮共 900 帧的显示时间戳和独立解码检查通过。测试环境仅开放 `compute` 和 `utility`，NVDEC 初始化返回 100，NVENC 初始化返回 2。独立的 libavcodec 测试在相同环境中也得到这两个错误码。部署环境还需提供 `video` 能力，并使用[实机验证脚本](tests/nvidia.sh)复测硬件编码与解码。
 
 当前 NVDEC 路径限逐行 8 位 H.264 和 HEVC，NVENC 路径面向 H.264 和 HEVC。CPU 滤镜与编解码接口仍使用主机 YUV420P 帧。C 接口提供 CUDA 设备、NV12 帧池和双向传输。帧池预算不能覆盖驱动和编解码会话的全部显存。
 
@@ -105,9 +107,15 @@ Linux 上可先链接原版动态库，再用 Rust 库运行同一批程序。�
 ```sh
 python3 scripts/check_elf_abi.py /path/to/original/lib target/dist/lib
 scripts/check_abi.sh /path/to/original/include /path/to/original/lib
+python3 tests/prelinked.py --reference /path/to/original --lib target/dist/lib --unreferenced target/unreferenced.txt --ffmpeg-source /path/to/FFmpeg --ffmpeg-build /path/to/configured/build
+python3 tests/verify_mdct.py /path/to/original/lib/libavutil.so target/dist/lib/libffmpeg_rs.so --fft
+python3 tests/replacement_report.py --reference /path/to/original --lib target/dist/lib --strict
+python3 tests/boundary_compare.py /path/to/original/lib/libavutil.so target/dist/lib/libffmpeg_rs.so
 rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/linux_release.sh
 ```
+
+缺少原版私有头文件时，可同时省略 `--ffmpeg-source` 和 `--ffmpeg-build`，跳过设备注册测试。默认构建与未启用 Vulkan 的基准一致。需要原先的独立 Vulkan 描述符分配与格式表时，用 `cargo build --release --features vulkan-descriptors`，这个选项不创建 Vulkan 设备。
 
 本地归档写入 `target/dist/linux`。GNU 包包含命令和动态库，musl 包只含静态命令。`abi_coverage.py` 只对照仓库中的两份名称清单。实际部署文件需要单独检查，并用目标客户端完成行为和负载验证。
 
@@ -119,9 +127,10 @@ cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsaf
 cargo test --locked --release
 python3 tests/probe_compare.py --reference /path/to/original/ffprobe --candidate target/release/ffprobe --generator /path/to/reference/ffmpeg
 python3 tests/stability.py --reference-probe /path/to/original/ffprobe --generator /path/to/reference/ffmpeg
+python3 tests/media_behavior.py --baseline /path/to/original --bin-dir target/release --rust-anything
 python3 tests/containers.py --reference /path/to/reference/ffmpeg --probe /path/to/reference/ffprobe
 ```
 
-rust-anything 已完成 5 个数值函数的 1,126/1,126 条 gate 对照和 NTSC 时间码调整函数的 154/154 条 gate 对照。另有 25 组 C 客户端的进程级回放。复测命令与边界见[迁移记录](rust/MAP.md)。
+rust-anything 已完成 7 个数值函数的 1,160/1,160 条 gate 对照和 NTSC 时间码调整函数的 154/154 条 gate 对照。另有 62 组 C 客户端及 15 组媒体场景的进程级回放。复测命令与边界见[迁移记录](rust/MAP.md)。
 
-具体通过项和未验证项见 [VALIDATION.md](rust/VALIDATION.md)。代码按 [LGPL 2.1 或更新版](COPYING.LGPLv2.1) 提供，依赖和来源见 [NOTICE](NOTICE) 与 Cargo.lock。
+[并发压测记录](rust/ENDURANCE.md)列出每个构建的任务数、耗时分位数、内存峰值及 OOM 计数。具体通过项和未验证项见 [VALIDATION.md](rust/VALIDATION.md)。代码按 [LGPL 2.1 或更新版](COPYING.LGPLv2.1) 提供，依赖和来源见 [NOTICE](NOTICE) 与 Cargo.lock。

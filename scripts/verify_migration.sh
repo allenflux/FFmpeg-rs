@@ -34,6 +34,9 @@ cat > "$ref/util.c" <<'HEADER'
 HEADER
 sed -n '/^static int size_mult(/,/^}/p; /^int av_size_mult(/,/^}/p' "$source_dir/libavutil/mem.c" >> "$ref/util.c"
 sed -n '/^int64_t av_gcd(/,/^}/p; /^int64_t av_rescale_rnd(/,/^}/p; /^int64_t av_rescale(/,/^}/p; /^int64_t av_compare_mod(/,/^}/p' "$source_dir/libavutil/mathematics.c" | sed 's/enum AVRounding rnd/int rnd/' >> "$ref/util.c"
+# 两个入口都使用原版 fast-clz 配置，零参数先与 1 做按位或。
+sed -n '/define ff_log2(x)/p; /define ff_log2_16bit av_log2/p' "$source_dir/libavutil/intmath.h" >> "$ref/util.c"
+sed -n '/^int av_log2(/,/^}/p; /^int av_log2_16bit(/,/^}/p' "$source_dir/libavutil/intmath.c" >> "$ref/util.c"
 rust-anything bridge "$ref" util.c -o "$unit"
 rust-anything record "$unit" --count 220
 cp rust/avutil/src/port.rs "$unit/src/"

@@ -10,7 +10,12 @@ mkdir -p target
 work=$(mktemp -d "$root/target/abi-migration.XXXXXXXX")
 echo "临时对照目录 $work"
 if [[ $# == 0 ]]; then
-    set -- bsf_graph codec_catalog codec_misc codec_platform codec_private convert_extra dct dirac dv eval exif exif_tags format_extra format_transport foundation graph hdr iamf integrity metadata options queues subtitle tx workers
+    # 新增客户端默认参加双跑。专用 H.264 编码器和无效硬件句柄拒绝测试只交给 check_abi。
+    for source in tests/abi_*.c; do
+        case "$source" in tests/abi_encode.c|tests/abi_hwframe.c) continue;; esac
+        name=${source#tests/abi_}
+        set -- "$@" "${name%.c}"
+    done
 fi
 for test in "$@"; do
     here="$work/$test"
@@ -26,7 +31,12 @@ for test in "$@"; do
     printf '#!/bin/sh\nexport DYLD_LIBRARY_PATH="%s/lib" LD_LIBRARY_PATH="%s/lib"\nexec "%s/original" "$@"\n' "$baseline" "$baseline" "$here" > "$here/reference"
     chmod +x "$here/reference"
     rust-anything app record "$here" --name "$test" --inputs "$here/cases.jsonl" --fresh in.mp4 --no-traps -- "$here/reference"
-    for c in "$here"/rust/app-cases/*.toml; do grep -q '^status.code = 0$' "$c"; done
+    for c in "$here"/rust/app-cases/*.toml; do
+        if ! grep -q '^status.code = 0$' "$c"; then
+            echo "原版客户端未正常退出 $test" >&2
+            exit 1
+        fi
+    done
     rust-anything app replay "$here"
     rust-anything app replay "$here" --build "$here/candidate"
     echo "PASS $test"

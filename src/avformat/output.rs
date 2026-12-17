@@ -2,6 +2,7 @@
 use super::*;
 use rff_core::{Dictionary, Rational};
 use rff_format::Muxer;
+mod wave_aac;
 
 #[repr(C)]
 struct OutputFormat {
@@ -43,7 +44,11 @@ macro_rules! format_entry {
                 extensions: $ext.as_ptr(),
                 audio: $a,
                 video: $v,
-                subtitle: 0,
+                subtitle: match $name.as_bytes() {
+                    b"matroska" => 94230,
+                    b"webm" => 94226,
+                    _ => 0,
+                },
                 flags: $flags,
                 codec_tag: extension::codec_tags($name),
                 class: ptr::null(),
@@ -51,15 +56,17 @@ macro_rules! format_entry {
         }
     };
 }
+// 公开的默认编码取自目标 9.1.git 构建，供容器猜测接口使用。实际可编码性
+// 由 avcodec_find_encoder 决定，复用支持仍按已注册的纯 Rust 后端逐项检查。
 static FORMATS: &[Format] = &[
     format_entry!(
         "mp4",
         c"mov,mp4,m4a,3gp,3g2,mj2",
         c"MP4 (MPEG-4 Part 14)",
         c"video/mp4",
-        c"mp4,m4a,m4v",
+        c"mp4",
         86018,
-        27,
+        12,
         64
     ),
     format_entry!(
@@ -69,7 +76,7 @@ static FORMATS: &[Format] = &[
         c"video/quicktime",
         c"mov,qt",
         86018,
-        27,
+        12,
         64
     ),
     format_entry!(
@@ -78,8 +85,8 @@ static FORMATS: &[Format] = &[
         c"Matroska",
         c"video/x-matroska",
         c"mkv,mka",
-        86018,
-        27,
+        86019,
+        12,
         64
     ),
     format_entry!(
@@ -88,8 +95,8 @@ static FORMATS: &[Format] = &[
         c"WebM",
         c"video/webm",
         c"webm",
-        86076,
-        166,
+        86021,
+        139,
         64
     ),
     format_entry!(
@@ -97,20 +104,20 @@ static FORMATS: &[Format] = &[
         c"mpegts",
         c"MPEG-TS (MPEG-2 Transport Stream)",
         c"video/mp2t",
-        c"ts,m2ts,mts",
-        86018,
-        27,
+        c"ts,m2t,m2ts,mts",
+        86016,
+        2,
         0
     ),
-    format_entry!("flv", c"flv", c"FLV", c"video/x-flv", c"flv", 86018, 27, 64),
+    format_entry!("flv", c"flv", c"FLV", c"video/x-flv", c"flv", 69645, 21, 64),
     format_entry!(
         "ogg",
         c"ogg",
         c"Ogg",
         c"audio/ogg",
         c"ogg,opus",
-        86076,
-        0,
+        86028,
+        30,
         64
     ),
     format_entry!(
@@ -120,7 +127,7 @@ static FORMATS: &[Format] = &[
         c"audio/flac",
         c"flac",
         86028,
-        0,
+        61,
         0
     ),
     format_entry!(
@@ -150,7 +157,7 @@ static FORMATS: &[Format] = &[
         c"audio/mpeg",
         c"mp3",
         86017,
-        0,
+        61,
         0
     ),
     format_entry!(
@@ -160,10 +167,30 @@ static FORMATS: &[Format] = &[
         c"",
         c"y4m",
         0,
-        13,
+        135169,
         0
     ),
 ];
+// iPod/M4A 是已有 MP4 写入器的输出别名，不在输入迭代器中重复列举。
+static IPOD: Format = format_entry!(
+    "ipod",
+    c"mov",
+    c"iPod H.264 MP4 (MPEG-4 Part 14)",
+    c"video/mp4",
+    c"m4v,m4a,m4b",
+    86018,
+    27,
+    262208
+);
+impl Format {
+    fn muxer(&self) -> &'static str {
+        if self.key == "ipod" { "mp4" } else { self.key }
+    }
+}
+fn outputs() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().chain(std::iter::once(&IPOD))
+}
+
 pub(super) fn input_name(p: *const InputFormat) -> Option<&'static str> {
     FORMATS.iter().find(|f| ptr::eq(&f.input, p)).map(|f| f.key)
 }
@@ -175,22 +202,24 @@ unsafe fn string<'a>(p: *const c_char) -> &'a [u8] {
     unsafe { CStr::from_ptr(p) }.to_bytes()
 }
 fn select(name: &[u8], path: &[u8], mime: &[u8]) -> Option<&'static Format> {
-    let ext = path.rsplit(|b| *b == 46).next().unwrap_or_default();
-    FORMATS
+    let ext = path
         .iter()
+        .rposition(|&b| b == b'.')
+        .map(|i| &path[i + 1..]);
+    outputs()
         .filter_map(|f| {
             // SAFETY: 格式描述表的字符串均为静态 C 字面量。
             let (extensions, m) = unsafe { (string(f.output.extensions), string(f.output.mime)) };
-            let by_name = name == f.key.as_bytes() || (name == b"ipod" && f.key == "mp4");
+            let by_name = name.eq_ignore_ascii_case(f.key.as_bytes());
             let by_ext = extensions
                 .split(|b| *b == b',')
-                .any(|x| x.eq_ignore_ascii_case(ext));
+                .any(|x| ext.is_some_and(|part| x.eq_ignore_ascii_case(part)));
             let score = 100 * u32::from(by_name)
                 + 10 * u32::from(!mime.is_empty() && mime == m)
                 + u32::from(by_ext);
             (score > 0).then_some((score, f))
         })
-        .max_by_key(|pair| pair.0)
+        .max_by_key(|pair| (pair.0, pair.1.key != "ipod"))
         .map(|pair| pair.1)
 }
 #[unsafe(no_mangle)]
@@ -238,7 +267,11 @@ unsafe fn next(pp: *mut *mut c_void, input: bool) -> *const c_void {
             ptr::from_ref(&f.output).cast()
         }
     } else {
-        extension::device::lookup(input, None, i - FORMATS.len())
+        if !input && i == FORMATS.len() {
+            ptr::from_ref(&IPOD.output).cast()
+        } else {
+            extension::device::lookup(input, None, i - FORMATS.len() - usize::from(!input))
+        }
     };
     if !found.is_null() {
         *p = ptr::without_provenance_mut(i + 1)
@@ -257,15 +290,22 @@ unsafe extern "C" fn av_demuxer_iterate(pp: *mut *mut c_void) -> *const InputFor
 }
 #[unsafe(no_mangle)]
 extern "C" fn avformat_query_codec(p: *const OutputFormat, id: i32, _compliance: i32) -> i32 {
-    let Some(f) = FORMATS.iter().find(|f| ptr::eq(p, &f.output)) else {
+    let Some(f) = outputs().find(|f| ptr::eq(p, &f.output)) else {
         return EINVAL;
     };
+    if f.key == "wav" && id == 86018 {
+        return 1;
+    }
+    if f.key == "mpegts" && id != f.output.audio && id != f.output.video {
+        // TS 未提供完整的 codec_tag 列表，原版对非默认编码返回“未知”。
+        return -1163346256; // AVERROR_PATCHWELCOME
+    }
     let Some(codec) = from_codec_id(id) else {
         return 0;
     };
     i32::from(
         crate::media::formats()
-            .by_name(f.key)
+            .by_name(f.muxer())
             .is_some_and(|f| f.mux_caps.accepts(codec)),
     )
 }
@@ -284,7 +324,7 @@ unsafe extern "C" fn av_guess_codec(
     } else {
         p
     };
-    let Some(f) = FORMATS.iter().find(|f| ptr::eq(p, &f.output)) else {
+    let Some(f) = outputs().find(|f| ptr::eq(p, &f.output)) else {
         return 0;
     };
     match kind {
@@ -296,21 +336,19 @@ unsafe extern "C" fn av_guess_codec(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_match_ext(file: *const c_char, list: *const c_char) -> i32 {
-    // SAFETY: 两个字符串均由上层持有。
-    let (file, list) = unsafe { (string(file), string(list)) };
-    let Some(i) = file.iter().rposition(|b| *b == b'.') else {
+    // SAFETY: filename 为空或是有效的零结尾路径。没有扩展名时不访问名称列表。
+    let Some(i) = (unsafe { string(file) }).iter().rposition(|b| *b == b'.') else {
         return 0;
     };
-    i32::from(
-        list.split(|b| *b == b',')
-            .any(|x| x.eq_ignore_ascii_case(&file[i + 1..])),
-    )
+    // SAFETY: 点号位于输入串内，后缀至多从结尾零字节开始。保留 ALL 和负项的顺序。
+    unsafe { crate::strings::av_match_name(file.add(i + 1), list) }
 }
 
 pub(super) struct Output {
     format: &'static Format,
     streams: Vec<*mut AvStream>,
     mux: Option<Box<dyn Muxer>>,
+    initialized: bool,
     ended: bool,
     failed: Option<i32>,
     queued: Vec<std::collections::VecDeque<rff_core::Packet>>,
@@ -346,7 +384,7 @@ unsafe extern "C" fn avformat_alloc_output_context2(
         (string(name), string(path))
     };
     let f = if !fmt.is_null() {
-        FORMATS.iter().find(|f| ptr::eq(&f.output, fmt))
+        outputs().find(|f| ptr::eq(&f.output, fmt))
     } else if !name.is_empty() {
         select(name, &[], &[])
     } else {
@@ -373,6 +411,7 @@ unsafe extern "C" fn avformat_alloc_output_context2(
             format: f,
             streams: Vec::new(),
             mux: None,
+            initialized: false,
             ended: false,
             failed: None,
             queued: Vec::new(),
@@ -498,13 +537,25 @@ impl Output {
         pb: *mut c_void,
         metadata: *const crate::dict::Dict,
         opts: *mut *mut crate::dict::Dict,
+        flags: i32,
     ) -> Result<(), i32> {
         let streams = self.streams()?;
         // SAFETY: 调用方保证 pb 在封装期间保持有效。
         let io = unsafe { avio::Access::new(pb)? };
-        let mut mux = crate::media::formats()
-            .open_muxer_seekable(self.format.key, Box::new(io))
-            .map_err(media_error)?;
+        // WAV 的 PCM 路径沿用原有实现；AAC 需要 WAVEFORMATEX 和 fact 块。
+        let mut mux: Box<dyn Muxer> =
+            if self.format.key == "wav" && streams.iter().any(|s| s.codec_id == CodecId::Aac) {
+                if streams.len() != 1 {
+                    return Err(EINVAL);
+                }
+                // SAFETY: streams() 已检查流及其参数存在，写头期间二者由当前上下文独占。
+                let st = unsafe { &mut *self.streams[0] };
+                Box::new(wave_aac::Writer::new(io, st, &streams[0], flags)?)
+            } else {
+                crate::media::formats()
+                    .open_muxer_seekable(self.format.muxer(), Box::new(io))
+                    .map_err(media_error)?
+            };
         if self.format.key == "flv" {
             mux = crate::media::mux::flv(mux)
         }
@@ -652,22 +703,29 @@ fn run(p: *mut Context, operation: impl FnOnce(&mut Context) -> Result<(), i32>)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avformat_init_output(p: *mut Context, _opts: *mut *mut c_void) -> i32 {
-    run(p, |c| {
-        c.output.as_mut().ok_or(EINVAL)?.streams()?;
+    let mut ready = false;
+    let ret = run(p, |c| {
+        let out = c.output.as_mut().ok_or(EINVAL)?;
+        out.streams()?;
+        ready = matches!(out.format.muxer(), "mp4" | "mov");
+        out.initialized = ready;
         Ok(())
-    })
+    });
+    if ret < 0 { ret } else { i32::from(ready) }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avformat_write_header(
     p: *mut Context,
     opts: *mut *mut crate::dict::Dict,
 ) -> i32 {
-    run(p, |c| {
-        c.output
-            .as_mut()
-            .ok_or(EINVAL)?
-            .header(c.pb, c.metadata, opts)
-    })
+    // 只有预先调用 avformat_init_output 并完成流初始化时才返回 1。
+    let mut ready = false;
+    let ret = run(p, |c| {
+        let out = c.output.as_mut().ok_or(EINVAL)?;
+        ready = out.initialized;
+        out.header(c.pb, c.metadata, opts, c.flags)
+    });
+    if ret < 0 { ret } else { i32::from(ready) }
 }
 unsafe fn submit(p: *mut Context, pkt: *mut Packet, interleave: bool) -> i32 {
     let status = run(p, |c| {

@@ -96,7 +96,7 @@ fn formats(id: i32, encode: bool) -> &'static [i32] {
     }
 }
 
-fn layout(channels: i32, aac: bool) -> ChannelLayout {
+pub(super) fn layout(channels: i32, aac: bool) -> ChannelLayout {
     let mut out = ChannelLayout {
         order: 0,
         nb_channels: channels,
@@ -205,10 +205,80 @@ struct Decoded {
     pts: i64,
 }
 
+// AV_PKT_DATA_SKIP_SAMPLES 的开头计数可以跨帧延续，末尾计数只作用于当前帧。
+// 不能在解码前丢弃预卷包，AAC 需要它来恢复后续帧的重叠窗口。
+#[derive(Default)]
+struct Trim {
+    leading: usize,
+    trailing: usize,
+    manual: bool,
+    discard: bool,
+    side: Option<[u8; 10]>,
+}
+
+impl Trim {
+    unsafe fn update(&mut self, p: &Packet) {
+        let mut size = 0;
+        // SAFETY: 调用方持有包及其附加数据，拷贝计数后不再保留任何借用。
+        let data = unsafe { packet::av_packet_get_side_data(p, 11, &mut size) };
+        self.side = None;
+        self.trailing = 0;
+        self.discard = p.flags & 4 != 0;
+        if !data.is_null() && size >= 10 {
+            // SAFETY: 长度至少十个字节，按字节读取不要求四字节对齐。
+            let side = unsafe { data.cast::<[u8; 10]>().read() };
+            self.side = Some(side);
+            if !self.manual {
+                let [a, b, c, d, e, f, g, h, ..] = side;
+                let n = i32::from_le_bytes([a, b, c, d]);
+                if n != 0 {
+                    self.leading = n.max(0) as usize;
+                }
+                self.trailing = u32::from_le_bytes([e, f, g, h]) as usize;
+            }
+        }
+    }
+
+    fn end(&self, samples: usize) -> usize {
+        if self.trailing > samples {
+            samples
+        } else {
+            samples - self.trailing
+        }
+    }
+
+    fn advance(&mut self, samples: usize) {
+        self.leading = self.leading.saturating_sub(samples);
+        self.trailing = 0;
+        self.side = None;
+    }
+
+    fn attach(&self, f: &mut AvFrame) -> Result<(), i32> {
+        if !self.manual {
+            return Ok(());
+        }
+        if self.discard {
+            f.flags |= 4;
+        }
+        if let Some(side) = self.side {
+            // SAFETY: 仅操作本次解码新创建的帧，附加数据由帧保留独立副本。
+            unsafe {
+                let dst = frame_side::av_frame_new_side_data(f, 9, side.len());
+                if dst.is_null() {
+                    return Err(ENOMEM);
+                }
+                ptr::copy_nonoverlapping(side.as_ptr(), (*dst).data, side.len());
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Read {
     id: i32,
     codec: Option<Box<dyn Decoder>>,
     pending: Option<Decoded>,
+    trim: Trim,
     time: Timing,
     eof: bool,
 }
@@ -262,12 +332,15 @@ impl Read {
             id,
             codec,
             pending: None,
+            trim: Trim {
+                manual: c.flags2 & (1 << 29) != 0,
+                ..Trim::default()
+            },
             time: Timing {
                 pts: NOPTS,
                 dts: NOPTS,
                 duration: 0,
                 key: true,
-                tb: ZERO,
             },
             eof: false,
         })
@@ -297,7 +370,7 @@ impl Read {
             SampleFormat::S16 => 1,
             _ => return Err(ENOSYS),
         };
-        let bytes = a.planes.into_iter().next().ok_or(INVALID)?;
+        let mut bytes = a.planes.into_iter().next().ok_or(INVALID)?;
         let n = a
             .samples
             .checked_mul(usize::from(a.channels) * a.format.bytes_per_sample())
@@ -305,6 +378,7 @@ impl Read {
         if bytes.len() < n || n > crate::limits::memory_bytes() / 16 {
             return Err(INVALID);
         }
+        bytes.truncate(n);
         self.pending = Some(Decoded {
             bytes,
             samples: a.samples,
@@ -314,6 +388,22 @@ impl Read {
             pts: a.pts.unwrap_or(self.time.pts),
         });
         Ok(())
+    }
+
+    fn ready(&mut self) -> Result<(), i32> {
+        loop {
+            self.poll()?;
+            let Some(a) = self.pending.as_ref() else {
+                return Ok(());
+            };
+            if self.trim.manual
+                || (!self.trim.discard && self.trim.leading < self.trim.end(a.samples))
+            {
+                return Ok(());
+            }
+            self.trim.advance(a.samples);
+            self.pending = None;
+        }
     }
 
     unsafe fn send(&mut self, pkt: Option<&Packet>, rate: i32, ch: i32) -> Result<(), i32> {
@@ -330,7 +420,7 @@ impl Read {
         if p.size <= 0 || p.data.is_null() {
             return Err(EINVAL);
         }
-        self.poll()?;
+        self.ready()?;
         if self.pending.is_some() {
             return Err(AGAIN);
         }
@@ -376,36 +466,41 @@ impl Read {
                 pts: p.pts,
             });
         }
+        // SAFETY: 此时解码器已接受包，调用方仍持有有效的附加数据。
+        unsafe { self.trim.update(p) };
         self.time = Timing {
             pts: p.pts,
             dts: p.dts,
             duration: p.duration,
             key: true,
-            tb: p.time_base,
         };
         Ok(())
     }
 
     fn receive(&mut self, f: &mut AvFrame, tb: Ratio) -> Result<(), i32> {
-        self.poll()?;
+        self.ready()?;
         let a = self
             .pending
             .as_ref()
             .ok_or(if self.eof { EOF } else { AGAIN })?;
+        let leading = self.trim.leading;
+        let end = self.trim.end(a.samples);
+        let step = a.bytes.len() / a.samples;
+        let bytes = &a.bytes[leading * step..end * step];
         f.nb_samples = a.samples.try_into().map_err(|_| ENOMEM)?;
         f.sample_rate = a.rate;
         f.ch_layout = layout(a.channels, self.id == AAC);
         f.format = a.format;
         f.allocate(0)?;
-        // SAFETY: 已按解码器输出核验样本数和数据长度，平面由相同的采样参数分配。
+        self.trim.attach(f)?;
+        // SAFETY: ready 已排除整帧丢弃情形。裁剪后的拷贝长度不超过分配的原始样本数。
         unsafe {
             if a.format == FLTP {
-                for (i, raw) in a
-                    .bytes
+                for (i, raw) in bytes
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .take(a.samples * a.channels as usize)
+                    .take((end - leading) * a.channels as usize)
                     .enumerate()
                 {
                     let plane = f.data[i % a.channels as usize];
@@ -414,36 +509,46 @@ impl Read {
                 }
             } else {
                 ptr::copy_nonoverlapping(
-                    a.bytes.as_ptr(),
+                    bytes.as_ptr(),
                     f.data[0],
-                    a.bytes.len().min(f.linesize[0] as usize),
+                    bytes.len().min(f.linesize[0] as usize),
                 );
             }
         }
+        f.nb_samples = (end - leading) as i32;
+        f.flags |= 2;
+        f.color_primaries = 0;
+        f.color_trc = 0;
+        f.colorspace = 0;
         f.pts = a.pts;
-        f.best_effort_timestamp = a.pts;
         f.pkt_dts = self.time.dts;
-        f.time_base = if tb.num > 0 && tb.den > 0 {
-            tb
-        } else if self.time.tb.num > 0 && self.time.tb.den > 0 {
-            self.time.tb
-        } else {
-            Ratio {
-                num: 1,
-                den: a.rate,
+        f.duration = self.time.duration;
+        if tb.num > 0 && tb.den > 0 {
+            let delta = ticks(leading as i64, a.rate, tb);
+            if f.pts != NOPTS {
+                f.pts = f.pts.saturating_add(delta);
             }
-        };
-        f.duration = if self.time.duration > 0 {
+            if f.pkt_dts != NOPTS {
+                f.pkt_dts = f.pkt_dts.saturating_add(delta);
+            }
+            if end < a.samples {
+                f.duration = ticks(f.nb_samples.into(), a.rate, tb);
+            } else if f.duration >= delta {
+                f.duration -= delta;
+            }
+        }
+        f.best_effort_timestamp = if f.pts == NOPTS { f.pkt_dts } else { f.pts };
+        let duration = if self.time.duration > 0 {
             self.time.duration
         } else {
-            ticks(a.samples as i64, a.rate, f.time_base)
+            ticks(a.samples as i64, a.rate, tb)
         };
-        f.flags |= 2;
-        self.time.pts = if f.pts == NOPTS {
+        self.time.pts = if a.pts == NOPTS {
             NOPTS
         } else {
-            f.pts.saturating_add(f.duration)
+            a.pts.saturating_add(duration)
         };
+        self.trim.advance(a.samples);
         self.pending = None;
         Ok(())
     }
@@ -451,6 +556,8 @@ impl Read {
 
 struct Compressed {
     bytes: Vec<u8>,
+    skip: i32,
+    discard: i32,
     pts: i64,
     duration: i64,
 }
@@ -567,6 +674,8 @@ impl Write {
         };
         self.pending = Some(Compressed {
             bytes: unit.data,
+            skip: lead.clamp(0, i64::from(AAC_LEN)) as i32,
+            discard: AAC_LEN.saturating_sub(n).max(0),
             pts,
             duration: ticks(n.into(), rate, tb),
         });
@@ -655,6 +764,8 @@ impl Write {
             )?;
             self.pending = Some(Compressed {
                 bytes,
+                skip: 0,
+                discard: 0,
                 pts: f.pts,
                 duration: ticks(n as i64, c.rate, c.tb),
             });
@@ -680,8 +791,8 @@ impl Write {
         p.pts = pending.pts;
         p.dts = p.pts;
         p.duration = pending.duration;
-        p.time_base = tb;
         p.flags = 1;
+        packet::skip_samples(p, pending.skip, pending.discard)?;
         self.pending = None;
         Ok(())
     }
@@ -733,6 +844,12 @@ impl Session {
             Backend::Encode(Write::new(c)?)
         } else {
             let input = Read::new(c)?;
+            if c.sample_rate > 0 && c.time_base.num == 0 {
+                c.time_base = Ratio {
+                    num: 1,
+                    den: c.sample_rate,
+                };
+            }
             c.sample_fmt = formats(c.codec_id, false)[0];
             if c.codec_id == AAC {
                 c.frame_size = AAC_LEN;
@@ -749,6 +866,12 @@ impl Session {
             },
             backend,
         })
+    }
+
+    pub(super) fn reset(&mut self, old: &Self) {
+        if let (Backend::Decode(dec), Backend::Decode(prev)) = (&mut self.backend, &old.backend) {
+            dec.trim.leading = prev.trim.leading;
+        }
     }
 
     pub(super) fn decoding(&self) -> bool {

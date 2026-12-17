@@ -1,8 +1,10 @@
 //! 转码、裁剪和流复制共享同一条读包、分发、排空、封装路径。
 pub(crate) mod adts;
 mod concat;
+mod frame_limit;
 mod hls;
 pub(crate) mod inputs;
+mod movie;
 pub(crate) mod mux;
 use crate::{audio::Audio, limits, options::Job, video::Video};
 use rff_core::{CodecId, Error, MediaType, Packet};
@@ -212,6 +214,7 @@ enum Mode {
         end: Option<i64>,
         first: bool,
         video: bool,
+        output_start: Option<i64>,
     },
     Video(Box<Video>),
     Audio(Box<Audio>),
@@ -222,7 +225,9 @@ struct Channel {
     mode: Mode,
     written: usize,
     copy_done: bool,
-    copy_limit: Option<u64>,
+    video_limit: Option<u64>,
+    edit: Option<movie::Edit>,
+    window: frame_limit::Window,
 }
 
 impl Channel {
@@ -307,7 +312,8 @@ impl Channel {
                 Mode::Copy {
                     begin,
                     shift,
-                    end: job.end.map(ticks),
+                    end: job.end.map(|e| movie::threshold(e, tb)),
+                    output_start: job.output_seek.then(|| movie::threshold(job.start, tb)),
                     first: true,
                     video,
                 },
@@ -358,6 +364,9 @@ impl Channel {
                     (job.start, job.end)
                 },
             )?;
+            if stream.codec_id != CodecId::Mp3 && opts.get("af").is_none() {
+                a.trim_after_resample(stream.sample_rate, job.input_seek);
+            }
             if matches!(fmt, "webm" | "matroska") {
                 a.matroska_opus(&mut o);
             }
@@ -369,11 +378,25 @@ impl Channel {
             mode,
             written: 0,
             copy_done: false,
-            copy_limit: if video { job.max_frames } else { None },
+            window: frame_limit::Window::default(),
+            video_limit: if video { job.max_frames } else { None },
+            edit: if name == "copy" && matches!(fmt, "mp4" | "mov") {
+                movie::Edit::new(stream, job.output_seek)
+            } else {
+                None
+            },
         })
     }
 
-    fn process(&mut self, p: Option<&Packet>, mux: &mut dyn Muxer) -> Result<()> {
+    fn process(
+        &mut self,
+        p: Option<&Packet>,
+        mux: &mut dyn Muxer,
+        limits: &mut frame_limit::Limits,
+    ) -> Result<()> {
+        if self.window.stopped {
+            return Ok(());
+        }
         let packets = match &mut self.mode {
             Mode::Copy {
                 begin,
@@ -381,6 +404,7 @@ impl Channel {
                 end,
                 first,
                 video,
+                output_start,
             } => {
                 let Some(p) = p else {
                     return Ok(());
@@ -388,14 +412,17 @@ impl Channel {
                 let t = p.pts.or(p.dts).unwrap_or(0);
                 // B 帧按解码顺序截断，不能先丢掉后续帧依赖的参考帧。
                 if end.is_some_and(|e| p.dts.unwrap_or(t) >= e)
-                    || self.copy_limit.is_some_and(|n| self.written as u64 >= n)
+                    || self.video_limit.is_some_and(|n| self.written as u64 >= n)
                 {
                     self.copy_done = true;
                 }
                 if self.copy_done || (*shift > 0 && *first && t < *begin) {
                     return Ok(());
                 }
-                if *video && *first && *shift > 0 && !p.flags.keyframe {
+                if *first && output_start.is_some_and(|start| p.dts.unwrap_or(t) < start) {
+                    return Ok(());
+                }
+                if *video && *first && (*shift > 0 || output_start.is_some()) && !p.flags.keyframe {
                     return Ok(());
                 }
                 *first = false;
@@ -409,8 +436,19 @@ impl Channel {
             Mode::Audio(a) => a.process(p)?,
         };
         for packet in packets {
-            mux.write_packet(&packet)?;
-            self.written += 1;
+            limits.push(self, packet, mux)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, mut packet: Packet, mux: &mut dyn Muxer) -> Result<()> {
+        if let Some(edit) = &mut self.edit {
+            edit.observe(&mut packet)
+        }
+        mux.write_packet(&packet)?;
+        self.written += 1;
+        if self.video_limit.is_some_and(|n| self.written as u64 >= n) {
+            self.copy_done = true;
         }
         Ok(())
     }
@@ -576,6 +614,25 @@ fn execute(mut job: Job) -> Result<()> {
         }
     }
     for src in selected {
+        if job.max_frames == Some(0) && streams[src].media_type == MediaType::Video {
+            return Err("视频帧数上限为零，没有可写样本".into());
+        }
+        if job.output_seek
+            && mp4
+            && matches!(fmt, "mp4" | "mov")
+            && match streams[src].media_type {
+                MediaType::Video => job.video.as_deref() == Some("copy"),
+                MediaType::Audio => job.audio.as_deref() == Some("copy"),
+                _ => false,
+            }
+            && let Some(idx) = demux.sample_index()
+            && !movie::intersects(idx, &streams[src], &job)
+        {
+            if job.max_frames.is_some() && streams[src].media_type == MediaType::Video {
+                return Err("限帧区间内没有可复制的视频关键帧".into());
+            }
+            continue;
+        }
         if channels.len() >= 32 {
             return Err("超出单任务输出轨道上限".into());
         }
@@ -587,19 +644,23 @@ fn execute(mut job: Job) -> Result<()> {
             &mut *demux,
         )?);
     }
+    if channels.is_empty() {
+        return Err("剪切范围内没有可写样本".into());
+    }
     // 输入级 -ss 会先定位到视频同步样本。保留同一处的音频预卷包，
     // 让 MP4 的编辑列表处理不足一包的时间偏移，避免首个音频包晚到。
     if job.input_seek && job.start > 0.0 && matches!(fmt, "mp4" | "mov") {
         let mut audio_start = job.start;
         if let Some(idx) = demux.sample_index() {
-            for ch in &channels {
-                if let Mode::Copy {
-                    video: true, shift, ..
-                } = ch.mode
-                    && let Some(i) = idx.sync_at_or_before(ch.source, shift)
-                    && let Some(sample) = idx.sample_info(ch.source, i)
+            // 输入侧 -ss 在映射输出流之前定位，即使只导出音轨，仍由源文件的视频
+            // 同步样本决定预卷区间。解码前导音频包后，播放器再按编辑列表丢弃。
+            if let Some(video) = streams.iter().find(|s| s.media_type == MediaType::Video) {
+                let tick = video.time_base.as_f64();
+                if let Some(i) =
+                    idx.sync_at_or_before(video.index, (job.start / tick).round() as i64)
+                    && let Some(sample) = idx.sample_info(video.index, i)
                 {
-                    audio_start = audio_start.min(sample.dts as f64 * ch.output.time_base.as_f64());
+                    audio_start = audio_start.min(sample.dts as f64 * tick);
                 }
             }
         }
@@ -620,6 +681,14 @@ fn execute(mut job: Job) -> Result<()> {
             }
         }
     }
+    let tails = if mp4 && let Some(index) = demux.sample_index() {
+        streams
+            .iter()
+            .map(|s| movie::tail(index, s))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let discard = streams
         .iter()
         .map(|s| !channels.iter().any(|c| c.source == s.index))
@@ -707,6 +776,11 @@ fn execute(mut job: Job) -> Result<()> {
         }
         reg.open_muxer(fmt, Box::new(io::stdout()))?
     };
+    let movie_scale = movie::timescale(channels.iter().map(|c| c.output.time_base));
+    if matches!(fmt, "mp4" | "mov") && !mux.set_option("movie_timescale", &movie_scale.to_string())
+    {
+        return Err("封装器不支持 MP4 电影时间刻度".into());
+    }
     if job.faststart && !mux.set_option("movflags", "+faststart") {
         return Err("该格式不支持 faststart".into());
     }
@@ -736,6 +810,7 @@ fn execute(mut job: Job) -> Result<()> {
             .map(|c| c.output.clone())
             .collect::<Vec<_>>(),
     )?;
+    let mut sync = frame_limit::Limits::new(&job, &channels);
     let mut last_report = std::time::Instant::now();
     let mut elapsed = 0.;
     loop {
@@ -743,17 +818,23 @@ fn execute(mut job: Job) -> Result<()> {
             Some(c) => c.read(demux.sample_index().ok_or("媒体索引不可用")?),
             None => demux.read_packet(),
         };
-        let p = match packet {
+        let mut p = match packet {
             Ok(p) => p,
             Err(Error::Eof) => break,
             Err(e) => return Err(e.into()),
         };
+        if let Some(Some((pts, valid))) = tails.get(p.stream_index)
+            && p.pts == Some(*pts)
+        {
+            p.duration = *valid;
+        }
         if p.data.len() > limits::memory_bytes() / 8 {
             return Err("单包超过内存预算".into());
         }
         for ch in channels.iter_mut().filter(|c| c.source == p.stream_index) {
-            ch.process(Some(&p), &mut *mux)?;
+            ch.process(Some(&p), &mut *mux, &mut sync)?;
         }
+        sync.release(&mut channels, &mut *mux, false)?;
         if let Some(fd) = job.progress {
             if let Some(t) = p.pts.or(p.dts)
                 && let Some(s) = streams.get(p.stream_index)
@@ -768,16 +849,25 @@ fn execute(mut job: Job) -> Result<()> {
                 last_report = std::time::Instant::now();
             }
         }
-        if channels.iter().all(|c| match &c.mode {
-            Mode::Video(v) => v.done,
-            Mode::Audio(a) => a.done,
-            Mode::Copy { .. } => c.copy_done,
+        if channels.iter().all(|c| {
+            c.window.stopped
+                || match &c.mode {
+                    Mode::Video(v) => v.done,
+                    Mode::Audio(a) => a.done,
+                    Mode::Copy { .. } => c.copy_done,
+                }
         }) {
             break;
         }
     }
     for ch in &mut channels {
-        ch.process(None, &mut *mux)?;
+        ch.process(None, &mut *mux, &mut sync)?;
+    }
+    sync.release(&mut channels, &mut *mux, true)?;
+    for ch in &channels {
+        if let Some(edit) = &ch.edit {
+            edit.apply(&ch.output, movie_scale, &mut *mux)?
+        }
         if ch.written == 0 {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }
@@ -790,6 +880,11 @@ fn execute(mut job: Job) -> Result<()> {
                 directory.finish_dash(&file)?
             } else {
                 directory.finish(&file)?
+            }
+        }
+        for ch in &channels {
+            if let Some(edit) = &ch.edit {
+                edit.finish(&ch.output, &file)?;
             }
         }
         file.sync_all()?;

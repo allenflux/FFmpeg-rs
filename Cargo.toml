@@ -6,6 +6,10 @@ rust-version = "1.99"
 default-run = "ffmpeg"
 license = "LGPL-2.1-or-later"
 
+[features]
+# 基准未启用 Vulkan。需要单独使用描述符和静态平面格式表时再开启。
+vulkan-descriptors = []
+
 [lib]
 name = "ffmpeg_rs"
 crate-type = ["rlib", "cdylib", "staticlib"]
@@ -27,7 +31,7 @@ des = "0.8"
 twofish = "0.7"
 md-5 = "0.10"
 sha1 = "0.10"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["compress"] }
 ripemd = "0.1"
 getrandom = "0.3"
 symphonia = { version = "=0.6.1", features = ["all"] }
@@ -44,7 +48,6 @@ rff-codec-hevc = "=0.2.34"
 rusty_h265 = "=0.8.0"
 rff-codec-rawvideo = "=0.9.9"
 rff-filter = "=0.9.9"
-rff-resample = "=0.9.9"
 rff-format = "=0.9.9"
 rff-format-mp4 = "=0.9.9"
 rff-format-mkv = "=0.9.9"

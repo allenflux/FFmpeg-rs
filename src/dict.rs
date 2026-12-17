@@ -4,6 +4,7 @@
 //! 同一字典的修改与释放必须由调用方串行化。修改之后需要重新获取条目指针。
 
 use crate::avutil::{av_calloc, av_free, av_mallocz, av_realloc, av_realloc_array, av_strdup};
+use crate::strings::token;
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::{self, null, null_mut};
 
@@ -352,50 +353,6 @@ pub(crate) unsafe extern "C" fn av_dict_copy(
     0
 }
 
-// 与 av_get_token 一致，反斜线保护下一个字节，单引号保护一段原文。
-// 只移除未受保护的首尾空白。输出缓冲区至少比剩余输入多一个字节。
-fn token(input: &mut &[u8], separators: &[u8], out: &mut [u8]) -> usize {
-    let mut n = 0;
-    let mut keep = 0;
-    while input.first().is_some_and(|b| SPACE.contains(b)) {
-        *input = &input[1..];
-    }
-    while let Some((&b, rest)) = input.split_first() {
-        if separators.contains(&b) {
-            break;
-        }
-        *input = rest;
-        match b {
-            b'\\' if !rest.is_empty() => {
-                out[n] = rest[0];
-                n += 1;
-                *input = &rest[1..];
-                keep = n;
-            }
-            b'\'' => {
-                while let Some((&quoted, rest)) = input.split_first() {
-                    *input = rest;
-                    if quoted == b'\'' {
-                        keep = n;
-                        break;
-                    }
-                    out[n] = quoted;
-                    n += 1;
-                }
-            }
-            _ => {
-                out[n] = b;
-                n += 1;
-            }
-        }
-    }
-    while n > keep && SPACE.contains(&out[n - 1]) {
-        n -= 1;
-    }
-    out[n] = 0;
-    n
-}
-
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn av_dict_parse_string(
     pm: *mut *mut Dict,
@@ -411,7 +368,7 @@ pub(crate) unsafe extern "C" fn av_dict_parse_string(
         return EINVAL;
     }
     // SAFETY: 分隔符和输入均为调用方借出的有效 C 字符串。
-    let (mut input, keys, pairs) = unsafe {
+    let (input, keys, pairs) = unsafe {
         (
             CStr::from_ptr(text).to_bytes(),
             CStr::from_ptr(keys).to_bytes(),
@@ -421,16 +378,51 @@ pub(crate) unsafe extern "C" fn av_dict_parse_string(
     if input.is_empty() {
         return 0;
     }
-    // 只分配一次临时区，每一对键值均可在此完成去引号、转义和补零。
-    let Some(size) = input.len().checked_add(2) else {
+    // 解析自己的字典字段时，第一次更新就可能释放仍在读取的旧值。
+    // 只有传入指针落在字典字符串中才需要连同分隔符一起备份。
+    // SAFETY: 此处只读调用方提供的字典，尚未开始修改。
+    let alias = unsafe { (*pm).as_ref() }.is_some_and(|d| {
+        d.entries().iter().any(|e| {
+            [e.key, e.value].iter().any(|&start| {
+                // SAFETY: 已提交的条目均为独立的零结尾字符串。
+                let len = unsafe { CStr::from_ptr(start) }.to_bytes_with_nul().len();
+                [input, keys, pairs]
+                    .iter()
+                    .any(|s| s.as_ptr().addr().wrapping_sub(start.addr()) < len)
+            })
+        })
+    });
+    let Some(temp_size) = input.len().checked_add(2) else {
         return ENOMEM;
+    };
+    let size = if alias {
+        let Some(n) = [input, keys, pairs]
+            .iter()
+            .try_fold(temp_size, |n, s| n.checked_add(s.len()))
+        else {
+            return ENOMEM;
+        };
+        n
+    } else {
+        temp_size
     };
     let raw = av_mallocz(size).cast::<u8>();
     if raw.is_null() {
         return ENOMEM;
     }
     // SAFETY: 刚分配了 size 字节的全零独占缓冲区。
-    let buf = unsafe { std::slice::from_raw_parts_mut(raw, size) };
+    let (buf, backup) =
+        unsafe { std::slice::from_raw_parts_mut(raw, size) }.split_at_mut(temp_size);
+    let (mut input, keys, pairs) = if alias {
+        let (t, rest) = backup.split_at_mut(input.len());
+        let (k, p) = rest.split_at_mut(keys.len());
+        t.copy_from_slice(input);
+        k.copy_from_slice(keys);
+        p.copy_from_slice(pairs);
+        (&*t, &*k, &*p)
+    } else {
+        (input, keys, pairs)
+    };
     let mut result = 0;
     while !input.is_empty() {
         let n = token(&mut input, keys, buf);
@@ -632,6 +624,29 @@ mod tests {
                 let old = av_dict_get(m, c"x".as_ptr(), null(), 0);
                 assert_eq!(CStr::from_ptr((*old).value), c"abcdefghijklmnopqrstuvwxyz");
                 av_dict_free(&mut m);
+            }
+        });
+    }
+
+    #[test]
+    fn parse_replacing_own_source() {
+        isolated(|| {
+            let mut d = null_mut();
+            // SAFETY: 字典独占。更新前取到的输入字段只交给解析器一次。
+            unsafe {
+                assert_eq!(
+                    av_dict_set(&mut d, c"line".as_ptr(), c"line=new,x=2".as_ptr(), 0),
+                    0
+                );
+                let entry = av_dict_iterate(d, null());
+                assert_eq!(
+                    av_dict_parse_string(&mut d, (*entry).value, c"=".as_ptr(), c",".as_ptr(), 0),
+                    0
+                );
+                let next = av_dict_get(d, c"x".as_ptr(), null(), 0);
+                assert!(!next.is_null());
+                assert_eq!(CStr::from_ptr((*next).value), c"2");
+                av_dict_free(&mut d);
             }
         });
     }

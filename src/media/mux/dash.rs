@@ -33,6 +33,8 @@ struct Track {
     target: u64,
     // 以首包 DTS 为解码零点，首个可见的 PTS 为展示零点。两者相差编辑表延迟。
     origin: i64,
+    segment_start: i128,
+    video_cut: Option<i128>,
     edit: u64,
     last_dts: i64,
     last_duration: u32,
@@ -84,8 +86,10 @@ impl Track {
             nal,
             config,
             scale,
-            target: (seconds * f64::from(scale)).round().max(1.) as u64,
+            target: (seconds * f64::from(scale)).ceil().max(1.) as u64,
             origin: 0,
+            segment_start: 0,
+            video_cut: None,
             edit: 0,
             last_dts: 0,
             last_duration: 0,
@@ -128,6 +132,7 @@ impl Track {
         let key = !self.video() || p.flags.keyframe;
         if self.samples.is_empty() {
             self.origin = dts;
+            self.segment_start = i128::from(pts);
             self.edit = pts.max(0).saturating_sub(dts).max(0) as u64;
         } else {
             let delta = u32::try_from(dts.saturating_sub(self.last_dts))
@@ -136,10 +141,15 @@ impl Track {
                 .ok_or_else(|| Error::invalid("DASH 需要严格递增的解码时间戳"))?;
             self.last_duration = delta;
             self.finish_sample(delta)?;
-            // 分片目标按整条轨道累计，避免每段取整的偏差在长视频上叠加。
-            let due = self.target.saturating_mul(self.timeline.len() as u64 + 1);
-            if key && self.shown >= due && self.shown > self.span {
+            // SegmentTimeline 以每个实际分片的开始为基准。首片包含负 PTS 的预热包，
+            // 因此 AAC 第一段的可播放时长可能比目标时长短一帧。
+            let due = i128::from(pts) - self.segment_start >= i128::from(self.target);
+            let sync = self.video_cut.is_some_and(|at| i128::from(dts) >= at);
+            if key && (due || sync) && self.shown > self.span {
                 self.flush(dir)?;
+                self.video_cut = None;
+                self.segment_start =
+                    i128::from(self.origin) + i128::from(self.edit) + i128::from(self.shown);
             }
         }
         // Annex B 转换为四字节长度前缀，原本就是 AVCC 的数据按已有长度字段校验。
@@ -226,10 +236,11 @@ impl Track {
         self.peak = self
             .peak
             .max((bytes.len() as f64 * 8. * f64::from(self.scale) / elapsed as f64).ceil() as u32);
-        fs::write(
-            dir.join(format!("chunk-stream{}-{sequence:05}.m4s", self.id)),
-            bytes,
-        )?;
+        let index = init::prefix(self, bytes.len(), elapsed)?;
+        let mut file =
+            File::create(dir.join(format!("chunk-stream{}-{sequence:05}.m4s", self.id)))?;
+        file.write_all(&index)?;
+        file.write_all(&bytes)?;
         let step = self
             .samples
             .iter()
@@ -259,6 +270,13 @@ impl Track {
             1024
         };
         self.finish_sample(last)?;
+        // MPD 采用实际可听长度，而 fMP4 的 trun 保存完整的 AAC 编码帧时长。
+        if let Some(frame) = crate::media::movie::frame_length(&self.stream)
+            && i64::from(last) < frame
+            && let Some(sample) = self.samples.last_mut()
+        {
+            sample.duration = frame as u32;
+        }
         self.flush(dir)?;
         let id = self.id;
         let s = &self.stream;
@@ -349,7 +367,24 @@ impl Muxer for Dash {
             .tracks
             .get_mut(p.stream_index)
             .ok_or_else(|| Error::invalid("DASH 轨道不存在"))?;
-        track.packet(p, &self.dir, self.limit.saturating_sub(others))
+        let previous = track.timeline.len();
+        track.packet(p, &self.dir, self.limit.saturating_sub(others))?;
+        if track.video() && track.timeline.len() > previous {
+            // 视频关键帧也触发尚未切分的音轨。等首个达到边界的音频包到达时再切，
+            // 这样能用相邻 DTS 准确得到上一包的时长，也不会重复冲刷多路音轨。
+            let dts = i128::from(track.last_dts);
+            let scale = i128::from(track.scale);
+            for audio in self
+                .tracks
+                .iter_mut()
+                .filter(|s| !s.video() && !s.samples.is_empty() && s.timeline.len() <= previous)
+            {
+                let at = dts * i128::from(audio.scale);
+                let tick = -((-at).div_euclid(scale));
+                audio.video_cut = Some(audio.video_cut.unwrap_or(tick).min(tick));
+            }
+        }
+        Ok(())
     }
     fn write_trailer(&mut self) -> Result<()> {
         let mut parts = String::new();

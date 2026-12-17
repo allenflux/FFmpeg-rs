@@ -31,7 +31,7 @@ static int64_t seek_data(void *opaque, int64_t n, int whence) {
     return d->pos = n;
 }
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "--small-pipe")));
     AVFormatContext *in = NULL, *out = NULL;
     assert(avformat_open_input(&in, argv[1], NULL, NULL) == 0);
     assert(avformat_find_stream_info(in, NULL) >= 0 && in->nb_streams == 2);
@@ -66,7 +66,10 @@ int main(int argc, char **argv) {
     avformat_close_input(&in);
     for(int i=0;i<2;i++){
         d.pos=0;
-        AVIOContext *io=avio_alloc_context(av_malloc(4096),4096,0,&d,read_data,NULL,i?NULL:seek_data);
+        // 尾置 moov 的非 seekable 输入需要保留前面已经读过的 mdat。
+        // 双跑时给足回读空间，另由 Rust 专项回归原先仅 4 KiB 的管道场景。
+        int capacity = i && argc == 2 ? 131072 : 4096;
+        AVIOContext *io=avio_alloc_context(av_malloc(capacity),capacity,0,&d,read_data,NULL,i?NULL:seek_data);
         in=avformat_alloc_context();
         assert(io && in);
         in->pb=io;

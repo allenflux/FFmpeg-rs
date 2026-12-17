@@ -265,7 +265,8 @@ unsafe extern "C" fn avpriv_new_chapter(
         item.base = base;
         item.start = start;
         item.end = end;
-        if !title.is_null() && av_dict_set(&mut item.metadata, c"title".as_ptr(), title, 0) < 0 {
+        // 更新相同章节时，空标题表示删除旧字段，仍需保留其它元数据。
+        if av_dict_set(&mut item.metadata, c"title".as_ptr(), title, 0) < 0 {
             return null_mut();
         }
         result

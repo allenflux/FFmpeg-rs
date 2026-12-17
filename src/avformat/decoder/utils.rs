@@ -83,6 +83,12 @@ fn duration(id: i32, rate: i32, ch: i32, frame: i32, bytes: i32) -> i32 {
     }
     match id {
         69632 => 64,
+        // AMR-NB、RA288、GSM、QCELP 和 EVRC 每帧均为 160 个样本。
+        73728 | 77825 | 86034 | 86040 | 86087 => 160,
+        73729 | 86046 => 320,
+        86062 => 512,
+        86055 => 2048,
+        86116 => 1024,
         86016 => 1152,
         86019 => 1536,
         86058 => 384,
@@ -138,24 +144,84 @@ unsafe extern "C" fn avcodec_fill_audio_frame(
         let Some(f) = frame.as_mut() else {
             return EINVAL;
         };
-        if ch > 8 && av_sample_fmt_is_planar(fmt) != 0 {
-            return ENOSYS;
-        }
         let required = av_samples_get_buffer_size(null_mut(), ch, f.nb_samples, fmt, align);
-        if data.is_null() || required < 0 || bytes < required || !f.buf[0].is_null() {
+        if data.is_null()
+            || required < 0
+            || bytes < required
+            || !f.buf[0].is_null()
+            || !f.extended_buf.is_null()
+            || !(1..=64).contains(&ch)
+        {
             return EINVAL;
         }
-        f.extended_data = f.data.as_mut_ptr();
-        av_samples_fill_arrays(
-            f.extended_data,
-            &mut f.linesize[0],
+        // 扩展声道只分配平面地址表，音频数据仍归调用者。先完整校验，再替换原表。
+        let mut planes = [null_mut(); 64];
+        let mut stride = 0;
+        let result = av_samples_fill_arrays(
+            planes.as_mut_ptr(),
+            &mut stride,
             data,
             ch,
             f.nb_samples,
             fmt,
             align,
-        )
+        );
+        if result < 0 {
+            return result;
+        }
+        let extended = if ch > 8 && av_sample_fmt_is_planar(fmt) != 0 {
+            let table =
+                crate::avutil::av_calloc(ch as usize, size_of::<*mut u8>()).cast::<*mut u8>();
+            if table.is_null() {
+                return ENOMEM;
+            }
+            ptr::copy_nonoverlapping(planes.as_ptr(), table, ch as usize);
+            table
+        } else {
+            f.data.as_mut_ptr()
+        };
+        if f.extended_data != f.data.as_mut_ptr() {
+            av_free(f.extended_data.cast());
+        }
+        f.extended_data = extended;
+        f.data.copy_from_slice(&planes[..8]);
+        f.linesize[0] = stride;
+        result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn external_audio_tables_rollback_on_allocation_failure() {
+    use crate::avutil::{av_max_alloc, isolated};
+    isolated(|| {
+        // SAFETY: 样本缓冲的生命周期覆盖所有帧引用。仅由本测试更改分配上限。
+        unsafe {
+            let mut frame = av_frame_alloc();
+            assert!(!frame.is_null());
+            (*frame).nb_samples = 10;
+            let samples = [0u8; 480];
+            assert_eq!(
+                avcodec_fill_audio_frame(frame, 10, 8, samples.as_ptr(), 480, 1),
+                400
+            );
+            let table = (*frame).extended_data;
+            assert_eq!(*table.add(9), samples.as_ptr().add(360).cast_mut());
+            av_max_alloc(1);
+            assert_eq!(
+                avcodec_fill_audio_frame(frame, 12, 8, samples.as_ptr(), 480, 1),
+                ENOMEM
+            );
+            av_max_alloc(i32::MAX as usize);
+            assert_eq!(table, (*frame).extended_data);
+            assert_eq!(
+                avcodec_fill_audio_frame(frame, 2, 1, samples.as_ptr(), 480, 1),
+                40
+            );
+            assert_eq!((*frame).extended_data, (*frame).data.as_mut_ptr());
+            av_frame_free(&mut frame);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]

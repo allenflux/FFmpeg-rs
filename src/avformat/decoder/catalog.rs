@@ -423,11 +423,49 @@ unsafe extern "C" fn avcodec_string(
         }
         if c.codec_type == 0 {
             let name = crate::convert::image::av_get_pix_fmt_name(c.pix_fmt);
-            if !name.is_null() {
+            if c.pix_fmt == -1 {
+                text.push_str(", none");
+            } else if !name.is_null() {
                 let _ = write!(text, ", {}", CStr::from_ptr(name).to_string_lossy());
+            } else {
+                text.push_str(", unknown");
+            }
+            let mut details = Vec::new();
+            match c.color_range {
+                1 => details.push("tv"),
+                2 => details.push("pc"),
+                _ => (),
+            }
+            match c.field_order {
+                1 => details.push("progressive"),
+                2 => details.push("top first"),
+                3 => details.push("bottom first"),
+                4 => details.push("top coded first (swapped)"),
+                5 => details.push("bottom coded first (swapped)"),
+                _ => (),
+            }
+            if !details.is_empty() {
+                let _ = write!(text, "({})", details.join(", "));
             }
             if c.width > 0 && c.height > 0 {
                 let _ = write!(text, ", {}x{}", c.width, c.height);
+                let sar = c.sample_aspect_ratio;
+                if sar.num != 0 {
+                    let mut dar = ZERO;
+                    // 宽高与像素比例相乘前先扩展到 64 位，遵循原版的显示比例上界。
+                    crate::utility::av_reduce(
+                        &mut dar.num,
+                        &mut dar.den,
+                        i64::from(c.width) * i64::from(sar.num),
+                        i64::from(c.height) * i64::from(sar.den),
+                        1 << 20,
+                    );
+                    let _ = write!(
+                        text,
+                        " [SAR {}:{} DAR {}:{}]",
+                        sar.num, sar.den, dar.num, dar.den
+                    );
+                }
             }
         } else if c.codec_type == 1 {
             if c.sample_rate > 0 {

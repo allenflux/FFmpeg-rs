@@ -83,11 +83,9 @@ impl Decoder<'_> {
                 x = self.byte();
                 let back = base + (self.byte() << 6) + (x >> 2);
                 if back == 16384 {
-                    // 末尾标志缺少字节时禁止报告解码成功。
+                    // 原版在检查耗尽前识别结束标志。用逻辑零填充匹配其行为。
                     if n != 1 {
                         self.error |= 8
-                    } else if self.padding {
-                        self.error |= 1;
                     }
                     break;
                 }
@@ -155,7 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncated_marker_cannot_succeed_with_implicit_padding() {
+    fn end_marker_observes_zero_padding_without_reading_past_slice() {
         for marker in [&[17u8][..], &[17, 0][..], &[17, 0, 0][..]] {
             let mut input = vec![20, 65, 66, 67];
             input.extend_from_slice(marker);
@@ -169,7 +167,9 @@ mod tests {
             };
             d.decode();
             assert_eq!(d.pos, 3);
-            assert_eq!(d.error, i32::from(marker.len() != 3));
+            assert_eq!(d.error, 0);
+            assert!(d.src.is_empty());
+            assert_eq!(d.padding, marker.len() != 3);
         }
     }
 }

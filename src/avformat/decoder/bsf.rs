@@ -610,13 +610,11 @@ unsafe extern "C" fn av_bsf_list_append(p: *mut List, child: *mut Bsf) -> i32 {
 unsafe extern "C" fn av_bsf_list_append2(
     p: *mut List,
     name: *const c_char,
-    opts: *mut *mut c_void,
+    _opts: *mut *mut c_void,
 ) -> i32 {
-    // SAFETY: 只接收这些无私有选项的过滤器，未知选项保持原样并返回错误。
+    // 当前注册的过滤器没有私有选项。未消费的字典条目仍归调用方所有。
+    // SAFETY: 先按名称查找，成功后才把新建的过滤器交给列表。
     unsafe {
-        if !opts.is_null() && !(*opts).is_null() {
-            return ENOSYS;
-        }
         let filter = av_bsf_get_by_name(name);
         if filter.is_null() {
             return NOT_FOUND;

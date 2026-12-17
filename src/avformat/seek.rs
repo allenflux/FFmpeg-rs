@@ -6,6 +6,7 @@ use rff_format::SampleIndex;
 
 const BACKWARD: i32 = 1;
 const ANY: i32 = 4;
+const PREROLL: i32 = 16;
 const DISCARD_ALL: i32 = 48;
 const MICROS: Ratio = Ratio {
     num: 1,
@@ -94,13 +95,51 @@ fn choose(
     Ok(best.map(|(_, _, pos)| pos))
 }
 
+// MOV 索引按 DTS 存储。允许非关键帧时直接二分，不能按显示顺序在 B 帧中挑选。
+// 轨道有编辑表时，首个视频包的合成时间偏移用于把请求的显示时刻换到解码时间线。
+fn by_dts(index: &dyn SampleIndex, i: usize, ts: i64, backward: bool) -> Result<Option<u64>, i32> {
+    let count = index.sample_count(i);
+    if count == 0 {
+        return Ok(None);
+    }
+    let first = index.sample_info(i, 0).ok_or(INVALID)?;
+    let shift = if index.edit_list(i).is_empty() {
+        0
+    } else {
+        first.pts.saturating_sub(first.dts)
+    };
+    let target = ts.saturating_sub(shift);
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let dts = index.sample_info(i, mid).ok_or(INVALID)?.dts;
+        if dts < target || (backward && dts == target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(if backward {
+        Some(lo.saturating_sub(1))
+    } else {
+        (lo < count).then_some(lo)
+    })
+}
+
 impl Input {
     fn seek(&mut self, stream: i32, mut w: Window, flags: i32, ranged: bool) -> Result<(), i32> {
-        if w.min > w.ts || w.ts > w.max || stream < -1 || stream >= self.tracks.len() as i32 {
+        if w.min > w.ts || w.ts > w.max {
+            return Err(-1);
+        }
+        if stream < -1 || stream >= self.tracks.len() as i32 {
             return Err(EINVAL);
         }
-        // 按字节、帧号、音频预卷和未知标志均无支持，禁止将其误当时间戳使用。
-        if flags & !(BACKWARD | ANY) != 0 {
+        // MOV 公开接口设置了 AVFMT_NO_BYTE_SEEK，上游从通用入口返回 -1。
+        if flags & 2 != 0 && self.demux.sample_index().is_some() {
+            return Err(-1);
+        }
+        // 不把按字节、帧号或未知标志的请求误当作时间戳。
+        if flags & !(BACKWARD | ANY | PREROLL) != 0 {
             return Err(ENOSYS);
         }
         let index = self.demux.sample_index().ok_or(ENOSYS)?;
@@ -127,28 +166,80 @@ impl Input {
         if reference.stream.discard >= DISCARD_ALL || base.num <= 0 || base.den <= 0 {
             return Err(EINVAL);
         }
+        // 预卷以参与读取的所有音轨中最长的一段为准。向上取整，保证不少读一个样本。
+        let requested_base = if stream == -1 { MICROS } else { base };
+        if flags & PREROLL != 0 {
+            let mut advance = 0;
+            for t in &self.tracks {
+                let par = &t.params;
+                if t.stream.discard >= DISCARD_ALL
+                    || par.codec_type != 1
+                    || par.sample_rate <= 0
+                    || par.seek_preroll <= 0
+                {
+                    continue;
+                }
+                let samples = Ratio {
+                    num: 1,
+                    den: par.sample_rate,
+                };
+                advance = advance.max(ticks(par.seek_preroll.into(), samples, requested_base, 1)?);
+            }
+            let beginning = if stream == -1 {
+                self.tracks
+                    .iter()
+                    .filter_map(|t| {
+                        (t.stream.start_time != NOPTS)
+                            .then(|| ticks(t.stream.start_time, t.stream.time_base, MICROS, 0).ok())
+                            .flatten()
+                    })
+                    .min()
+                    .unwrap_or(NOPTS)
+            } else {
+                reference.stream.start_time
+            };
+            let target =
+                w.ts.saturating_sub(advance)
+                    .max(w.min)
+                    .max(beginning.min(w.ts));
+            if w.max != i64::MAX {
+                w.max = w.max.saturating_sub(w.ts.saturating_sub(target));
+            }
+            w.ts = target;
+        }
+        let requested = w.ts;
         if stream == -1 {
             w = w.convert(base)?;
         }
-        // 新接口只看允许区间，按约定忽略 BACKWARD。旧接口则由方向决定区间。
-        if !ranged {
-            if flags & BACKWARD != 0 {
-                w.max = w.ts;
-            } else {
-                w.min = w.ts;
-            }
-        }
         let key_only = |t: &Track| flags & ANY == 0 && t.params.codec_type == 0;
-        let start = match choose(index, selected, w, key_only(reference))? {
+        let backward = if ranged {
+            w.ts.abs_diff(w.min) > w.ts.abs_diff(w.max)
+        } else {
+            flags & BACKWARD != 0
+        };
+        // MOV 只有 read_seek 接口；avformat_seek_file 先由区间确定方向，再走旧的单点接口。
+        let fallback = ranged && w.ts != w.min && w.ts != w.max;
+        w = Window::closest(w.ts);
+        if backward {
+            w.max = w.ts;
+        } else {
+            w.min = w.ts;
+        }
+        let chosen = if !key_only(reference) {
+            by_dts(index, selected, w.ts, backward)?
+        } else {
+            choose(index, selected, w, key_only(reference))?
+        };
+        let start = match chosen {
             Some(pos) => pos,
             // 与 MOV 解复用器一致，旧接口向后定位到起点以前时退回第一个可解样本。
-            None if !ranged && flags & BACKWARD != 0 => {
+            None if backward || fallback => {
                 choose(index, selected, Window::closest(w.ts), key_only(reference))?
                     .ok_or(INVALID)?
             }
-            None => return Err(INVALID),
+            None => return Err(-1),
         };
-        let anchor = index.sample_info(selected, start).ok_or(INVALID)?.pts;
+        let anchor = index.sample_info(selected, start).ok_or(INVALID)?.dts;
         let mut tracks = Vec::new();
         tracks
             .try_reserve_exact(self.tracks.len())
@@ -161,22 +252,50 @@ impl Input {
             let first = if i == selected {
                 start
             } else {
-                // 其他流优先从目标之前最近的可解样本起读。延迟起播的流从首个有效样本开始。
+                // 其他流从主流落点的 DTS 起按同一方向查找，保留首包预卷和 B 帧对应的音频。
                 let ts = ticks(anchor, base, tb, 0)?;
-                let before = Window {
-                    max: ts,
-                    ..Window::closest(ts)
-                };
-                match choose(index, i, before, key_only(t))? {
-                    Some(pos) => pos,
-                    None => choose(index, i, Window::closest(ts), key_only(t))?
-                        .unwrap_or(index.sample_count(i)),
+                if !key_only(t) {
+                    by_dts(index, i, ts, backward)?.unwrap_or(index.sample_count(i))
+                } else {
+                    let mut window = Window::closest(ts);
+                    if backward {
+                        window.max = ts;
+                    } else {
+                        window.min = ts;
+                    }
+                    choose(index, i, window, true)?.unwrap_or(if backward {
+                        0
+                    } else {
+                        index.sample_count(i)
+                    })
                 }
             };
             tracks.push((i, first, tb.num, tb.den));
         }
         // 构建成功才替换，定位失败时原有读取位置仍然有效。
-        self.cursor = Some(crate::index::Cursor::new(index, tracks).map_err(media_error)?);
+        self.cursor =
+            Some(crate::index::Cursor::new(index, tracks.iter().copied()).map_err(media_error)?);
+        self.clear_packets();
+        for (i, first, _, _) in tracks {
+            let t = &mut self.tracks[i];
+            if let Some(state) = t.stream.aux.as_mut() {
+                state.flush();
+            }
+            t.next_sample = first;
+            // 首包已有 initial_padding。定位到起点时不能在有效音频上再次扣减预卷。
+            let past_start = t.stream.start_time == NOPTS
+                || i128::from(requested)
+                    * i128::from(requested_base.num)
+                    * i128::from(t.stream.time_base.den)
+                    > i128::from(t.stream.start_time)
+                        * i128::from(t.stream.time_base.num)
+                        * i128::from(requested_base.den);
+            t.seek_skip = if flags & PREROLL != 0 && first != 0 && past_start {
+                t.params.seek_preroll.max(0)
+            } else {
+                0
+            };
+        }
         Ok(())
     }
 }
@@ -189,7 +308,11 @@ unsafe fn seek(p: *mut Context, stream: i32, w: Window, flags: i32, ranged: bool
     let Some(input) = c.input.as_mut() else {
         return EINVAL;
     };
-    let flags = if ranged { flags | c.seek_flags } else { flags };
+    let flags = if ranged {
+        flags | (c.seek_flags & (ANY | PREROLL))
+    } else {
+        flags
+    };
     match catch_unwind(AssertUnwindSafe(|| input.seek(stream, w, flags, ranged))) {
         Ok(Ok(())) => 0,
         Ok(Err(code)) => code,

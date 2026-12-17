@@ -8,7 +8,7 @@ use std::{
 };
 mod container;
 mod executor;
-mod pools;
+pub(super) mod pools;
 type Ptr = *mut c_void;
 type Callback = Option<unsafe extern "C" fn(Ptr, Ptr, *mut usize) -> i32>;
 fn own<T>(value: T) -> *mut T {
@@ -316,8 +316,7 @@ impl Queue {
                 s.ring.drain(1);
             }
         }
-        // 即使没有析构回调，清空操作也必须让阻塞中的生产者继续。
-        s.ring.len = 0;
+        // 原版只在注册析构回调时出队，无回调时保留消息并唤醒发送方重新判断。
         self.send.notify_all()
     }
 }

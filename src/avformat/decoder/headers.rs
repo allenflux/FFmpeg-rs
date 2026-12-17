@@ -3,7 +3,7 @@
 use super::*;
 mod ac3;
 mod bitstream;
-pub(super) use bitstream::{Recovery, recovery_point, reorder};
+pub(super) use bitstream::{Recovery, aac_info, avc_info, recovery_point, reorder, slice_type};
 mod extra;
 
 #[repr(C)]

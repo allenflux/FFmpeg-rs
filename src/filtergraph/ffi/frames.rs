@@ -1,10 +1,39 @@
 use super::*;
 pub(super) mod audio;
-pub(super) struct OwnedFrame(pub(super) *mut AvFrame);
+mod budget;
+mod gray;
+use budget::Reservation;
+pub(super) struct OwnedFrame {
+    pub(super) ptr: *mut AvFrame,
+    _charge: Reservation,
+}
+impl OwnedFrame {
+    fn new(charge: Reservation) -> Fallible<Self> {
+        let ptr = av_frame_alloc();
+        if ptr.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self {
+            ptr,
+            _charge: charge,
+        })
+    }
+    unsafe fn queued(payload: usize, input: &AvFrame) -> Fallible<Self> {
+        // SAFETY: 输入帧及其所有元数据在本次提交期间由调用方持有。
+        Self::new(unsafe {
+            Reservation::acquire(
+                payload,
+                input.metadata.cast(),
+                input.side_data,
+                input.nb_side_data,
+            )?
+        })
+    }
+}
 impl Drop for OwnedFrame {
     fn drop(&mut self) {
         // SAFETY: 队列中每个指针仅由一个守卫持有，已移动的帧壳也可单独释放。
-        unsafe { av_frame_free(&mut self.0) }
+        unsafe { av_frame_free(&mut self.ptr) }
     }
 }
 
@@ -31,6 +60,7 @@ unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible
         if flags & !13 != 0 {
             return Err(EINVAL);
         }
+        g.failed = 0;
         let Some(input) = frame.as_ref() else {
             g.eof = true;
             return Ok(());
@@ -47,6 +77,14 @@ unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible
                     .any(|&p| !p.is_null() && crate::gpu::is_surface(p)))
         {
             return Err(EINVAL);
+        }
+        // 显式设置的图级容量与进程自身的安全限额独立。原版先移动有
+        // 引用计数的输入，再向连线提交，因此图级 ENOMEM 已接管该引用。
+        if g.queued() >= g.queue_limit() {
+            if flags & 8 == 0 && !input.buf[0].is_null() {
+                av_frame_unref(frame);
+            }
+            return Err(ENOMEM);
         }
         commands::run(g, input.pts);
         if g.audio {
@@ -66,107 +104,114 @@ unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible
             {
                 return Err(EINVAL);
             }
-            if g.queue.len() >= 64
-                || (g.max_buffered_frames > 0 && g.queue.len() >= g.max_buffered_frames as usize)
-            {
+            if g.queue.len() >= 64 {
                 return Err(AGAIN);
             }
             g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
-            let output = OwnedFrame(av_frame_alloc());
-            if output.0.is_null() {
-                return Err(ENOMEM);
-            }
-            let n = av_frame_ref(output.0, frame);
+            // 显存已由帧池记账，这里仅保留帧引用和属性的主机内存额度。
+            let output = OwnedFrame::queued(0, input)?;
+            let n = av_frame_ref(output.ptr, frame);
             if n < 0 {
                 return Err(n);
             }
             g.queue.push_back(output);
+            if flags & 4 != 0 || g.contexts.len() == 2 {
+                g.ready = g.queue.len();
+            }
             g.failed = 0;
-            if flags & 8 == 0 {
+            if flags & 8 == 0 && !input.buf[0].is_null() {
                 av_frame_unref(frame)
             }
             return Ok(());
         }
+        budget::video(input)?;
         let pipeline = g.pipeline.as_mut().ok_or(EINVAL)?;
         let (w, h) = pipeline.size;
         // 为对齐后的行、平面边界和元数据留余量，限制积压。队列满时不接管调用者的帧。
-        let bytes = (w as usize * 4 + 192) * h as usize + 1024;
-        let limit = (crate::limits::memory_bytes() / 4 / bytes).min(64);
-        if limit == 0 {
-            return Err(ENOMEM);
-        }
-        if g.queue.len() >= limit
-            || (g.max_buffered_frames != 0 && g.queue.len() >= g.max_buffered_frames as usize)
-        {
+        let bytes = (w as usize * 4 + 192) * h as usize;
+        if g.queue.len() >= 64 {
             return Err(AGAIN);
         }
         g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
+        let output = OwnedFrame::queued(bytes, input)?;
         let Some(video) = pipeline.apply(input.to_video()?).map_err(|_| EINVAL)? else {
             g.failed = 0;
-            if flags & 8 == 0 {
+            if flags & 8 == 0 && !input.buf[0].is_null() {
                 av_frame_unref(frame)
             }
             return Ok(());
         };
         let pts = video.pts.unwrap_or(i64::MIN);
-        let output = OwnedFrame(av_frame_alloc());
-        let f = output.0.as_mut().ok_or(ENOMEM)?;
+        let f = output.ptr.as_mut().ok_or(ENOMEM)?;
         let link = &*(*g.sink).incoming[0];
         if link.format == 8 {
             f.width = w as i32;
             f.height = h as i32;
             f.format = 8;
-            let ret = crate::avformat::decoder::av_frame_get_buffer(output.0, 0);
+            let ret = crate::avformat::decoder::av_frame_get_buffer(output.ptr, 0);
             if ret < 0 {
                 return Err(ret);
             }
-            let f = &mut *output.0;
+            let f = &mut *output.ptr;
             let limited = if input.color_range != 0 {
                 input.color_range == 1
             } else {
                 src.color_range != 2
             };
+            // 仅对 YUV420P 源直连灰度接收端模拟自动转换。显式滤镜图的
+            // 颜色矩阵可能已经变化，不能把最初的矩阵再次套到滤镜输出上。
+            let convert = if src.format == 0 && g.contexts.len() == 2 {
+                let space = if input.colorspace == 2 {
+                    src.colorspace
+                } else {
+                    input.colorspace
+                };
+                gray::Gray::new(space, limited, w, h)
+            } else {
+                gray::Gray::Luma { limited }
+            };
             for y in 0..h as usize {
-                let start = y * video.strides[0];
-                let row = &video.planes[0][start..start + w as usize];
                 // SAFETY: av_frame_get_buffer 已为每行分配至少 width 字节。
                 let dst = std::slice::from_raw_parts_mut(
                     f.data[0].add(y * f.linesize[0] as usize),
                     w as usize,
                 );
-                if limited {
-                    for (d, &s) in dst.iter_mut().zip(row) {
-                        *d = ((s.saturating_sub(16) as u32 * 255 + 109) / 219).min(255) as u8;
-                    }
-                } else {
-                    dst.copy_from_slice(row)
-                }
+                convert.row(&video, y, dst)?;
             }
         } else {
             f.fill(video)?
         }
-        let code = crate::avformat::decoder::av_frame_copy_props(output.0, frame);
+        let code = crate::avformat::decoder::av_frame_copy_props(output.ptr, frame);
         if code < 0 {
             return Err(code);
         }
-        let f = &mut *output.0;
+        let f = &mut *output.ptr;
+        if g.stack {
+            f.duration = 0;
+        }
         f.pts = pts;
         f.best_effort_timestamp = pts;
-        f.time_base = link.tb;
         if link.sar.num != 0 || f.sample_aspect_ratio.num == 0 {
             f.sample_aspect_ratio = link.sar
         }
-        if link.format == 8 {
-            f.color_range = 2
-        } else if f.color_range == 0 {
+        if f.chroma_location == 0 {
+            f.chroma_location = src.chroma_location;
+        }
+        if f.alpha_mode == 0 {
+            f.alpha_mode = link.alpha_mode;
+        }
+        if link.format == 8 || f.color_range == 0 {
             f.color_range = link.color_range
         }
-        if f.colorspace == 2 {
+        if link.format == 8 || f.colorspace == 2 {
             f.colorspace = link.colorspace
         }
         g.queue.push_back(output);
+        if flags & 4 != 0 || g.contexts.len() == 2 {
+            g.ready = g.queue.len();
+        }
         g.failed = 0;
-        if flags & 8 == 0 {
+        if flags & 8 == 0 && !input.buf[0].is_null() {
             av_frame_unref(frame)
         }
         Ok(())
@@ -194,8 +239,15 @@ unsafe extern "C" fn av_buffersrc_write_frame(ctx: *mut Context, frame: *const A
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_buffersrc_close(ctx: *mut Context, _pts: i64, flags: u32) -> i32 {
-    // SAFETY: 源端在当前调用期间有效，空帧仅用于结束输入。
-    unsafe { av_buffersrc_add_frame_flags(ctx, null_mut(), flags as i32) }
+    // SAFETY: 直接关闭源端不重置失败计数。推送模式下已生成帧都可被非阻塞读取。
+    status(|| unsafe {
+        let g = graph(ctx, true)?;
+        g.eof = true;
+        if flags & 4 != 0 {
+            g.ready = g.queue.len();
+        }
+        Ok(())
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_buffersrc_get_nb_failed_requests(ctx: *mut Context) -> u32 {
@@ -205,7 +257,8 @@ unsafe extern "C" fn av_buffersrc_get_nb_failed_requests(ctx: *mut Context) -> u
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_buffersrc_get_status(ctx: *mut Context) -> i32 {
     // SAFETY: 查询期间不允许另一个线程销毁或修改图。
-    unsafe { graph(ctx, true).map_or(EINVAL, |g| if g.eof { EOF } else { 0 }) }
+    // 9.1 的源端使用 AVERROR(EOF)，与接收端 AVERROR_EOF 的整数值不同。
+    unsafe { graph(ctx, true).map_or(EINVAL, |g| i32::from(g.eof)) }
 }
 
 #[unsafe(no_mangle)]
@@ -217,30 +270,45 @@ unsafe extern "C" fn av_buffersink_get_frame_flags(
     // SAFETY: 调用者独占输出帧。预览时增加引用，正常消费时从队列中移出原引用。
     status(|| unsafe {
         let g = graph(ctx, false)?;
-        if frame.is_null() || flags & !3 != 0 {
+        if (frame.is_null() && flags & 1 == 0) || flags & !3 != 0 {
             return Err(EINVAL);
         }
         if g.audio {
-            return audio::read(g, frame, (*ctx).samples, flags, (*ctx).samples > 0);
+            return audio::read(g, frame, (*ctx).samples, flags);
+        }
+        if flags & 2 != 0 && g.ready == 0 && !g.queue.is_empty() {
+            return Err(AGAIN);
+        }
+        if !g.peeked && g.branch_peak > g.queue_limit() && !g.queue.is_empty() {
+            g.queue.pop_front();
+            g.ready = g.ready.saturating_sub(1);
+            return Err(ENOMEM);
         }
         let Some(front) = g.queue.front() else {
             if g.eof {
                 return Err(EOF);
             }
             if flags & 2 == 0 {
-                g.failed = g.failed.saturating_add(1)
+                g.failed = g.failed.saturating_add(g.requests.max(1))
             }
             return Err(AGAIN);
         };
         if flags & 1 != 0 {
-            let result = av_frame_ref(frame, front.0);
+            g.ready = g.ready.max(1);
+            g.peeked = true;
+            if frame.is_null() {
+                return Ok(());
+            }
+            let result = av_frame_ref(frame, front.ptr);
             if result < 0 {
                 return Err(result);
             }
         } else {
+            g.ready = g.ready.saturating_sub(1);
+            g.peeked = false;
             let owned = g.queue.pop_front().ok_or(AGAIN)?;
             av_frame_unref(frame);
-            av_frame_move_ref(frame, owned.0);
+            av_frame_move_ref(frame, owned.ptr);
         }
         Ok(())
     })
@@ -295,13 +363,19 @@ unsafe extern "C" fn avfilter_graph_request_oldest(graph: *mut RawGraph) -> i32 
     if g.source.is_null() {
         return EINVAL;
     }
+    if g.audio {
+        // SAFETY: 配置后图持有接收端，预览只在图内保留合并后的帧。
+        return status(|| unsafe { audio::read(g, null_mut(), (*g.sink).samples, 1) });
+    }
     if !g.queue.is_empty() {
+        g.ready = g.ready.max(1);
+        g.peeked = true;
         return 0;
     }
     if g.eof {
         return EOF;
     }
-    g.failed = g.failed.saturating_add(1);
+    g.failed = g.failed.saturating_add(g.requests.max(1));
     AGAIN
 }
 
@@ -355,16 +429,18 @@ pub(super) unsafe fn copy_side_data(param: &Params) -> Fallible<Option<OwnedFram
     }
     // SAFETY: 临时帧只借用调用方条目，复制后立即解除借用，真正持有副本的是目标帧。
     unsafe {
-        let source = OwnedFrame(av_frame_alloc());
-        let dest = OwnedFrame(av_frame_alloc());
-        if source.0.is_null() || dest.0.is_null() {
-            return Err(ENOMEM);
-        }
-        (*source.0).side_data = param.side_data.cast();
-        (*source.0).nb_side_data = param.nb_side_data;
-        let n = crate::avformat::decoder::av_frame_copy_props(dest.0, source.0);
-        (*source.0).side_data = null_mut();
-        (*source.0).nb_side_data = 0;
+        let source = OwnedFrame::new(Reservation::default())?;
+        let dest = OwnedFrame::new(Reservation::acquire(
+            0,
+            ptr::null(),
+            param.side_data.cast(),
+            param.nb_side_data,
+        )?)?;
+        (*source.ptr).side_data = param.side_data.cast();
+        (*source.ptr).nb_side_data = param.nb_side_data;
+        let n = crate::avformat::decoder::av_frame_copy_props(dest.ptr, source.ptr);
+        (*source.ptr).side_data = null_mut();
+        (*source.ptr).nb_side_data = 0;
         if n < 0 {
             return Err(n);
         }

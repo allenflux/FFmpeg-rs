@@ -1,5 +1,6 @@
 //! 同步文件、动态内存和调用方回调共用 AVIO 入口。回调和缓冲区由上层持有。
 //! 使用回调时，上层应在解除输入/输出上下文之后释放 AVIOContext。
+mod buffer;
 #[path = "extension/io.rs"]
 pub(super) mod extra;
 use super::*;
@@ -49,6 +50,9 @@ pub(super) struct Avio {
     written_bytes: i64,
     storage: Storage,
     replay: Vec<u8>,
+    replay_left: usize,
+    owned: Vec<u8>,
+    output_size: i64,
     marker: (i32, i64),
 }
 const _: () = assert!(std::mem::offset_of!(Avio, storage) == 208);
@@ -59,8 +63,25 @@ impl Avio {
             let mut io = Box::<Self>::new_uninit();
             let p = io.as_mut_ptr();
             p.cast::<u8>().write_bytes(0, 208);
+            let cap = match storage {
+                Storage::Memory(_) => 1024,
+                Storage::File(_) => 32768,
+                _ => 0,
+            };
+            let mut bytes = Vec::new();
+            if cap > 0 && bytes.try_reserve_exact(cap).is_ok() {
+                bytes.resize(cap, 0);
+                (*p).buffer = bytes.as_mut_ptr();
+                (*p).buffer_size = cap as i32;
+                (*p).ptr = (*p).buffer;
+                (*p).end = (*p).buffer.add(if write { cap } else { 0 });
+                (*p).ptr_max = (*p).buffer;
+            }
+            ptr::addr_of_mut!((*p).owned).write(bytes);
+            ptr::addr_of_mut!((*p).output_size).write(0);
             ptr::addr_of_mut!((*p).storage).write(storage);
             ptr::addr_of_mut!((*p).replay).write(Vec::new());
+            (*p).replay_left = 0;
             ptr::addr_of_mut!((*p).marker).write((3, NOPTS));
             (*p).write_flag = i32::from(write);
             (*p).seekable = 1;
@@ -73,16 +94,25 @@ impl Avio {
             Storage::Socket(_) | Storage::Listener(_) => Err(io::ErrorKind::Unsupported.into()),
             Storage::Memory(c) => Ok(c.get_ref().len() as u64),
             Storage::Callback => {
-                let seek = self.seek.ok_or(io::ErrorKind::Unsupported)?;
+                let seek = self
+                    .seek
+                    .ok_or_else(|| io::Error::from_raw_os_error(-ENOSYS))?;
                 // SAFETY: 用户注册的函数与 opaque 在上下文有效期内均有效。
                 let len = unsafe { seek(self.opaque, 0, 0x10000) };
                 if len >= 0 {
                     return Ok(len as u64);
                 }
-                let pos = self.pos;
-                let end = self.seek(SeekFrom::End(0))?;
-                self.seek(SeekFrom::Start(pos as u64))?;
-                Ok(end)
+                // SAFETY: 回调支持 AVSEEK_SIZE 时优先使用，退回到最后一个字节并恢复物理位置。
+                unsafe {
+                    let end = seek(self.opaque, -1, 2);
+                    if end < 0 {
+                        return Err(io::Error::from_raw_os_error(
+                            end.saturating_neg().min(i32::MAX as i64) as i32,
+                        ));
+                    }
+                    seek(self.opaque, self.pos, 0);
+                    Ok(end as u64 + 1)
+                }
             }
         }
     }
@@ -91,22 +121,13 @@ impl Avio {
         io::Error::from_raw_os_error(code.saturating_neg())
     }
 }
-impl Read for Avio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl Avio {
+    fn read_direct(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.write_flag != 0 && !matches!(self.storage, Storage::Socket(_)) {
             return Err(self.fail(EINVAL));
         }
         if buf.is_empty() {
             return Ok(0);
-        }
-        if !self.replay.is_empty() {
-            let n = buf.len().min(self.replay.len());
-            for b in &mut buf[..n] {
-                *b = self.replay.pop().unwrap_or(0)
-            }
-            self.pos = self.pos.saturating_add(n as i64);
-            self.eof = 0;
-            return Ok(n);
         }
         let n = match &mut self.storage {
             Storage::File(f) => f.read(buf)?,
@@ -133,8 +154,8 @@ impl Read for Avio {
         Ok(n)
     }
 }
-impl Write for Avio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl Avio {
+    fn write_direct(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.write_flag == 0 && !matches!(self.storage, Storage::Socket(_)) {
             return Err(self.fail(EINVAL));
         }
@@ -163,31 +184,26 @@ impl Write for Avio {
                     } else if let Some(write) = self.write_packet {
                         write(self.opaque, buf.as_ptr(), len)
                     } else {
-                        return Err(self.fail(EINVAL));
+                        0
                     }
                 } {
-                    n if n < 0 => return Err(self.fail(n)),
-                    n if n > len || n == 0 && len != 0 => return Err(self.fail(INVALID)),
-                    n => n as usize,
+                    // write_packet 的非负返回值表示整块写入成功。失败仍推进逻辑位置，
+                    // 但不再增加 bytes_written，也不能再次调用下游回调写出同一块。
+                    n if n < 0 => {
+                        self.error = n;
+                        self.pos = self.pos.saturating_add(i64::from(len));
+                        return Ok(len as usize);
+                    }
+                    _ => len as usize,
                 }
             }
         };
         self.pos = self.pos.saturating_add(n as i64);
         self.written_bytes = self.written_bytes.saturating_add(n as i64);
+        self.output_size = self.output_size.max(self.pos);
         Ok(n)
     }
-    fn flush(&mut self) -> io::Result<()> {
-        if let Storage::File(f) = &mut self.storage {
-            f.flush()?
-        }
-        if self.error < 0 {
-            return Err(self.fail(self.error));
-        }
-        Ok(())
-    }
-}
-impl Seek for Avio {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+    fn seek_direct(&mut self, to: SeekFrom) -> io::Result<u64> {
         let pos = match &mut self.storage {
             Storage::File(f) => f.seek(to)?,
             Storage::Socket(_) | Storage::Listener(_) => {
@@ -204,7 +220,9 @@ impl Seek for Avio {
                     SeekFrom::Current(n) => (n, 1),
                     SeekFrom::End(n) => (n, 2),
                 };
-                let seek = self.seek.ok_or(io::ErrorKind::Unsupported)?;
+                let seek = self
+                    .seek
+                    .ok_or_else(|| io::Error::from_raw_os_error(-ENOSYS))?;
                 // SAFETY: 回调和不透明参数由同一调用者传入。
                 let pos = unsafe { seek(self.opaque, off, kind) };
                 if pos < 0 {
@@ -235,6 +253,9 @@ impl Access {
     fn io(&mut self) -> &mut Avio {
         // SAFETY: new 要求指针在管线借用期间始终有效且独占。
         unsafe { &mut *self.0 }
+    }
+    pub(super) fn can_seek(&mut self) -> bool {
+        self.io().seekable & 1 != 0
     }
     pub(super) fn input(mut self) -> Result<(rff_format::SeekInput, u64), i32> {
         if self.io().seekable != 0 {
@@ -292,7 +313,10 @@ unsafe extern "C" fn avio_alloc_context(
         s.buffer_size = size;
         s.ptr = buffer;
         s.ptr_max = buffer;
-        s.end = if write != 0 && size > 0 {
+        if write == 0 && read.is_none() {
+            s.pos = size.into();
+        }
+        s.end = if (write != 0 || read.is_none()) && size > 0 {
             buffer.add(size as usize)
         } else {
             buffer
@@ -329,11 +353,8 @@ unsafe extern "C" fn avio_open(pp: *mut *mut Avio, url: *const c_char, flags: i3
         if url.is_null() || flags & 3 == 0 {
             return EINVAL;
         }
-        if CStr::from_ptr(url)
-            .to_bytes()
-            .windows(3)
-            .any(|s| s == b"://")
-        {
+        let name = CStr::from_ptr(url).to_bytes();
+        if !name.starts_with(b"file:") && name.windows(3).any(|s| s == b"://") {
             return extra::network(pp, url, flags, null_mut());
         }
         let url = CStr::from_ptr(url).to_bytes();
@@ -350,7 +371,7 @@ unsafe extern "C" fn avio_open(pp: *mut *mut Avio, url: *const c_char, flags: i3
         }
         let write = flags & 2 != 0;
         match File::options()
-            .read(!write)
+            .read(flags & 1 != 0)
             .write(write)
             .create(write)
             .truncate(write)
@@ -358,6 +379,7 @@ unsafe extern "C" fn avio_open(pp: *mut *mut Avio, url: *const c_char, flags: i3
         {
             Ok(f) => {
                 *pp = Avio::make(Storage::File(f), write);
+                (**pp).direct = flags & 0x8000;
                 0
             }
             Err(e) => io_error(e),
@@ -414,13 +436,23 @@ unsafe extern "C" fn avio_open_dyn_buf(pp: *mut *mut Avio) -> i32 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_get_dyn_buf(p: *mut Avio, out: *mut *mut u8) -> i32 {
-    if p.is_null() || out.is_null() {
+    if out.is_null() {
         return EINVAL;
     }
     // SAFETY: 借出的地址在再次写入或关闭前有效。
     unsafe {
         *out = null_mut();
-        let Storage::Memory(c) = &mut (*p).storage else {
+        let Some(io) = p.as_mut() else {
+            return 0;
+        };
+        if matches!(&io.storage, Storage::Memory(c) if c.get_ref().is_empty()) && io.error >= 0 {
+            *out = io.buffer;
+            return io.filled() as i32;
+        }
+        if let Err(e) = io.flush() {
+            return io_error(e);
+        }
+        let Storage::Memory(c) = &mut io.storage else {
             return EINVAL;
         };
         if !c.get_ref().is_empty() {
@@ -431,13 +463,19 @@ unsafe extern "C" fn avio_get_dyn_buf(p: *mut Avio, out: *mut *mut u8) -> i32 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_close_dyn_buf(p: *mut Avio, out: *mut *mut u8) -> i32 {
-    if p.is_null() || out.is_null() {
+    if out.is_null() {
         return EINVAL;
     }
     // SAFETY: 关闭时把所有权转给调用方，末尾额外提供解码器所需的零填充。
     unsafe {
         *out = null_mut();
-        let io = Box::from_raw(p);
+        if p.is_null() {
+            return 0;
+        }
+        let mut io = Box::from_raw(p);
+        if let Err(e) = io.flush() {
+            return io_error(e);
+        }
         let Storage::Memory(c) = &io.storage else {
             return EINVAL;
         };
@@ -460,14 +498,30 @@ unsafe extern "C" fn avio_seek(p: *mut Avio, offset: i64, whence: i32) -> i64 {
     let Some(s) = (unsafe { p.as_mut() }) else {
         return EINVAL.into();
     };
-    let res = match whence & !0x20000 {
-        0 if offset >= 0 => s.seek(SeekFrom::Start(offset as u64)),
-        1 => s.seek(SeekFrom::Current(offset)),
-        2 => s.seek(SeekFrom::End(offset)),
-        0x10000 => s.size(),
+    if whence & 0x10000 != 0 {
+        // 显式 AVSEEK_SIZE 要直接返回底层结果，只有 avio_size 会尝试退回 SEEK_END。
+        if matches!(s.storage, Storage::Callback) {
+            let Some(seek) = s.seek else {
+                return ENOSYS.into();
+            };
+            // SAFETY: 用户注册的函数与 opaque 在上下文有效期内均有效。
+            return unsafe { seek(s.opaque, offset, 0x10000) };
+        }
+        return s
+            .size()
+            .map_or_else(|e| i64::from(io_error(e)), |n| n as i64);
+    }
+    let at = match whence & !0x20000 {
+        0 => offset,
+        1 if offset == 0 => return s.tell(),
+        1 => match s.tell().checked_add(offset) {
+            Some(v) => v,
+            None => return EINVAL.into(),
+        },
         _ => return EINVAL.into(),
     };
-    res.map_or_else(|e| i64::from(io_error(e)), |n| n as i64)
+    s.reposition(at, true)
+        .map_or_else(|e| i64::from(io_error(e)), |n| n as i64)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_skip(p: *mut Avio, offset: i64) -> i64 {
@@ -476,13 +530,30 @@ unsafe extern "C" fn avio_skip(p: *mut Avio, offset: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_size(p: *mut Avio) -> i64 {
-    // SAFETY: 转交已打开的上下文。
-    unsafe { avio_seek(p, 0, 0x10000) }
+    // SAFETY: 查询独占上下文，已提交的输出长度不包括仍留在缓冲区中的字节。
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return EINVAL.into();
+    };
+    if s.output_size > 0 {
+        return s.output_size;
+    }
+    s.size()
+        .map_or_else(|e| i64::from(io_error(e)), |n| n as i64)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_feof(p: *mut Avio) -> i32 {
-    // SAFETY: 只查询上层仍持有的句柄。
-    unsafe { p.as_ref() }.map_or(0, |s| s.eof)
+    // SAFETY: EOF 查询允许重新尝试一次读取，例如正在增长的文件。
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return 0;
+    };
+    if s.eof != 0 {
+        s.eof = 0;
+        if let Err(e) = s.refill() {
+            s.error = io_error(e);
+            s.eof = 1;
+        }
+    }
+    s.eof
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avio_flush(p: *mut Avio) {
@@ -498,17 +569,27 @@ unsafe fn read(p: *mut Avio, b: *mut u8, n: i32, partial: bool) -> i32 {
         return EINVAL;
     }
     if n == 0 {
-        return 0;
+        // SAFETY: 空读不访问 b，仍需报告当前的错误或 EOF 状态。
+        unsafe {
+            return if (*p).error < 0 {
+                (*p).error
+            } else if avio_feof(p) != 0 {
+                EOF
+            } else {
+                0
+            };
+        }
     }
     // SAFETY: 调用者保证 b 有 n 个可写字节且不与上下文相交。
     let (s, buf) = unsafe { (&mut *p, std::slice::from_raw_parts_mut(b, n as usize)) };
     let mut got = 0;
     while got < buf.len() {
-        match s.read(&mut buf[got..]) {
+        match s.read_some(&mut buf[got..], partial) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) => {
                 s.error = io_error(e);
+                s.eof = 1;
                 break;
             }
         }
@@ -521,7 +602,9 @@ unsafe fn read(p: *mut Avio, b: *mut u8, n: i32, partial: bool) -> i32 {
     } else if s.error < 0 {
         s.error
     } else {
-        EOF
+        // SAFETY: p 仍为调用方独占的有效上下文，不再使用前面的可变借用。
+        let end = unsafe { avio_feof(p) };
+        if end != 0 { EOF } else { 0 }
     }
 }
 #[unsafe(no_mangle)]

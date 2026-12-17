@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Kernel {
+    single: bool,
     taps: usize,
     phases: usize,
     coeff: Vec<f64>,
@@ -59,6 +60,7 @@ impl Kernel {
         }
         let step = i128::from(a.rate) * SCALE;
         Ok(Self {
+            single: a.width() <= 4,
             taps,
             phases,
             coeff,
@@ -119,6 +121,7 @@ impl Kernel {
         }
         let end = (len + reflected).saturating_sub(half) as i128 * self.unit;
         let mut written = 0;
+        let grouped = self.taps & !7;
         while self.pos < end {
             if written + ch > limit {
                 return Err(EINVAL);
@@ -128,6 +131,7 @@ impl Kernel {
             let base = (phase / self.unit) as usize * self.taps;
             let frac = (phase % self.unit) as f64 / self.unit as f64;
             let mut sums = [0.; 8];
+            let mut lanes = [[0.0f32; 8]; 4];
             for k in 0..self.taps {
                 let sample = (idx + k as isize + 1 - half as isize).unsigned_abs();
                 let sample = if sample >= len {
@@ -139,14 +143,32 @@ impl Kernel {
                 if frac != 0. {
                     weight += frac * (self.coeff[base + k + self.taps] - weight)
                 }
-                for (sum, value) in sums
-                    .iter_mut()
-                    .zip(&self.history[sample * ch..(sample + 1) * ch])
-                {
-                    *sum += weight * value
+                let frame = &self.history[sample * ch..(sample + 1) * ch];
+                if self.single {
+                    // 浮点路径保留每个乘加步骤的单精度舍入和四路累加顺序。
+                    if k == grouped {
+                        for i in 0..ch {
+                            lanes[0][i] = (lanes[0][i] + lanes[1][i]) + (lanes[2][i] + lanes[3][i]);
+                        }
+                    }
+                    let lane = if k < grouped { k & 3 } else { 0 };
+                    for (sum, value) in lanes[lane].iter_mut().zip(frame) {
+                        *sum = (weight as f32).mul_add(*value as f32, *sum)
+                    }
+                } else {
+                    for (sum, value) in sums.iter_mut().zip(frame) {
+                        *sum += weight * value
+                    }
                 }
             }
-            for &v in &sums[..ch] {
+            for (i, &v) in sums[..ch].iter().enumerate() {
+                let v = if self.single && grouped < self.taps {
+                    f64::from(lanes[0][i])
+                } else if self.single {
+                    f64::from((lanes[0][i] + lanes[1][i]) + (lanes[2][i] + lanes[3][i]))
+                } else {
+                    v
+                };
                 write(written, v);
                 written += 1
             }

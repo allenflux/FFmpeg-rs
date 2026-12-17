@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! 按行处理视频，负步幅代表自底向上的图像。音频支持交错和最多八个独立平面。
+//! 按行处理视频，负步幅代表自底向上的图像。音频的独立平面由 planar 管理。
+mod planar;
 use super::*;
+
+// FFmpeg 的 x86-64 SIMD 分配通常按 64 字节对齐，其余平台按 32 字节对齐。
+const DEFAULT_ALIGN: usize = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
 
 const PIXELS: [(i32, PixelFormat); 11] = [
     (0, PixelFormat::Yuv420p),
@@ -64,24 +68,6 @@ impl AvFrame {
                 1 | 15 => out[0] = Plane::new(4 * w.div_ceil(2), h),
                 _ => return Err(ENOSYS),
             }
-        } else if self.nb_samples > 0 && self.ch_layout.nb_channels > 0 {
-            let channels = self.ch_layout.nb_channels as usize;
-            let (n, planar) = match self.format {
-                0..=4 => ([1usize, 2, 4, 4, 8][self.format as usize], false),
-                5..=9 => ([1usize, 2, 4, 4, 8][self.format as usize - 5], true),
-                10 => (8, false),
-                11 => (8, true),
-                _ => return Err(ENOSYS),
-            };
-            if channels > 64 || (planar && channels > 8) || !matches!(self.ch_layout.order, 0 | 1) {
-                return Err(ENOSYS);
-            }
-            let len = (self.nb_samples as usize).checked_mul(n).ok_or(ENOMEM)?;
-            if planar {
-                out[..channels].fill(Plane::new(len, 1));
-            } else {
-                out[0] = Plane::new(len.checked_mul(channels).ok_or(ENOMEM)?, 1);
-            }
         } else {
             return Err(EINVAL);
         }
@@ -89,28 +75,58 @@ impl AvFrame {
     }
 
     pub(super) fn allocate(&mut self, align: i32) -> Result<(), i32> {
-        if self.buf.iter().any(|p| !p.is_null()) {
+        if self.buf.iter().any(|p| !p.is_null())
+            || !self.extended_buf.is_null()
+            || (!self.extended_data.is_null() && self.extended_data != self.data.as_mut_ptr())
+            || self.format < 0
+        {
             return Err(EINVAL);
         }
-        let align = if align <= 0 { 64 } else { align as usize };
-        if !align.is_power_of_two() || align > 64 {
+        if align > 0 && (!(align as usize).is_power_of_two() || align > 4096) {
             return Err(EINVAL);
         }
+        if self.width <= 0 || self.height <= 0 {
+            return self.allocate_audio(align);
+        }
+        let align = if align <= 0 {
+            DEFAULT_ALIGN
+        } else {
+            align as usize
+        };
         let shapes = self.planes()?;
         let mut strides = [0; 8];
         let mut offsets = [0; 8];
         let mut size = 0usize;
+        let padding = DEFAULT_ALIGN.max(align);
+        let padded = (self.height as usize).next_multiple_of(32);
         for (i, plane) in shapes.iter().enumerate().take_while(|(_, p)| p.bytes > 0) {
-            let stride = plane.bytes.checked_next_multiple_of(align).ok_or(ENOMEM)?;
+            let stride = if self.linesize[0] != 0 {
+                usize::try_from(self.linesize[i])
+                    .ok()
+                    .filter(|&n| n >= plane.bytes)
+                    .ok_or(EINVAL)?
+            } else {
+                // RGB24 要先对齐宽度再乘通道数，按总行字节数对齐会产生不同的行布局。
+                let width = if matches!(self.format, 2 | 3) {
+                    (self.width as usize).next_multiple_of(align) * 3
+                } else {
+                    plane.bytes
+                };
+                width.checked_next_multiple_of(align).ok_or(ENOMEM)?
+            };
             strides[i] = i32::try_from(stride).map_err(|_| ENOMEM)?;
-            offsets[i] = size;
+            offsets[i] = size + i * padding;
+            let rows = if i > 0 && matches!(self.format, 0 | 12 | 23 | 24 | 62 | 123) {
+                padded / 2
+            } else {
+                padded
+            };
             size = stride
-                .checked_mul(plane.rows)
+                .checked_mul(rows)
                 .and_then(|n| n.checked_add(size))
-                .and_then(|n| n.checked_add(PADDING))
-                .and_then(|n| n.checked_next_multiple_of(64))
                 .ok_or(ENOMEM)?;
         }
+        size = size.checked_add(4 * (padding + align)).ok_or(ENOMEM)?;
         if size > crate::limits::memory_bytes() / 2 {
             return Err(ENOMEM);
         }
@@ -125,20 +141,55 @@ impl AvFrame {
             .enumerate()
             .take_while(|(i, _)| strides[*i] > 0)
         {
-            // SAFETY: 计算偏移和总长度时已逐项检查溢出和对齐，平面都位于同一分配内。
-            self.data[i] = unsafe { (*owner).data.add(offset) };
-        }
-        if self.width <= 0 {
-            strides[1..].fill(0);
+            // SAFETY: 每个平面额外预留一个对齐单元，起始地址向上对齐仍在分配区间内。
+            self.data[i] = unsafe {
+                let start = (*owner).data.add(offset);
+                start.add(start.align_offset(align))
+            };
         }
         self.linesize = strides;
         self.extended_data = self.data.as_mut_ptr();
         Ok(())
     }
 
-    fn stride(&self, i: usize, shape: Plane) -> Result<isize, i32> {
-        let stride = self.linesize[if self.width > 0 { i } else { 0 }] as isize;
+    unsafe fn covers(&self, data: *mut u8, bytes: usize) -> Result<bool, i32> {
+        if data.is_null() || crate::gpu::is_surface(data) || bytes > crate::limits::memory_bytes() {
+            return Ok(false);
+        }
+        // 非引用帧由调用方保证缓冲容量。只要有引用，完整平面必须位于其中一个引用内部。
+        if self.buf[0].is_null() {
+            return Ok(true);
+        }
+        // SAFETY: 当前帧持有所检查的缓冲引用，不解引用像素地址。
+        unsafe {
+            for &p in self.buf.iter().chain(self.extra_refs()?) {
+                if let Some(buf) = p.as_ref()
+                    && buf.covers(data.addr(), bytes)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    unsafe fn stride(&self, i: usize, shape: Plane) -> Result<isize, i32> {
+        let stride = self.linesize[i] as isize;
         if self.data[i].is_null() || stride.unsigned_abs() < shape.bytes {
+            return Err(EINVAL);
+        }
+        let gap = stride
+            .unsigned_abs()
+            .checked_mul(shape.rows - 1)
+            .ok_or(EINVAL)?;
+        let bytes = gap.checked_add(shape.bytes).ok_or(EINVAL)?;
+        let start = if stride < 0 {
+            self.data[i].wrapping_sub(gap)
+        } else {
+            self.data[i]
+        };
+        // SAFETY: 调用方持有整个帧和引用，在逐行读取之前先校验平面总跨度。
+        if !unsafe { self.covers(start, bytes)? } {
             return Err(EINVAL);
         }
         Ok(stride)
@@ -196,7 +247,8 @@ impl AvFrame {
             .enumerate()
             .take_while(|(_, p)| p.bytes > 0)
         {
-            let stride = self.stride(i, p)?;
+            // SAFETY: 帧及平面引用在整个转换期间有效。
+            let stride = unsafe { self.stride(i, p)? };
             let mut plane = Vec::new();
             plane
                 .try_reserve_exact(p.bytes * p.rows)
@@ -256,7 +308,9 @@ unsafe extern "C" fn av_frame_is_writable(p: *const AvFrame) -> i32 {
             !f.buf[0].is_null()
                 && f.buf
                     .iter()
-                    .all(|&b| b.is_null() || av_buffer_is_writable(b) != 0),
+                    .all(|&b| b.is_null() || av_buffer_is_writable(b) != 0)
+                && f.extra_refs()
+                    .is_ok_and(|refs| refs.iter().all(|&b| av_buffer_is_writable(b) != 0)),
         )
     }
 }
@@ -268,12 +322,22 @@ unsafe extern "C" fn av_frame_get_plane_buffer(p: *const AvFrame, plane: i32) ->
         let Some(f) = p.as_ref() else {
             return null_mut();
         };
-        let Some(&data) = f.data.get(plane as usize) else {
+        let Ok(count) = f.plane_count() else {
             return null_mut();
         };
-        for &buf in &f.buf {
+        if plane as usize >= count
+            || f.extended_data.is_null()
+            || (count > 8 && ptr::eq(f.extended_data, f.data.as_ptr()))
+        {
+            return null_mut();
+        }
+        let data = *f.extended_data.add(plane as usize);
+        if data.is_null() {
+            return null_mut();
+        }
+        for &buf in f.buf.iter().chain(f.extra_refs().unwrap_or(&[])) {
             if let Some(b) = buf.as_ref()
-                && data.addr().wrapping_sub(b.data.addr()) < b.size
+                && b.covers(data.addr(), 1)
             {
                 return buf;
             }
@@ -295,12 +359,13 @@ unsafe extern "C" fn av_frame_copy(dst: *mut AvFrame, src: *const AvFrame) -> i3
         if d.require_host().is_err() || s.require_host().is_err() {
             return ENOSYS;
         }
-        if d.format != s.format
-            || d.width != s.width
-            || d.height != s.height
-            || d.nb_samples != s.nb_samples
-            || d.ch_layout.nb_channels != s.ch_layout.nb_channels
-        {
+        if d.format != s.format || d.format < 0 {
+            return EINVAL;
+        }
+        if d.width <= 0 || d.height <= 0 {
+            return planar::copy_audio(d, s).err().unwrap_or(0);
+        }
+        if s.width <= 0 || s.height <= 0 || d.width < s.width || d.height < s.height {
             return EINVAL;
         }
         let shapes = match s.planes() {
@@ -343,7 +408,11 @@ unsafe fn copy_props(dst: *mut AvFrame, src: *const AvFrame, deep: bool) -> i32 
             return EINVAL;
         };
         let mut metadata = null_mut();
-        let result = crate::dict::av_dict_copy(&mut metadata, s.metadata.cast(), 0);
+        // 先合并到独立字典。源键覆盖同名目标键，保留目标的其他键。
+        let mut result = crate::dict::av_dict_copy(&mut metadata, d.metadata.cast(), 0);
+        if result >= 0 {
+            result = crate::dict::av_dict_copy(&mut metadata, s.metadata.cast(), 0);
+        }
         if result < 0 {
             crate::dict::av_dict_free(&mut metadata);
             return result;
@@ -362,6 +431,7 @@ unsafe fn copy_props(dst: *mut AvFrame, src: *const AvFrame, deep: bool) -> i32 
         d.metadata = metadata.cast();
         av_buffer_unref(&mut d.opaque_ref);
         d.opaque_ref = opaque;
+        queues::pools::av_refstruct_replace(&mut d.private_ref, s.private_ref);
         d.pict_type = s.pict_type;
         d.pts = s.pts;
         d.pkt_dts = s.pkt_dts;
@@ -402,7 +472,7 @@ unsafe fn duplicate(dst: *mut AvFrame, src: *const AvFrame, deep: bool) -> i32 {
         if !hardware && s.require_host().is_err() {
             return ENOSYS;
         }
-        if s.nb_extended_buf != 0 || (hardware && (deep || s.format != 117 || s.buf[0].is_null())) {
+        if hardware && (deep || s.format != 117 || s.buf[0].is_null()) {
             return ENOSYS;
         }
         let mut tmp = av_frame_alloc();
@@ -433,6 +503,9 @@ unsafe fn duplicate(dst: *mut AvFrame, src: *const AvFrame, deep: bool) -> i32 {
             }
             d.data = s.data;
             d.linesize = s.linesize;
+            if ret == 0 {
+                ret = d.ref_extra(s).err().unwrap_or(0);
+            }
             for (b, &orig) in d.buf.iter_mut().zip(s.buf.iter()) {
                 if !orig.is_null() {
                     *b = av_buffer_ref(orig);
@@ -463,16 +536,58 @@ pub(crate) unsafe extern "C" fn av_frame_ref(dst: *mut AvFrame, src: *const AvFr
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_frame_replace(dst: *mut AvFrame, src: *const AvFrame) -> i32 {
-    if dst.is_null() || src.is_null() {
+    if dst.is_null() || src.is_null() || ptr::eq(dst, src) {
         return EINVAL;
     }
-    // SAFETY: 源为空时释放目标，否则临时帧建立成功后才更新目标。
+    // SAFETY: 允许仅有属性、尚无数据的源帧。失败时目标回到空帧状态。
     unsafe {
-        if (*src).data[0].is_null() && (*src).buf[0].is_null() {
+        let s = &*src;
+        let code = (|| -> Result<(), i32> {
+            let checked = |code: i32| if code < 0 { Err(code) } else { Ok(()) };
+            if s.buf[0].is_null() {
+                av_frame_unref(dst);
+                if s.data[..4].iter().any(|p| !p.is_null()) {
+                    return checked(duplicate(dst, src, false));
+                }
+            }
+            if s.hardware() && (s.format != 117 || s.hw_frames_ctx.is_null()) {
+                return Err(ENOSYS);
+            }
+            if !s.hardware() {
+                s.require_host()?;
+            }
+            let d = &mut *dst;
+            d.width = s.width;
+            d.height = s.height;
+            d.format = s.format;
+            d.nb_samples = s.nb_samples;
+            checked(crate::convert::layout::av_channel_layout_copy(
+                &mut d.ch_layout,
+                &s.ch_layout,
+            ))?;
+            frame_side::av_frame_side_data_free(&mut d.side_data, &mut d.nb_side_data);
+            crate::dict::av_dict_free((&raw mut d.metadata).cast());
+            checked(copy_props(d, s, false))?;
+            // 连续替换已经共享的引用时只同步切片地址，不再创建新的 AVBufferRef。
+            for (slot, &buf) in d.buf.iter_mut().zip(&s.buf) {
+                checked(packet::av_buffer_replace(slot, buf))?;
+            }
+            checked(packet::av_buffer_replace(
+                &mut d.hw_frames_ctx,
+                s.hw_frames_ctx,
+            ))?;
+            d.unref_extra();
+            d.ref_extra(s)?;
+            d.linesize = s.linesize;
+            d.data = s.data;
+            Ok(())
+        })()
+        .err()
+        .unwrap_or(0);
+        if code < 0 {
             av_frame_unref(dst);
-            return 0;
         }
-        duplicate(dst, src, false)
+        code
     }
 }
 

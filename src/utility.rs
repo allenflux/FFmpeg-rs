@@ -60,11 +60,11 @@ extern "C" fn av_usleep(usec: u32) -> i32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn av_log2(v: u32) -> i32 {
-    v.max(1).ilog2() as i32
+    crate::math::av_log2(v)
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_log2_16bit(v: u32) -> i32 {
-    av_log2(v)
+    crate::math::av_log2_16bit(v)
 }
 
 const INVALID: Q = Q { num: 0, den: 0 };

@@ -23,6 +23,9 @@ struct Storage {
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_vk_frame_alloc() -> *mut Frame {
+    if !cfg!(feature = "vulkan-descriptors") {
+        return std::ptr::null_mut();
+    }
     let storage = crate::avutil::av_mallocz(size_of::<Storage>()).cast::<Storage>();
     if storage.is_null() {
         return std::ptr::null_mut();
@@ -36,6 +39,9 @@ extern "C" fn av_vk_frame_alloc() -> *mut Frame {
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_vkfmt_from_pixfmt(pixel: i32) -> *const i32 {
+    if !cfg!(feature = "vulkan-descriptors") {
+        return std::ptr::null();
+    }
     FORMATS
         .binary_search_by_key(&pixel, |&(fmt, _)| fmt)
         .map_or(std::ptr::null(), |i| FORMATS[i].1.as_ptr())
@@ -153,6 +159,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Frame, internal), 528);
         assert!(FORMATS.windows(2).all(|p| p[0].0 < p[1].0));
         assert!(av_vkfmt_from_pixfmt(-1).is_null());
+        if !cfg!(feature = "vulkan-descriptors") {
+            assert!(av_vk_frame_alloc().is_null());
+            assert!(av_vkfmt_from_pixfmt(23).is_null());
+            return;
+        }
         crate::avutil::isolated(|| {
             let p = av_vk_frame_alloc();
             assert!(!p.is_null());

@@ -7,6 +7,7 @@ struct Pair {
     packets: [Option<Packet>; 2],
     ended: [bool; 2],
     offsets: [usize; 2],
+    tails: Vec<Option<(i64, i64)>>,
     streams: Vec<Stream>,
     discard: Vec<bool>,
 }
@@ -38,6 +39,11 @@ impl Demuxer for Pair {
                         }
                         p.stream_index += self.offsets[i];
                         if !self.discard[p.stream_index] {
+                            if let Some((pts, valid)) = self.tails[p.stream_index]
+                                && p.pts == Some(pts)
+                            {
+                                p.duration = valid;
+                            }
                             self.packets[i] = Some(p);
                         }
                     }
@@ -64,7 +70,7 @@ impl Demuxer for Pair {
 pub(super) fn pair(
     reg: &FormatRegistry,
     job: &mut Job,
-    a: Box<dyn Demuxer>,
+    mut a: Box<dyn Demuxer>,
     mut streams: Vec<Stream>,
 ) -> Result<Box<dyn Demuxer>> {
     let path = job.extra_input.as_ref().ok_or("缺少第二个输入")?;
@@ -76,7 +82,13 @@ pub(super) fn pair(
     }
     let (mut b, _) = input(reg, &Job::for_input(path))?;
     let split = streams.len();
+    // 两个文件的采样索引各自独立。应在重排轨道编号之前记录各自的 AAC 编辑终点。
+    let mut tails = streams
+        .iter()
+        .map(|s| a.sample_index().and_then(|idx| movie::tail(idx, s)))
+        .collect::<Vec<_>>();
     for mut stream in b.read_header()? {
+        tails.push(b.sample_index().and_then(|idx| movie::tail(idx, &stream)));
         stream.index = streams.len();
         streams.push(stream);
     }
@@ -131,6 +143,7 @@ pub(super) fn pair(
         packets: [None, None],
         ended: [false; 2],
         offsets: [0, split],
+        tails,
         streams,
         discard,
     }))

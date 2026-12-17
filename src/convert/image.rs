@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! FFmpeg 9.1.git 常用 8 位软件像素格式及图像操作。
+//! FFmpeg 9.1.git 像素格式目录、软件平面布局及图像操作。
 //! 描述表同时驱动尺寸检查、平面布局、色彩填充和缩放，避免各接口对奇数尺寸解释不同。
 use super::*;
 
-const PLANAR: u64 = 1 << 4;
+mod catalog;
+use catalog::FORMATS;
+const PAL: u64 = 1 << 1;
+const BITSTREAM: u64 = 1 << 2;
+const HW: u64 = 1 << 3;
 pub(super) const RGB: u64 = 1 << 5;
 const ALPHA: u64 = 1 << 7;
 
@@ -30,126 +34,66 @@ pub(super) struct Descriptor {
 // SAFETY: FORMAT 中的指针只有静态只读 C 字符串和空指针。
 unsafe impl Sync for Descriptor {}
 
-const fn c(plane: i32, step: i32, offset: i32) -> Component {
+const fn component([plane, step, offset, shift, depth]: [i32; 5]) -> Component {
     Component {
         plane,
         step,
         offset,
-        shift: 0,
-        depth: if step == 0 { 0 } else { 8 },
+        shift,
+        depth,
     }
 }
-const Z: Component = c(0, 0, 0);
-const fn packed(name: &CStr, n: i32, order: [i32; 4]) -> Descriptor {
+
+const fn entry(
+    name: *const c_char,
+    count: u8,
+    sx: u8,
+    sy: u8,
+    flags: u64,
+    c: [[i32; 5]; 4],
+    alias: *const c_char,
+) -> Descriptor {
     Descriptor {
-        name: name.as_ptr(),
-        count: n as u8,
-        sx: 0,
-        sy: 0,
-        flags: RGB | if n == 4 { ALPHA } else { 0 },
-        comp: [
-            c(0, n, order[0]),
-            c(0, n, order[1]),
-            c(0, n, order[2]),
-            if n == 4 { c(0, n, order[3]) } else { Z },
-        ],
-        alias: null(),
-    }
-}
-const fn yuv(name: &CStr, sx: u8, sy: u8, alpha: bool) -> Descriptor {
-    Descriptor {
-        name: name.as_ptr(),
-        count: if alpha { 4 } else { 3 },
+        name,
+        count,
         sx,
         sy,
-        flags: PLANAR | if alpha { ALPHA } else { 0 },
+        flags,
         comp: [
-            c(0, 1, 0),
-            c(1, 1, 0),
-            c(2, 1, 0),
-            if alpha { c(3, 1, 0) } else { Z },
+            component(c[0]),
+            component(c[1]),
+            component(c[2]),
+            component(c[3]),
         ],
-        alias: null(),
-    }
-}
-const fn nv(name: &CStr, uv: i32) -> Descriptor {
-    Descriptor {
-        name: name.as_ptr(),
-        count: 3,
-        sx: 1,
-        sy: 1,
-        flags: PLANAR,
-        comp: [c(0, 1, 0), c(1, 2, uv), c(1, 2, 1 - uv), Z],
-        alias: null(),
-    }
-}
-const fn gbr(name: &CStr, alpha: bool) -> Descriptor {
-    Descriptor {
-        name: name.as_ptr(),
-        count: if alpha { 4 } else { 3 },
-        sx: 0,
-        sy: 0,
-        flags: PLANAR | RGB | if alpha { ALPHA } else { 0 },
-        comp: [
-            c(2, 1, 0),
-            c(0, 1, 0),
-            c(1, 1, 0),
-            if alpha { c(3, 1, 0) } else { Z },
-        ],
-        alias: null(),
+        alias,
     }
 }
 
-static FORMATS: &[(i32, Descriptor)] = &[
-    (0, yuv(c"yuv420p", 1, 1, false)),
-    (2, packed(c"rgb24", 3, [0, 1, 2, 0])),
-    (3, packed(c"bgr24", 3, [2, 1, 0, 0])),
-    (4, yuv(c"yuv422p", 1, 0, false)),
-    (5, yuv(c"yuv444p", 0, 0, false)),
-    (6, yuv(c"yuv410p", 2, 2, false)),
-    (7, yuv(c"yuv411p", 2, 0, false)),
-    (
-        8,
-        Descriptor {
-            name: c"gray".as_ptr(),
-            count: 1,
-            sx: 0,
-            sy: 0,
-            flags: 0,
-            comp: [c(0, 1, 0), Z, Z, Z],
-            alias: c"gray8,y8".as_ptr(),
-        },
-    ),
-    (12, yuv(c"yuvj420p", 1, 1, false)),
-    (13, yuv(c"yuvj422p", 1, 0, false)),
-    (14, yuv(c"yuvj444p", 0, 0, false)),
-    (23, nv(c"nv12", 0)),
-    (24, nv(c"nv21", 1)),
-    (25, packed(c"argb", 4, [1, 2, 3, 0])),
-    (26, packed(c"rgba", 4, [0, 1, 2, 3])),
-    (27, packed(c"abgr", 4, [3, 2, 1, 0])),
-    (28, packed(c"bgra", 4, [2, 1, 0, 3])),
-    (31, yuv(c"yuv440p", 0, 1, false)),
-    (32, yuv(c"yuvj440p", 0, 1, false)),
-    (33, yuv(c"yuva420p", 1, 1, true)),
-    (71, gbr(c"gbrp", false)),
-    (111, gbr(c"gbrap", true)),
-];
+fn format_info(id: i32) -> Option<&'static Descriptor> {
+    FORMATS.get(id as usize)
+}
 
+/// 缩放、颜色填充和逐像素读写仍需显式支持。查询描述和复制平面不代表支持转换。
 pub(super) fn descriptor(id: i32) -> Option<&'static Descriptor> {
-    FORMATS
-        .iter()
-        .find_map(|(fmt, d)| (*fmt == id).then_some(d))
+    if matches!(id,0|2..=8|12..=14|23..=28|31..=33|71|111) {
+        format_info(id)
+    } else {
+        None
+    }
 }
 fn known(p: *const Descriptor) -> Option<&'static Descriptor> {
-    FORMATS.iter().find_map(|(_, d)| ptr::eq(d, p).then_some(d))
+    FORMATS.iter().find(|d| ptr::eq(*d, p))
 }
 pub(super) fn ceil(value: i32, shift: u8) -> i32 {
     (value >> shift) + i32::from(value & ((1 << shift) - 1) != 0)
 }
 impl Descriptor {
     pub fn planes(&self) -> usize {
-        self.comp.iter().map(|c| c.plane).max().unwrap_or(0) as usize + 1
+        self.comp[..self.count as usize]
+            .iter()
+            .map(|c| c.plane as usize + 1)
+            .max()
+            .unwrap_or(0)
     }
     fn steps(&self) -> ([i32; 4], [i32; 4]) {
         let mut steps = [0; 4];
@@ -171,22 +115,30 @@ impl Descriptor {
         }
     }
     pub fn lines(&self, w: i32, unit: i32) -> Option<[i32; 4]> {
-        if w < 0 {
+        if w < 0 || self.flags & HW != 0 {
             return None;
         }
-        let (mut steps, _) = self.steps();
+        let (mut steps, index) = self.steps();
         for (p, s) in steps.iter_mut().enumerate() {
-            let width = if matches!(p, 1 | 2) {
+            let width = if matches!(index[p], 1 | 2) {
                 ceil(w, self.sx)
             } else {
                 w
             };
-            *s = align(s.checked_mul(width)?, unit)?;
+            let n = s.checked_mul(width)?;
+            *s = align(
+                if self.flags & BITSTREAM != 0 {
+                    ceil(n, 3)
+                } else {
+                    n
+                },
+                unit,
+            )?;
         }
         Some(steps)
     }
     fn sizes(&self, h: i32, lines: [isize; 4]) -> Option<[usize; 4]> {
-        if h <= 0 {
+        if h <= 0 || self.flags & HW != 0 {
             return None;
         }
         let mut sizes = [0; 4];
@@ -195,15 +147,38 @@ impl Descriptor {
                 .ok()?
                 .checked_mul(self.height(h, p) as usize)?;
         }
+        if self.flags & PAL != 0 {
+            sizes[1] = 1024;
+        }
         Some(sizes)
     }
     fn bits(&self) -> i32 {
-        let count = self.count as i32;
-        if count < 3 {
-            8
-        } else {
-            (count - 2) * 8 + (16 >> (self.sx + self.sy))
+        let shift = self.sx + self.sy;
+        self.comp[..self.count as usize]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if matches!(i, 1 | 2) {
+                    c.depth
+                } else {
+                    c.depth << shift
+                }
+            })
+            .sum::<i32>()
+            >> shift
+    }
+    fn padded_bits(&self) -> i32 {
+        let shift = self.sx + self.sy;
+        let mut steps = [0; 4];
+        for (i, c) in self.comp[..self.count as usize].iter().enumerate() {
+            steps[c.plane as usize] = if matches!(i, 1 | 2) {
+                c.step
+            } else {
+                c.step << shift
+            };
         }
+        let unit = if self.flags & BITSTREAM != 0 { 1 } else { 8 };
+        (steps.iter().sum::<i32>() * unit) >> shift
     }
     fn name(&self) -> &CStr {
         // SAFETY: 名称来自上面的静态 C 字符串常量。
@@ -213,30 +188,44 @@ impl Descriptor {
 
 #[unsafe(no_mangle)]
 extern "C" fn av_pix_fmt_desc_get(fmt: i32) -> *const Descriptor {
-    descriptor(fmt).map_or(null(), ptr::from_ref)
+    format_info(fmt).map_or(null(), ptr::from_ref)
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_pix_fmt_desc_get_id(desc: *const Descriptor) -> i32 {
     FORMATS
         .iter()
-        .find(|(_, d)| ptr::eq(d, desc))
-        .map_or(-1, |(id, _)| *id)
+        .position(|d| ptr::eq(d, desc))
+        .map_or(-1, |id| id as i32)
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_pix_fmt_desc_next(prev: *const Descriptor) -> *const Descriptor {
     let i = if prev.is_null() {
         0
-    } else if let Some(i) = FORMATS.iter().position(|(_, d)| ptr::eq(d, prev)) {
+    } else if let Some(i) = FORMATS.iter().position(|d| ptr::eq(d, prev)) {
         i + 1
     } else {
         return null();
     };
-    FORMATS.get(i).map_or(null(), |(_, d)| ptr::from_ref(d))
+    FORMATS.get(i).map_or(null(), ptr::from_ref)
 }
-
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn av_get_pix_fmt_name(fmt: i32) -> *const c_char {
-    descriptor(fmt).map_or(null(), |d| d.name)
+    format_info(fmt).map_or(null(), |d| d.name)
+}
+fn named(name: &[u8]) -> Option<usize> {
+    FORMATS.iter().position(|d| {
+        if d.name().to_bytes() == name {
+            return true;
+        }
+        if d.alias.is_null() {
+            return false;
+        }
+        // SAFETY: 别名来自只读描述符表，并以零结尾。
+        unsafe { CStr::from_ptr(d.alias) }
+            .to_bytes()
+            .split(|&c| c == b',')
+            .any(|s| s.eq_ignore_ascii_case(name))
+    })
 }
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn av_get_pix_fmt(name: *const c_char) -> i32 {
@@ -244,42 +233,37 @@ pub(crate) unsafe extern "C" fn av_get_pix_fmt(name: *const c_char) -> i32 {
         return -1;
     }
     // SAFETY: 非空名称由调用方保证以零结尾。
-    let name = unsafe { CStr::from_ptr(name) };
-    match name.to_bytes() {
-        b"gray8" | b"y8" => 8,
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let little = cfg!(target_endian = "little");
+    let name = match name {
         b"rgb32" => {
-            if cfg!(target_endian = "little") {
-                28
+            if little {
+                &b"bgra"[..]
             } else {
-                25
+                &b"argb"[..]
             }
         }
         b"bgr32" => {
-            if cfg!(target_endian = "little") {
-                26
+            if little {
+                &b"rgba"[..]
             } else {
-                27
+                &b"abgr"[..]
             }
         }
-        b"rgb32_1" => {
-            if cfg!(target_endian = "little") {
-                27
-            } else {
-                26
+        _ => name,
+    };
+    named(name)
+        .or_else(|| {
+            if name.len() > 29 {
+                return None;
             }
-        }
-        b"bgr32_1" => {
-            if cfg!(target_endian = "little") {
-                25
-            } else {
-                28
-            }
-        }
-        _ => FORMATS
-            .iter()
-            .find(|(_, d)| d.name() == name)
-            .map_or(-1, |(id, _)| *id),
-    }
+            let mut buf = [0; 31];
+            let n = name.len();
+            buf[..n].copy_from_slice(name);
+            buf[n..n + 2].copy_from_slice(if little { b"le" } else { b"be" });
+            named(&buf[..n + 2])
+        })
+        .map_or(-1, |i| i as i32)
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_get_bits_per_pixel(d: *const Descriptor) -> i32 {
@@ -287,13 +271,13 @@ extern "C" fn av_get_bits_per_pixel(d: *const Descriptor) -> i32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_get_padded_bits_per_pixel(d: *const Descriptor) -> i32 {
-    av_get_bits_per_pixel(d)
+    known(d).map_or(0, Descriptor::padded_bits)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_get_pix_fmt_string(buf: *mut c_char, size: i32, fmt: i32) -> *mut c_char {
     let text = if fmt < 0 {
         "name nb_components nb_bits".to_owned()
-    } else if let Some(d) = descriptor(fmt) {
+    } else if let Some(d) = format_info(fmt) {
         format!(
             "{:<11} {:7} {:10}",
             d.name().to_string_lossy(),
@@ -312,12 +296,12 @@ unsafe extern "C" fn av_get_pix_fmt_string(buf: *mut c_char, size: i32, fmt: i32
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn av_pix_fmt_count_planes(fmt: i32) -> i32 {
-    descriptor(fmt).map_or(EINVAL, |d| d.planes() as i32)
+    format_info(fmt).map_or(EINVAL, |d| d.planes() as i32)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_pix_fmt_get_chroma_sub_sample(fmt: i32, sx: *mut i32, sy: *mut i32) -> i32 {
-    let Some(d) = descriptor(fmt) else {
-        return EINVAL;
+    let Some(d) = format_info(fmt) else {
+        return if cfg!(target_os = "macos") { -78 } else { -38 };
     };
     if sx.is_null() || sy.is_null() {
         return EINVAL;
@@ -353,7 +337,7 @@ unsafe extern "C" fn av_image_fill_max_pixsteps(
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn av_image_get_linesize(fmt: i32, w: i32, plane: i32) -> i32 {
-    descriptor(fmt)
+    format_info(fmt)
         .and_then(|d| d.lines(w, 1))
         .and_then(|lines| lines.get(plane as usize).copied())
         .unwrap_or(EINVAL)
@@ -364,7 +348,7 @@ pub(crate) unsafe extern "C" fn av_image_fill_linesizes(lines: *mut i32, fmt: i3
     if lines.is_null() {
         return EINVAL;
     }
-    let result = descriptor(fmt).and_then(|d| d.lines(w, 1));
+    let result = format_info(fmt).and_then(|d| d.lines(w, 1));
     // SAFETY: 头文件约定输出包含四个行距，失败时清零。
     unsafe {
         lines.cast::<[i32; 4]>().write(result.unwrap_or_default());
@@ -384,44 +368,81 @@ pub(crate) unsafe extern "C" fn av_image_fill_plane_sizes(
     }
     // SAFETY: 头文件约定行距与尺寸数组均含四个条目。
     unsafe {
-        let result = descriptor(fmt).and_then(|d| d.sizes(h, lines.cast::<[isize; 4]>().read()));
+        let result = format_info(fmt).and_then(|d| d.sizes(h, lines.cast::<[isize; 4]>().read()));
         sizes.cast::<[usize; 4]>().write(result.unwrap_or_default());
         if result.is_some() { 0 } else { EINVAL }
     }
 }
 
+/// 回调需要能按 AVClass 找到日志级别偏移和父上下文。
+#[repr(C)]
+struct ImageLog {
+    class: *const Class,
+    offset: i32,
+    parent: *mut c_void,
+}
+extern "C" fn image_name(_: *const c_void) -> *const c_char {
+    c"IMGUTILS".as_ptr()
+}
+static IMAGE_CLASS: Class = Class {
+    log: std::mem::offset_of!(ImageLog, offset) as i32,
+    parent: std::mem::offset_of!(ImageLog, parent) as i32,
+    ..class(c"IMGUTILS", 0, image_name)
+};
+
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn av_image_check_size2(
+pub(crate) unsafe extern "C" fn av_image_check_size2(
     w: u32,
     h: u32,
     max: i64,
     fmt: i32,
-    _log: i32,
-    _ctx: *mut c_void,
+    offset: i32,
+    parent: *mut c_void,
 ) -> i32 {
-    if w == 0
-        || h == 0
-        || w > i32::MAX as u32
-        || h > i32::MAX as u32
-        || i64::from(w) * i64::from(h) > max
-    {
-        return EINVAL;
-    }
+    let mut info = ImageLog {
+        class: &IMAGE_CLASS,
+        offset,
+        parent,
+    };
+    let ctx = ptr::from_mut(&mut info).cast();
     let step = av_image_get_linesize(fmt, w as i32, 0);
     let stride = if step <= 0 {
         8 * i64::from(w)
     } else {
         i64::from(step)
     } + 1024;
-    if stride >= i64::from(i32::MAX) || stride * (i64::from(h) + 128) >= i64::from(i32::MAX) {
-        EINVAL
-    } else {
-        0
+    if w == 0
+        || h == 0
+        || w > i32::MAX as u32
+        || h > i32::MAX as u32
+        || stride >= i64::from(i32::MAX)
+        || stride * (i64::from(h) + 128) >= i64::from(i32::MAX)
+    {
+        // SAFETY: 日志和调用方提供的可选父上下文在回调期间有效，格式对应两个无符号数。
+        unsafe {
+            crate::utility::log::av_log(ctx, 16, c"Picture size %ux%u is invalid\n".as_ptr(), w, h);
+        }
+        return EINVAL;
     }
+    if i64::from(w) * i64::from(h) > max {
+        // SAFETY: 同上，最后一个参数按有符号 64 位整数传递。
+        unsafe {
+            crate::utility::log::av_log(ctx, 16,
+                c"Picture size %ux%u exceeds specified max pixel count %lld, see the documentation if you wish to increase it\n".as_ptr(), w, h, max);
+        }
+        return EINVAL;
+    }
+    0
 }
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn av_image_check_size(w: u32, h: u32, log: i32, ctx: *mut c_void) -> i32 {
-    av_image_check_size2(w, h, i64::MAX, -1, log, ctx)
+pub(crate) unsafe extern "C" fn av_image_check_size(
+    w: u32,
+    h: u32,
+    log: i32,
+    ctx: *mut c_void,
+) -> i32 {
+    // SAFETY: 原样传递调用方保证有效的可选父上下文。
+    unsafe { av_image_check_size2(w, h, i64::MAX, -1, log, ctx) }
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_image_check_sar(w: u32, h: u32, r: crate::AVRational) -> i32 {
@@ -446,13 +467,14 @@ struct Layout {
 }
 impl Layout {
     fn new(fmt: i32, w: i32, h: i32, unit: i32) -> Option<Self> {
-        if av_image_check_size(w as u32, h as u32, 0, null_mut()) < 0 {
+        // SAFETY: 这里不使用父上下文。
+        if unsafe { av_image_check_size(w as u32, h as u32, 0, null_mut()) } < 0 {
             return None;
         }
-        Self::from_lines(fmt, h, descriptor(fmt)?.lines(w, unit)?)
+        Self::from_lines(fmt, h, format_info(fmt)?.lines(w, unit)?)
     }
     fn from_lines(fmt: i32, h: i32, lines: [i32; 4]) -> Option<Self> {
-        let sizes = descriptor(fmt)?.sizes(h, lines.map(|v| v as isize))?;
+        let sizes = format_info(fmt)?.sizes(h, lines.map(|v| v as isize))?;
         let total = sizes.iter().try_fold(0i32, |sum, &value| {
             sum.checked_add(i32::try_from(value).ok()?)
         })?;
@@ -552,6 +574,9 @@ pub(crate) unsafe extern "C" fn av_image_alloc(
     let Some(layout) = Layout::new(fmt, w, h, unit) else {
         return EINVAL;
     };
+    if format_info(fmt).is_some_and(|d| d.flags & PAL != 0) && unit < 4 {
+        return EINVAL;
+    }
     let buf = av_mallocz(layout.total as usize + unit as usize);
     if buf.is_null() {
         return ENOMEM;
@@ -611,7 +636,7 @@ unsafe fn copy<T: Copy + Into<i64>>(
     w: i32,
     h: i32,
 ) -> bool {
-    let Some(d) = descriptor(fmt) else {
+    let Some(d) = format_info(fmt) else {
         return false;
     };
     let Some(widths) = d.lines(w, 1) else {
@@ -640,6 +665,14 @@ unsafe fn copy<T: Copy + Into<i64>>(
                 width as isize,
                 d.height(h, p),
             );
+        }
+        if d.flags & PAL != 0 {
+            let palette = *src.add(1);
+            let out = *dst.add(1);
+            if palette.is_null() || out.is_null() {
+                return false;
+            }
+            ptr::copy(palette, out, 1024);
         }
     }
     true
@@ -878,7 +911,9 @@ unsafe extern "C" fn av_read_image_line2(
     pal: i32,
     size: i32,
 ) {
-    let Some(d) = known(desc) else { return };
+    let Some(d) = descriptor(av_pix_fmt_desc_get_id(desc)) else {
+        return;
+    };
     if dst.is_null()
         || data.is_null()
         || strides.is_null()
@@ -943,7 +978,9 @@ unsafe extern "C" fn av_write_image_line2(
     w: i32,
     size: i32,
 ) {
-    let Some(d) = known(desc) else { return };
+    let Some(d) = descriptor(av_pix_fmt_desc_get_id(desc)) else {
+        return;
+    };
     if src.is_null()
         || data.is_null()
         || strides.is_null()

@@ -133,6 +133,58 @@ pub(crate) unsafe extern "C" fn av_parser_close(p: *mut Context) {
 }
 
 impl Context {
+    // MP4 已经按访问单元分包。只读取首个图像切片的类型，避免为了更新解析器
+    // 的公开状态而复制整包或提前解码一帧。按上限检查 NAL 长度和数量。
+    pub(in crate::avformat) fn observe_mov(
+        &mut self,
+        p: &Parameters,
+        extra: &[u8],
+        packet: &rff_core::Packet,
+        pos: i64,
+    ) {
+        let Ok(len) = i32::try_from(packet.data.len()) else {
+            return;
+        };
+        self.flags |= COMPLETE;
+        self.timestamps(
+            len,
+            packet.pts.unwrap_or(NOPTS),
+            packet.dts.unwrap_or(NOPTS),
+            pos,
+        );
+        self.frame_offset = self.next_frame_offset;
+        self.cur_offset = self.cur_offset.saturating_add(i64::from(len));
+        self.next_frame_offset = self.cur_offset;
+        self.fetch_timestamp = 1;
+        self.key_frame = i32::from(packet.flags.keyframe);
+        self.width = p.width;
+        self.height = p.height;
+        self.coded_width = p.width.saturating_add(15) & !15;
+        self.coded_height = p.height.saturating_add(15) & !15;
+        self.format = p.format;
+        self.field_order = p.field_order;
+        self.pict_type = self.key_frame;
+        if p.codec_id != H264 || extra.first() != Some(&1) || extra.len() < 5 {
+            return;
+        }
+        let prefix = usize::from(extra[4] & 3) + 1;
+        let mut data: &[u8] = packet.data.as_ref();
+        for _ in 0..4096 {
+            let Some((bytes, rest)) = data.split_at_checked(prefix) else {
+                break;
+            };
+            let n = bytes.iter().fold(0usize, |a, &b| (a << 8) | usize::from(b));
+            let Some((nal, rest)) = rest.split_at_checked(n) else {
+                break;
+            };
+            if nal.len() >= 2 && matches!(nal[0] & 31, 1 | 2 | 5) && nal[1] & 128 != 0 {
+                self.pict_type = slice_type(nal[1]);
+                break;
+            }
+            data = rest;
+        }
+    }
+
     fn timestamps(&mut self, size: i32, pts: i64, dts: i64, pos: i64) {
         if self.flags & FETCHED == 0 {
             self.cur_offset = pos;
@@ -285,13 +337,7 @@ impl Context {
                     kind @ (1 | 2 | 5) if nal.get(1).is_some_and(|v| v & 128 != 0) => {
                         self.key_frame = i32::from(kind == 5 || distance.is_some());
                         recovery.slice(nal, distance);
-                        // first_mb_in_slice=0 占 1 位。随后 slice_type 是 0..9 的无符号指数哥伦布码。
-                        let code = nal[1] << 1;
-                        let zeros = code.leading_zeros();
-                        if zeros <= 3 {
-                            let id = (code >> (7 - 2 * zeros)) - 1;
-                            self.pict_type = [2, 3, 1, 6, 7][usize::from(id % 5)];
-                        }
+                        self.pict_type = slice_type(nal[1]);
                     }
                     _ => {}
                 }
@@ -366,6 +412,17 @@ fn aac_end(prev: &[u8], input: &[u8]) -> Result<Option<usize>, i32> {
         return Err(INVALID);
     }
     Ok((prev.len() + input.len() >= n).then_some(n))
+}
+
+// first_mb_in_slice=0 占一位，随后是 slice_type 的无符号指数哥伦布码。
+fn slice_type(byte: u8) -> i32 {
+    let code = byte << 1;
+    let zeros = code.leading_zeros();
+    if zeros > 3 {
+        return 0;
+    }
+    let id = (code >> (7 - 2 * zeros)) - 1;
+    [2, 3, 1, 6, 7][usize::from(id % 5)]
 }
 
 impl Pending {

@@ -12,11 +12,11 @@ struct Entry {
 pub(in crate::avformat) struct StreamState {
     entries: Vec<Entry>,
     parser: *mut Parser,
-    parse_type: i32,
+    parse_type: Option<i32>,
     dts: Option<i64>,
 }
 impl StreamState {
-    pub(super) fn flush(&mut self) {
+    pub(in crate::avformat) fn flush(&mut self) {
         // SAFETY: 解析器由本流创建且只在此处归还。
         unsafe { parser::av_parser_close(self.parser) }
         self.parser = null_mut();
@@ -28,7 +28,70 @@ impl Drop for StreamState {
         self.flush()
     }
 }
+
+#[cfg(test)]
+#[test]
+fn parser_lifetime_across_probe_flush_and_close() {
+    use crate::avutil::{av_max_alloc, isolated};
+    isolated(|| {
+        // SAFETY: 调用期间只有本测试持有输入上下文，flush 后不再解引用旧解析器。
+        unsafe {
+            for pass in 0..8 {
+                let mut ctx = null_mut();
+                assert_eq!(
+                    avformat_open_input(
+                        &mut ctx,
+                        c"tests/fixtures/av.mp4".as_ptr(),
+                        null(),
+                        null_mut()
+                    ),
+                    0
+                );
+                let video = *(*ctx).streams;
+                assert!(av_stream_get_parser(video).is_null());
+                if pass == 0 {
+                    av_max_alloc(1);
+                    assert!((*video).ensure_parser(27).is_none());
+                    av_max_alloc(i32::MAX as usize);
+                }
+                assert_eq!(avformat_find_stream_info(ctx, null_mut()), 0);
+                let before = av_stream_get_parser(video);
+                assert!(!before.is_null());
+                assert_eq!(avformat_find_stream_info(ctx, null_mut()), 0);
+                assert_eq!(before, av_stream_get_parser(video));
+                if pass % 2 == 0 {
+                    assert_eq!(avformat_flush(ctx), 0);
+                    assert!(av_stream_get_parser(video).is_null());
+                    let mut packet = Packet::blank();
+                    assert_eq!(av_read_frame(ctx, &mut packet), 0);
+                    assert!(!av_stream_get_parser(video).is_null());
+                    av_packet_unref(&mut packet);
+                }
+                avformat_close_input(&mut ctx);
+                assert!(ctx.is_null());
+            }
+        }
+    });
+}
 impl AvStream {
+    pub(in crate::avformat) fn ensure_parser(&mut self, id: i32) -> Option<&mut Parser> {
+        let state = self.state();
+        // 未指定时沿用解复用器的默认设置，显式 NONE 只停用后续解析，不释放已有对象。
+        if state.parse_type == Some(0) {
+            return None;
+        }
+        if state.parser.is_null() {
+            state.parser = parser::av_parser_init(id);
+        }
+        // SAFETY: 解析器由 StreamState 独占，刷新或流析构时释放。分配失败返回空。
+        unsafe { state.parser.as_mut() }
+    }
+    pub(in crate::avformat) fn next_audio_dts(&mut self, duration: i64) -> Option<i64> {
+        let state = self.aux.as_mut()?;
+        let current = state.dts.filter(|&ts| ts != NOPTS)?;
+        state.dts = current.checked_add(duration);
+        Some(current)
+    }
     fn entries(&self) -> &[Entry] {
         self.aux.as_ref().map_or(&[], |s| &s.entries)
     }
@@ -40,6 +103,7 @@ pub(in crate::avformat) fn load_index(
     s: &mut AvStream,
     index: &dyn rff_format::SampleIndex,
     budget: &mut usize,
+    has_padding: bool,
 ) {
     let id = s.index as usize;
     let count = index.sample_count(id);
@@ -67,7 +131,11 @@ pub(in crate::avformat) fn load_index(
         entries.push(Entry {
             pos: info.offset as i64,
             ts: info.dts,
-            bits: (info.size << 2) | u32::from(info.sync),
+            bits: (info.size << 2)
+                | u32::from(info.sync)
+                | (u32::from(
+                    has_padding && info.pts.saturating_add(info.duration) <= s.start_time,
+                ) << 1),
             distance,
         });
         distance += 1;
@@ -169,18 +237,9 @@ unsafe extern "C" fn av_stream_get_parser(stream: *const AvStream) -> *mut Parse
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avpriv_stream_set_need_parsing(stream: *mut AvStream, kind: i32) {
-    // SAFETY: 解析器及编码参数标识来自该流，不持有外部缓冲区。
-    unsafe {
-        let Some(s) = stream.as_mut() else { return };
-        let id = s.codecpar.as_ref().map_or(0, |p| p.codec_id);
-        let state = s.state();
-        if state.parse_type != kind {
-            state.flush()
-        }
-        state.parse_type = kind;
-        if kind != 0 && state.parser.is_null() {
-            state.parser = parser::av_parser_init(id)
-        }
+    // SAFETY: 仅更新独占流的解析策略。需要时由探测或读包路径创建解析器。
+    if let Some(s) = unsafe { stream.as_mut() } {
+        s.state().parse_type = Some(kind);
     }
 }
 #[unsafe(no_mangle)]
@@ -190,15 +249,14 @@ unsafe extern "C" fn avpriv_set_pts_info(stream: *mut AvStream, bits: i32, num: 
     }
     // SAFETY: 修改独占流的时间基。
     if let Some(s) = unsafe { stream.as_mut() } {
-        let gcd = crate::av_gcd(num.into(), den.into()) as u32;
-        let (mut a, mut b) = (num / gcd, den / gcd);
-        if a > i32::MAX as u32 || b > i32::MAX as u32 {
-            a = a.div_ceil(2);
-            b = b.div_ceil(2)
+        // 分子或分母超出有符号 32 位范围时，按有界连分数选择最接近的时间基。
+        let (q, _) = crate::utility::reduce(num.into(), den.into(), i32::MAX.into());
+        if q.num <= 0 || q.den <= 0 {
+            return;
         }
         s.time_base = Ratio {
-            num: a.min(i32::MAX as u32) as i32,
-            den: b.min(i32::MAX as u32) as i32,
+            num: q.num,
+            den: q.den,
         };
         s.pts_wrap_bits = bits;
     }

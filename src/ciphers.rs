@@ -131,11 +131,17 @@ impl Key {
         &self.data[..(self.len as usize).min(32)]
     }
 }
+// 固定基准的 64 位公开大小也用于调用方自行分配、复制和清零。
+// 密钥仅占前缀，分配函数仍须提供完整的可写空间。
 macro_rules! opaque {
-    ($size:ident,$alloc:ident,$crypt:ident,$a:ty,$b:ty,$c:ty) => {
-        allocator!($alloc, Key);
+    ($size:ident,$bytes:literal,$alloc:ident,$crypt:ident,$a:ty,$b:ty,$c:ty) => {
+        const _: () = assert!(size_of::<Key>() <= $bytes);
         #[unsafe(no_mangle)]
-        static $size: i32 = size_of::<Key>() as i32;
+        extern "C" fn $alloc() -> *mut Key {
+            av_mallocz($bytes).cast()
+        }
+        #[unsafe(no_mangle)]
+        static $size: i32 = $bytes;
         #[unsafe(no_mangle)]
         unsafe extern "C" fn $crypt(
             p: *const Key,
@@ -162,6 +168,7 @@ macro_rules! opaque {
 }
 opaque!(
     av_aes_size,
+    288,
     av_aes_alloc,
     av_aes_crypt,
     aes::Aes128,
@@ -170,6 +177,7 @@ opaque!(
 );
 opaque!(
     av_camellia_size,
+    280,
     av_camellia_alloc,
     av_camellia_crypt,
     camellia::Camellia128,
@@ -178,6 +186,7 @@ opaque!(
 );
 opaque!(
     av_twofish_size,
+    4276,
     av_twofish_alloc,
     av_twofish_crypt,
     twofish::Twofish,
@@ -186,6 +195,7 @@ opaque!(
 );
 opaque!(
     av_cast5_size,
+    140,
     av_cast5_alloc,
     av_cast5_crypt2,
     cast5::Cast5,

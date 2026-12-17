@@ -650,7 +650,6 @@ dependencies = [
  "rff-format-webvtt",
  "rff-format-y4m",
  "rff-io",
- "rff-resample",
  "ripemd",
  "rustfft",
  "rustix",
@@ -1832,12 +1831,6 @@ dependencies = [
  "rustls-native-certs",
  "rustls-rustcrypto",
 ]
-
-[[package]]
-name = "rff-resample"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6214a78cfd197769355494f47c12cb33ab0bec5751def3e2117e44c119a3b8a"
 
 [[package]]
 name = "rff-subtitle"

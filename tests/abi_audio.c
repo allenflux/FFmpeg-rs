@@ -6,6 +6,7 @@
 #include <string.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/intreadwrite.h>
 
 _Static_assert(offsetof(AVCodecContext, sample_fmt) == 348 &&
                offsetof(AVCodecContext, ch_layout) == 352 &&
@@ -47,7 +48,7 @@ static void roundtrip(enum AVCodecID id, enum AVSampleFormat format)
     src->nb_samples = 1024;
     assert(av_channel_layout_copy(&src->ch_layout, &out->ch_layout) == 0);
     assert(av_frame_get_buffer(src, 0) == 0);
-    int frames = 0;
+    int frames = 0, samples = 0;
     double energy = 0;
     int64_t end = -out->initial_padding;
     for (int i = 0; i <= 4; ++i) {
@@ -73,14 +74,33 @@ static void roundtrip(enum AVCodecID id, enum AVSampleFormat format)
         while ((status = avcodec_receive_packet(out, pkt)) == 0) {
             assert(pkt->size > 0 && pkt->pts == end && pkt->duration > 0);
             end = pkt->pts + pkt->duration;
+            size_t size = 0;
+            const uint8_t *side = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &size);
+            int priming = id == AV_CODEC_ID_AAC && pkt->pts < 0;
+            int trailing = id == AV_CODEC_ID_AAC && pkt->duration < 1024;
+            if (priming || trailing) {
+                assert(side && size == 10);
+                assert(AV_RL32(side) == (priming ? 1024u : 0u));
+                assert(AV_RL32(side + 4) == (trailing ? 897u : 0u));
+            } else {
+                assert(!side);
+            }
+            assert(pkt->time_base.num == 0 && pkt->time_base.den == 1);
             assert(avcodec_send_packet(in, pkt) == 0);
             int64_t pts = pkt->pts;
             av_packet_unref(pkt);
+            /* AAC 预卷包只建立重叠窗口。末包按编码器的附加数据裁去补零样本。 */
+            if (priming) {
+                assert(avcodec_receive_frame(in, dst) == AVERROR(EAGAIN));
+                continue;
+            }
             assert(avcodec_receive_frame(in, dst) == 0);
             assert(dst->sample_rate == 48000 && dst->nb_samples > 0 && dst->pts == pts);
             assert(dst->ch_layout.nb_channels == 2 && dst->format == format);
+            assert(dst->nb_samples == (frames == 3 ? 127 : 1024));
+            samples += dst->nb_samples;
             if (format == AV_SAMPLE_FMT_FLTP) {
-                assert(dst->data[0] && dst->data[1] && dst->nb_samples == 1024);
+                assert(dst->data[0] && dst->data[1]);
                 for (int j = 0; j < dst->nb_samples; ++j) {
                     float x = ((float *)dst->data[0])[j];
                     energy += x * x;
@@ -95,8 +115,8 @@ static void roundtrip(enum AVCodecID id, enum AVSampleFormat format)
         assert(status == (i == 4 ? AVERROR_EOF : AVERROR(EAGAIN)));
     }
     assert(end == 3199);
-    assert((id == AV_CODEC_ID_AAC && frames == 5 && energy > 5.0) ||
-           (id == AV_CODEC_ID_PCM_S16LE && frames == 4));
+    assert(frames == 4 && samples == 3199);
+    if (id == AV_CODEC_ID_AAC) assert(energy > 5.0);
     assert(avcodec_send_packet(in, NULL) == 0);
     assert(avcodec_receive_frame(in, dst) == AVERROR_EOF);
     avcodec_flush_buffers(in);
@@ -152,6 +172,7 @@ static void decode_file(const char *file)
 
 int main(int argc, char **argv)
 {
+    av_log_set_level(AV_LOG_ERROR);
     roundtrip(AV_CODEC_ID_PCM_S16LE, AV_SAMPLE_FMT_S16);
     roundtrip(AV_CODEC_ID_AAC, AV_SAMPLE_FMT_FLTP);
     for (int i = 1; i < argc; ++i)

@@ -26,6 +26,8 @@ pub(crate) struct Job {
     pub fps: Option<(i32, i32)>,
     pub start: f64,
     pub input_seek: bool,
+    // 显式输出侧 -ss 0 也要排除负 DTS 的预卷包，与未指定 -ss 不同。
+    pub output_seek: bool,
     pub end: Option<f64>,
     pub overwrite: bool,
     pub faststart: bool,
@@ -173,6 +175,7 @@ impl Job {
                 "-f" => job.output_fmt = Some(value()?.into()),
                 "-ss" => {
                     job.input_seek = job.input.as_os_str().is_empty();
+                    job.output_seek = !job.input_seek;
                     job.start = seconds(value()?)?;
                 }
                 "-t" => duration = Some(seconds(value()?)?),

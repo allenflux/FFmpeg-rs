@@ -1,4 +1,4 @@
-/* 使用原 9.1.git 头文件，仅链接本项目的 Rust 库。测试输入完全在内存中生成。 */
+/* 原 9.1.git 与 Rust 库共用的 C 客户端。测试输入完全在内存中生成。 */
 #include <assert.h>
 #include <errno.h>
 #include <stddef.h>
@@ -8,6 +8,7 @@
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavutil/mem.h>
+#include <libavutil/log.h>
 #include <libavutil/opt.h>
 
 _Static_assert(offsetof(AVFilterContext, graph) == 80 &&
@@ -84,23 +85,37 @@ static void verify_split(void)
     assert(av_buffersink_get_sample_aspect_ratio(sink).num == 1);
     AVFrame *in = sample(), *out = av_frame_alloc(), *peek = av_frame_alloc();
     assert(out && peek);
+    assert(av_buffersink_get_frame_flags(sink, out, AV_BUFFERSINK_FLAG_NO_REQUEST) == AVERROR(EAGAIN));
+    assert(av_buffersrc_get_nb_failed_requests(src) == 0);
     assert(av_buffersink_get_frame(sink, out) == AVERROR(EAGAIN));
-    assert(av_buffersrc_get_nb_failed_requests(src) == 1);
+    /* 两条分支分别从 split 和 hflip 请求输入。 */
+    assert(av_buffersrc_get_nb_failed_requests(src) == 2);
+    printf("split empty=%u\n", av_buffersrc_get_nb_failed_requests(src));
     assert(!av_buffersrc_write_frame(src, in) && in->buf[0]);
     assert(av_buffersrc_get_nb_failed_requests(src) == 0);
-    assert(av_buffersrc_add_frame(src, in) == AVERROR(EAGAIN) && in->buf[0]);
+    /* 连线容量不足时，KEEP_REF 与移动帧引用的所有权行为不同。 */
+    assert(av_buffersrc_write_frame(src, in) == AVERROR(ENOMEM) && in->buf[0]);
+    AVFrame *extra = sample();
+    assert(av_buffersrc_add_frame(src, extra) == AVERROR(ENOMEM) && !extra->buf[0]);
+    av_frame_free(&extra);
+    assert(!avfilter_graph_set_max_buffered_frames(g, AVMEDIA_TYPE_VIDEO, 4));
+    assert(!avfilter_graph_set_max_buffered_frames(g, AVMEDIA_TYPE_AUDIO, 1));
+    assert(avfilter_graph_set_max_buffered_frames(g, AVMEDIA_TYPE_NB, 0) == AVERROR(EINVAL));
+    assert(av_buffersink_get_frame_flags(sink, out, AV_BUFFERSINK_FLAG_NO_REQUEST) == AVERROR(EAGAIN));
+    assert(!av_buffersink_get_frame_flags(sink, NULL, AV_BUFFERSINK_FLAG_PEEK));
     assert(!av_buffersink_get_frame_flags(sink, peek, AV_BUFFERSINK_FLAG_PEEK));
     assert(!av_buffersink_get_frame(sink, out));
     assert(out->data[0] == peek->data[0]);
     av_frame_free(&peek);
-    assert(out->pts == 42 && out->duration == 1 && out->width == 16 && out->height == 4);
+    assert(out->pts == 42 && out->duration == 0 && out->width == 16 && out->height == 4);
     for (int y = 0; y < 4; ++y)
         for (int x = 0; x < 16; ++x)
             assert(out->data[0][y * out->linesize[0] + x] == y * 8 + (x < 8 ? x : 15 - x));
     av_frame_unref(out);
     assert(!av_buffersrc_add_frame(src, in) && !in->buf[0]);
     assert(!av_buffersrc_close(src, 43, 0));
-    assert(av_buffersrc_get_status(src) == AVERROR_EOF);
+    assert(av_buffersrc_get_status(src) == AVERROR(EOF));
+    printf("source status=%d\n", av_buffersrc_get_status(src));
     assert(!av_buffersink_get_frame(sink, out));
     av_frame_unref(out);
     assert(av_buffersink_get_frame(sink, out) == AVERROR_EOF);
@@ -196,8 +211,15 @@ static void verify_timestamps_and_links(void)
     AVFilterContext *src = create(g, "buffer", "entry", "video_size=8x4:pix_fmt=0:time_base=1/25");
     AVFilterContext *sink = create(g, "buffersink", "exit", NULL);
     AVFilterInOut *inputs = port(sink, "out"), *outputs = port(src, "in");
-    assert(avfilter_graph_parse_ptr(g, "null,unknown", &inputs, &outputs, NULL) < 0);
-    assert(inputs && outputs && g->nb_filters == 2);
+    assert(avfilter_graph_parse_ptr(g, "null,unknown", &inputs, &outputs, NULL) == AVERROR_FILTER_NOT_FOUND);
+    /* 解析失败后图已清空，链表归用户，链表里的旧上下文不得再次使用。 */
+    assert(inputs && outputs && !g->filters && !g->nb_filters);
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    src = create(g, "buffer", "entry", "video_size=8x4:pix_fmt=0:time_base=1/25");
+    sink = create(g, "buffersink", "exit", NULL);
+    inputs = port(sink, "out");
+    outputs = port(src, "in");
     assert(!avfilter_graph_parse_ptr(g, "select='not(mod(n,2))',setpts=PTS-STARTPTS",
                                      &inputs, &outputs, NULL));
     AVFilterContext *fade = create(g, "fade", "fade", "in:0:2");
@@ -224,6 +246,8 @@ static void verify_timestamps_and_links(void)
 
 int main(void)
 {
+    /* 失败场景下日志含运行期指针。只回放公开返回值和分支状态。 */
+    av_log_set_level(AV_LOG_QUIET);
     assert(avfilter_version() == LIBAVFILTER_VERSION_INT);
     assert(!avfilter_get_by_name("does_not_exist"));
     const AVFilter *f = avfilter_get_by_name("hflip");

@@ -8,6 +8,7 @@ pub(crate) mod decoder;
 mod directory;
 mod extension;
 mod helpers;
+mod mov;
 mod output;
 mod queues;
 mod seek;
@@ -57,9 +58,31 @@ pub(crate) struct BufferRef {
 struct Buffer {
     refs: AtomicUsize,
     data: *mut u8,
+    capacity: usize,
     opaque: *mut c_void,
     release: Option<unsafe extern "C" fn(*mut c_void, *mut u8)>,
     readonly: bool,
+}
+
+impl BufferRef {
+    // 引用可以只覆盖原分配的一部分。先核对引用自身，再检查调用方指定的子区间。
+    unsafe fn covers(&self, address: usize, bytes: usize) -> bool {
+        // SAFETY: 调用方正在持有有效引用，私有计数头在本次检查期间存活。
+        let Some(b) = (unsafe { self.buffer.as_ref() }) else {
+            return false;
+        };
+        (bytes == 0 || (!b.data.is_null() && !self.data.is_null()))
+            && self
+                .data
+                .addr()
+                .checked_sub(b.data.addr())
+                .and_then(|n| n.checked_add(self.size))
+                .is_some_and(|n| n <= b.capacity)
+            && address
+                .checked_sub(self.data.addr())
+                .and_then(|n| n.checked_add(bytes))
+                .is_some_and(|n| n <= self.size)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -85,6 +108,7 @@ pub(crate) unsafe extern "C" fn av_buffer_create(
         if !out.is_null() {
             let b = &mut *(*out).buffer;
             b.data = data;
+            b.capacity = size;
             b.opaque = opaque;
             b.release = Some(free.unwrap_or(av_buffer_default_free));
             b.readonly = flags & 1 != 0;
@@ -119,6 +143,7 @@ pub(crate) extern "C" fn av_buffer_allocz(size: usize) -> *mut BufferRef {
             buffer.write(Buffer {
                 refs: AtomicUsize::new(1),
                 data: buffer.add(1).cast(),
+                capacity: size,
                 opaque: null_mut(),
                 release: None,
                 readonly: false,
@@ -147,7 +172,16 @@ pub(crate) unsafe extern "C" fn av_buffer_ref(src: *const BufferRef) -> *mut Buf
         };
         let out = av_mallocz(size_of::<BufferRef>()).cast::<BufferRef>();
         if !out.is_null() {
-            (*src.buffer).refs.fetch_add(1, Ordering::Relaxed);
+            if (*src.buffer)
+                .refs
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < i32::MAX as usize).then_some(n + 1)
+                })
+                .is_err()
+            {
+                av_free(out.cast());
+                return null_mut();
+            }
             ptr::copy_nonoverlapping(src, out, 1);
         }
         out
@@ -257,8 +291,9 @@ unsafe extern "C" fn av_packet_unref(p: *mut Packet) {
     unsafe {
         if let Some(p) = p.as_mut() {
             decoder::packet::av_packet_free_side_data(p);
-            av_buffer_unref(&mut p.buf);
+            // 释放回调可以观察顺序，9.1 先释放用户属性，再归还主数据。
             av_buffer_unref(&mut p.opaque_ref);
+            av_buffer_unref(&mut p.buf);
             *p = Packet::blank();
         }
     }
@@ -294,6 +329,15 @@ unsafe extern "C" fn av_packet_ref(dst: *mut Packet, src: *const Packet) -> i32 
         dst.write(Packet::blank());
         let src = &*src;
         if src.size < 0 || (src.size != 0 && src.data.is_null()) {
+            return EINVAL;
+        }
+        if src.size > 0
+            && (src
+                .buf
+                .as_ref()
+                .is_some_and(|b| !b.covers(src.data.addr(), src.size as usize))
+                || (src.buf.is_null() && crate::gpu::is_surface(src.data)))
+        {
             return EINVAL;
         }
         let mut next = Packet::blank();
@@ -440,7 +484,11 @@ struct Context {
     programs: *mut *mut extension::Program,
     codecs: [u8; 16],
     metadata: *mut crate::dict::Dict,
-    reserved: [u8; 224],
+    reserved_a: [u8; 76],
+    event_flags: i32,
+    reserved_b: [u8; 44],
+    probe_score: i32,
+    reserved_c: [u8; 96],
     control: Option<unsafe extern "C" fn(*mut Context, i32, *mut c_void, usize) -> i32>,
     reserved_end: [u8; 52],
     seek_flags: i32,
@@ -455,6 +503,8 @@ const _: () = {
     assert!(size_of::<BufferRef>() == 24 && size_of::<Packet>() == 104);
     assert!(size_of::<Parameters>() == 184 && std::mem::offset_of!(AvStream, aux) == 216);
     assert!(size_of::<InputFormat>() == 56);
+    assert!(std::mem::offset_of!(Context, event_flags) == 276);
+    assert!(std::mem::offset_of!(Context, probe_score) == 324);
     assert!(std::mem::offset_of!(Context, seek_flags) == 484);
     assert!(std::mem::offset_of!(Context, input) == 488);
 };
@@ -463,11 +513,14 @@ struct Track {
     stream: AvStream,
     params: Parameters,
     extra: Vec<u8>,
+    next_sample: u64,
+    seek_skip: i32,
 }
 
 struct Input {
     demux: Box<dyn Demuxer>,
     cursor: Option<crate::index::Cursor>,
+    buffered: std::collections::VecDeque<rff_core::Packet>,
     budget: Arc<AtomicUsize>,
     tracks: Vec<Track>,
     pointers: Vec<*mut AvStream>,
@@ -658,7 +711,15 @@ fn track(mut s: Stream) -> Result<Track, i32> {
         | (i32::from(d.visual_impaired) << 8)
         | (i32::from(d.commentary) << 3)
         | (i32::from(d.original) << 2);
+    let extra = &s.extradata[..p.extradata_size as usize];
+    decoder::stream_info(&mut p, extra);
+    if p.codec_type == 1 {
+        st.avg_frame_rate = Ratio { num: 0, den: 0 };
+        st.r_frame_rate = st.avg_frame_rate;
+    }
     Ok(Track {
+        next_sample: 0,
+        seek_skip: 0,
         stream: st,
         params: p,
         extra: s.extradata,
@@ -749,11 +810,13 @@ struct IndexCount {
     edits: u64,
     pcm: bool,
     uniform: bool,
+    description: mov::Description,
 }
 
 struct Mp4Budget {
     remaining: u64,
     boxes: u64,
+    tracks: Vec<mov::Description>,
 }
 
 impl Mp4Budget {
@@ -808,6 +871,12 @@ impl Mp4Budget {
                 b"trak" => {
                     let mut track = IndexCount::default();
                     self.scan(r, data, pos, depth + 1, &mut track)?;
+                    if depth == 1 && self.tracks.len() < 1000 {
+                        self.tracks
+                            .try_reserve(1)
+                            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                        self.tracks.push(track.description);
+                    }
                     // 等长 PCM 按块生成一个包，其余流按样本生成。每项为原始表、编辑表、
                     // 排序、时间戳和分配器扩容预留 256 字节，属于估计值。
                     let n = if track.pcm && track.uniform {
@@ -820,9 +889,21 @@ impl Mp4Budget {
                 b"moov" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"moof" | b"traf" => {
                     self.scan(r, data, pos, depth + 1, count)?
                 }
+                b"mdhd" | b"hdlr" if depth == 3 => {
+                    let mut fields = [0; 1024];
+                    let n = (pos - data).min(fields.len() as u64) as usize;
+                    r.read_exact(&mut fields[..n])?;
+                    count.description.media(tag, &fields[..n]);
+                }
+                b"tkhd" => {
+                    let mut fields = [0; 24];
+                    let n = (pos - data).min(24) as usize;
+                    r.read_exact(&mut fields[..n])?;
+                    count.description.header(&fields[..n]);
+                }
                 b"stsd" | b"stsz" | b"stco" | b"co64" | b"elst" | b"trun" => {
-                    let mut fields = [0; 16];
-                    let n = (pos - data).min(16) as usize;
+                    let mut fields = [0; 92];
+                    let n = (pos - data).min(if tag == b"stsd" { 92 } else { 16 }) as usize;
                     r.read_exact(&mut fields[..n])?;
                     let value = |i| {
                         u64::from(u32::from_be_bytes([
@@ -834,8 +915,9 @@ impl Mp4Budget {
                     };
                     match tag {
                         b"stsd" => {
+                            count.description.sample(&fields[..n]);
                             count.pcm = matches!(
-                                &fields[12..],
+                                &fields[12..16],
                                 b"sowt"
                                     | b"twos"
                                     | b"lpcm"
@@ -870,17 +952,18 @@ impl Mp4Budget {
 
 /// 预留一半预算给解码、滤镜和编码。此估算不能替代进程级内存上限。
 pub(crate) fn check_mp4_budget(file: &mut File) -> io::Result<()> {
-    check_index(file, file.metadata()?.len())
+    check_index(file, file.metadata()?.len()).map(|_| ())
 }
-fn check_index(file: &mut (impl Read + Seek), len: u64) -> io::Result<()> {
+fn check_index(file: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<mov::Description>> {
     let remaining = (crate::limits::memory_bytes() / 2) as u64;
     let mut budget = Mp4Budget {
         remaining,
+        tracks: Vec::new(),
         boxes: (remaining / 512).min(1_000_000),
     };
     let result = budget.scan(file, 0, len, 0, &mut IndexCount::default());
     file.rewind()?;
-    result
+    result.map(|_| budget.tracks)
 }
 
 impl Context {
@@ -914,16 +997,28 @@ impl Context {
         file.read_exact(&mut header[..n]).map_err(io_error)?;
         file.rewind().map_err(io_error)?;
         let reg = crate::media::formats();
+        let magic = reg.probe(&header[..n]);
         let fmt = match forced {
             Some(name) => reg.by_name(name),
-            None => reg
-                .probe(&header[..n])
-                .or_else(|| reg.by_extension(path.extension()?.to_str()?)),
+            None => magic.or_else(|| reg.by_extension(path.extension()?.to_str()?)),
         }
         .ok_or(INVALID)?;
-        if matches!(fmt.name, "mp4" | "mov") {
-            check_index(&mut file, len).map_err(io_error)?;
-        }
+        self.probe_score = if forced.is_some() {
+            0
+        } else if magic.is_none() {
+            1
+        } else {
+            match fmt.name {
+                "mp3" => 51,
+                "mpegts" => 50,
+                _ => 100,
+            }
+        };
+        let mov_tracks = if matches!(fmt.name, "mp4" | "mov") {
+            check_index(&mut file, len).map_err(io_error)?
+        } else {
+            Vec::new()
+        };
         let limit = crate::limits::memory_bytes() / 8;
         let budget = Arc::new(AtomicUsize::new(limit));
         let source = LimitedFile {
@@ -987,7 +1082,10 @@ impl Context {
             {
                 s.duration = Some(d);
             }
-            let t = track(s)?;
+            let mut t = track(s)?;
+            if let Some(index) = demux.sample_index() {
+                t.mov_info(index, mov_tracks.get(i));
+            }
             let tb = t.stream.time_base;
             if let Some(us) = rescale(
                 t.stream.duration,
@@ -1002,7 +1100,12 @@ impl Context {
         let mut index_budget = (crate::limits::memory_bytes() / 64).min(16 << 20);
         for t in &mut tracks {
             if let Some(idx) = demux.sample_index() {
-                extension::load_index(&mut t.stream, idx, &mut index_budget)
+                extension::load_index(
+                    &mut t.stream,
+                    idx,
+                    &mut index_budget,
+                    t.params.initial_padding > 0,
+                )
             }
             if !t.extra.is_empty() {
                 t.params.extradata = t.extra.as_mut_ptr();
@@ -1020,6 +1123,7 @@ impl Context {
         let input = self.input.insert(Input {
             demux,
             cursor: None,
+            buffered: std::collections::VecDeque::new(),
             budget,
             tracks,
             pointers,
@@ -1032,6 +1136,10 @@ impl Context {
         input.format.codec_tag = extension::codec_tags(fmt.name);
         input.format.long_name = input.long_name.as_ptr();
         self.iformat = &input.format;
+        mov::metadata(&mut self.metadata, input, &header[..n], &mov_tracks)?;
+        if !self.metadata.is_null() {
+            self.event_flags |= 1;
+        }
         // SAFETY: 公开 URL 的所有权属于上下文，允许调用方通过 av_freep 和 av_strdup 替换。
         unsafe {
             let owned = crate::avutil::av_strdup(url.as_ptr());
@@ -1044,10 +1152,24 @@ impl Context {
         self.nb_streams = input.pointers.len() as u32;
         self.streams = input.pointers.as_mut_ptr();
         self.duration = duration;
-        self.bit_rate = i64::try_from(len)
-            .ok()
-            .and_then(|n| rescale(n, 8_000_000, duration.into()))
-            .unwrap_or(0);
+        self.start_time = input
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let tb = t.stream.time_base;
+                rescale(
+                    t.stream.start_time,
+                    1_000_000 * i128::from(tb.num),
+                    tb.den.into(),
+                )
+            })
+            .min()
+            .unwrap_or(NOPTS);
+        self.bit_rate = if duration > 0 {
+            i64::try_from(i128::from(len) * 8_000_000 / i128::from(duration)).unwrap_or(0)
+        } else {
+            0
+        };
         Ok(())
     }
 }
@@ -1143,11 +1265,22 @@ unsafe extern "C" fn avformat_open_input(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avformat_find_stream_info(p: *mut Context, _options: *mut *mut c_void) -> i32 {
-    // SAFETY: 上下文由调用方保持有效，轨道描述已在打开时获得，不消耗后续数据包。
-    if unsafe { p.as_ref() }.is_some_and(|c| c.input.is_some()) {
-        0
-    } else {
-        EINVAL
+    // SAFETY: 调用期间上层独占输入上下文，探测拿到的原始包归输入队列所有。
+    let Some(c) = (unsafe { p.as_mut() }) else {
+        return EINVAL;
+    };
+    let Some(input) = c.input.as_mut() else {
+        return EINVAL;
+    };
+    if c.flags & 0x40 != 0 || !input.buffered.is_empty() {
+        return 0;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        input.probe_streams(c.flags & 0x20 == 0)
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(code)) => code,
+        Err(_) => INVALID,
     }
 }
 
@@ -1200,7 +1333,7 @@ unsafe extern "C" fn av_find_best_stream(
 }
 
 impl Input {
-    fn next(&mut self, pkt: &mut Packet) -> Result<(), i32> {
+    fn read_raw(&mut self, parse: bool) -> Result<rff_core::Packet, i32> {
         let limit = crate::limits::memory_bytes() / 4;
         self.budget.store(limit, Ordering::Relaxed);
         let packet = match &mut self.cursor {
@@ -1208,10 +1341,83 @@ impl Input {
             None => self.demux.read_packet(),
         }
         .map_err(media_error)?;
-        let t = self.tracks.get(packet.stream_index).ok_or(INVALID)?;
+        let t = self.tracks.get_mut(packet.stream_index).ok_or(INVALID)?;
         if packet.data.len() > limit {
             return Err(ENOMEM);
         }
+        if parse
+            && matches!(t.params.codec_id, 27 | 172)
+            && let Some(index) = self.demux.sample_index()
+            && let Some(parser) = t.stream.ensure_parser(t.params.codec_id)
+        {
+            // 探测队列里尚未交给调用方的包同样已经被解析，索引序号要算上它们。
+            let ahead = self
+                .buffered
+                .iter()
+                .filter(|q| q.stream_index == packet.stream_index)
+                .count() as u64;
+            let pos = index
+                .sample_info(packet.stream_index, t.next_sample.saturating_add(ahead))
+                .and_then(|row| i64::try_from(row.offset).ok())
+                .unwrap_or(-1);
+            parser.observe_mov(&t.params, &t.extra, &packet, pos);
+        }
+        t.stream.event_flags |= 2;
+        Ok(packet)
+    }
+
+    fn probe_streams(&mut self, parse: bool) -> Result<(), i32> {
+        // 已有索引的输入仅需为各音视频轨找首包。探测预算和包数双重限制，避免缺轨拖住服务。
+        if self.demux.sample_index().is_none() {
+            return Ok(());
+        }
+        if parse {
+            for t in &mut self.tracks {
+                if matches!(t.params.codec_id, 27 | 172 | 86018) {
+                    t.stream.ensure_parser(t.params.codec_id);
+                }
+            }
+        }
+        let mut waiting: Vec<bool> = self
+            .tracks
+            .iter()
+            .map(|t| matches!(t.params.codec_type, 0 | 1) && t.stream.discard < 48)
+            .collect();
+        let mut budget = (crate::limits::memory_bytes() / 32).min(5_000_000);
+        while budget > 0 && self.buffered.len() < 64 && waiting.contains(&true) {
+            self.buffered.try_reserve(1).map_err(|_| ENOMEM)?;
+            let packet = match self.read_raw(parse) {
+                Ok(p) => p,
+                Err(EOF) => break,
+                Err(code) => return Err(code),
+            };
+            waiting[packet.stream_index] = false;
+            budget = budget.saturating_sub(packet.data.len());
+            self.buffered.push_back(packet);
+        }
+        Ok(())
+    }
+
+    fn clear_packets(&mut self) {
+        for p in self.buffered.drain(..) {
+            let t = &mut self.tracks[p.stream_index];
+            t.next_sample = t.next_sample.saturating_add(1);
+        }
+    }
+
+    fn next(&mut self, pkt: &mut Packet, parse: bool) -> Result<(), i32> {
+        let packet = loop {
+            let p = match self.buffered.pop_front() {
+                Some(packet) => packet,
+                None => self.read_raw(parse)?,
+            };
+            let t = self.tracks.get_mut(p.stream_index).ok_or(INVALID)?;
+            if t.stream.discard < 48 {
+                break p;
+            }
+            t.next_sample = t.next_sample.saturating_add(1);
+        };
+        let t = self.tracks.get_mut(packet.stream_index).ok_or(INVALID)?;
         let len = packet.data.len().try_into().map_err(|_| ENOMEM)?;
         // SAFETY: pkt 已初始化为空。新分配的数据区长度等于来源字节数，彼此不重叠。
         unsafe {
@@ -1229,8 +1435,19 @@ impl Input {
             NOPTS
         });
         pkt.duration = packet.duration;
-        pkt.time_base = t.stream.time_base;
+        // WAV 没有逐包时间戳。调用者设定当前 DTS 后，从该时刻按样本数递增，
+        // 不能让解复用器从零合成的时间戳覆盖它。保留 MP4 等容器的显式时间戳。
+        if self.name.as_bytes() == b"wav"
+            && t.params.codec_type == 1
+            && let Some(dts) = t.stream.next_audio_dts(pkt.duration)
+        {
+            pkt.pts = dts;
+            pkt.dts = dts;
+        }
         pkt.flags = i32::from(packet.flags.keyframe || t.params.codec_type == 1);
+        if let Some(index) = self.demux.sample_index() {
+            t.mov_packet(index, pkt)?;
+        }
         Ok(())
     }
 }
@@ -1255,7 +1472,7 @@ unsafe extern "C" fn av_read_frame(p: *mut Context, pkt: *mut Packet) -> i32 {
         *pkt = pic;
         return 0;
     }
-    match catch_unwind(AssertUnwindSafe(|| input.next(pkt))) {
+    match catch_unwind(AssertUnwindSafe(|| input.next(pkt, c.flags & 0x20 == 0))) {
         Ok(Ok(())) => 0,
         Ok(Err(code)) => code,
         Err(_) => {
@@ -1293,6 +1510,7 @@ mod tests {
             let mut budget = Mp4Budget {
                 remaining: 4096,
                 boxes: 32,
+                tracks: Vec::new(),
             };
             let mut reader = io::Cursor::new(data);
             budget.scan(

@@ -27,8 +27,12 @@ for source in tests/abi_*.c; do
         awk -v dir="$lib/" '/lib(av|sw).*\.so/ && index($3,dir)!=1 {print; exit 1}' "$test.ldd"
     fi
     if [[ -n ${LOADER:-} ]]; then
-        LD_BIND_NOW=1 "$LOADER" --library-path "$lib:$(dirname "$LOADER")" "$test" tests/fixtures/av.mp4
+        run=("$LOADER" --library-path "$lib:$(dirname "$LOADER")" "$test")
     else
-        LD_BIND_NOW=1 LD_LIBRARY_PATH="$lib" "$test" tests/fixtures/av.mp4
+        run=("$test")
+    fi
+    LD_BIND_NOW=1 LD_LIBRARY_PATH="$lib" "${run[@]}" tests/fixtures/av.mp4
+    if [[ "$source" == tests/abi_mux.c ]]; then
+        LD_BIND_NOW=1 LD_LIBRARY_PATH="$lib" "${run[@]}" tests/fixtures/av.mp4 --small-pipe
     fi
 done

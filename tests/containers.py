@@ -74,6 +74,7 @@ def check_dash(path, streams):
         timescale = int(template.attrib["timescale"])
         seq = int(template.attrib["startNumber"])
         duration = 0
+        lengths = []
         dest = path.with_name(f"joined-{key}.mp4")
         with dest.open("wb") as out:
             with (path.parent / template.attrib["initialization"]).open("rb") as f:
@@ -84,15 +85,23 @@ def check_dash(path, streams):
                     filename = template.attrib["media"].replace("$Number%05d$", f"{seq:05d}")
                     with (path.parent / filename).open("rb") as f:
                         shutil.copyfileobj(f, out)
+                    lengths.append(int(span.attrib["d"]))
                     duration += int(span.attrib["d"])
                     seq += 1
-        assert duration == timescale * 3 and seq == 4, (key, duration, timescale, seq)
+        # FFmpeg 9.1.git 的视频关键帧按 DTS 切分音轨，第三秒仍有一段音频尾部。
+        expected = {"v": [12288] * 3, "a": [40960, 47104, 48128, 7808]}[key]
+        assert lengths == expected and seq == len(expected) + 1, (key, lengths, seq)
+        assert duration == timescale * 3, (key, duration, timescale)
         assert stream_hash(dest, key) == stream_hash(fixture, key)
         tracks.add(key)
         if key == "a":
             packets = audio_packets(dest)
-            assert packets == audio_packets(fixture)
-            assert len(packets) == 142 and packets[-1][1] == 640
+            source = audio_packets(fixture)
+            assert len(packets) == len(source) == 142
+            assert packets[:-1] == source[:-1]
+            pts, valid, digest = source[-1]
+            assert valid == 640 and packets[-1] == (pts, 1024, digest)
+            assert duration - pts == valid and pts + packets[-1][1] - duration == 384
             counts = run([args.probe, "-v", "error", "-count_frames", "-show_entries",
                           "stream=nb_read_frames", "-of", "csv=p=0", dest])
             assert int(counts.stdout) == 141 and not counts.stderr, counts
@@ -109,7 +118,7 @@ def check_dash(path, streams):
                         if s["codec_type"] == "audio")
         assert expected <= observed <= 142, (observed, expected)
         print("DASH 清单直读音频帧数", observed, "同版本原生清单", expected)
-    print("DASH 三片连续解码 141 音频帧，142 包时间戳、时长与散列全部匹配，音视频解码散列一致")
+    print("DASH 视频三片、音频四片，连续解码 141 音频帧，142 包时间戳与散列匹配，末包保留 384 个填充采样")
 
 
 def check_opus(directory):

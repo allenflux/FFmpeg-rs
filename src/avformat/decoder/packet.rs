@@ -3,13 +3,23 @@
 use super::*;
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_buffer_replace(slot: *mut *mut BufferRef, src: *const BufferRef) -> i32 {
+pub(super) unsafe extern "C" fn av_buffer_replace(
+    slot: *mut *mut BufferRef,
+    src: *const BufferRef,
+) -> i32 {
     if slot.is_null() {
         return EINVAL;
     }
     // SAFETY: 目标独占，源即使与目标共享数据，也会在释放旧引用前增加计数。
     unsafe {
         if ptr::eq(*slot, src) {
+            return 0;
+        }
+        if let (Some(dst), Some(src)) = ((*slot).as_mut(), src.as_ref())
+            && dst.buffer == src.buffer
+        {
+            dst.data = src.data;
+            dst.size = src.size;
             return 0;
         }
         let next = av_buffer_ref(src);
@@ -22,8 +32,8 @@ unsafe extern "C" fn av_buffer_replace(slot: *mut *mut BufferRef, src: *const Bu
     0
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn av_buffer_realloc(slot: *mut *mut BufferRef, size: usize) -> i32 {
+// 保持原 AVBufferRef 地址。先交换内容，再释放旧数据，以便释放回调看到已更新的引用。
+unsafe fn copy_buffer(slot: *mut *mut BufferRef, size: usize, force: bool) -> i32 {
     if slot.is_null() {
         return EINVAL;
     }
@@ -32,7 +42,15 @@ unsafe extern "C" fn av_buffer_realloc(slot: *mut *mut BufferRef, size: usize) -
         if device_buffer(*slot) {
             return ENOSYS;
         }
-        let next = av_buffer_allocz(size);
+        if let Some(old) = (*slot).as_ref() {
+            if !old.covers(old.data.addr(), old.size) {
+                return EINVAL;
+            }
+            if !force && old.size == size {
+                return 0;
+            }
+        }
+        let mut next = av_buffer_allocz(size);
         if next.is_null() {
             return ENOMEM;
         }
@@ -42,10 +60,20 @@ unsafe extern "C" fn av_buffer_realloc(slot: *mut *mut BufferRef, size: usize) -
                 ptr::copy_nonoverlapping(old.data, (*next).data, n);
             }
         }
-        av_buffer_unref(slot);
-        slot.write(next);
+        if (*slot).is_null() {
+            slot.write(next);
+        } else {
+            ptr::swap(*slot, next);
+            av_buffer_unref(&mut next);
+        }
     }
     0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffer_realloc(slot: *mut *mut BufferRef, size: usize) -> i32 {
+    // SAFETY: 调用方独占引用槽，等长操作不改变引用关系。
+    unsafe { copy_buffer(slot, size, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -61,7 +89,7 @@ unsafe extern "C" fn av_buffer_make_writable(slot: *mut *mut BufferRef) -> i32 {
         if av_buffer_is_writable(*slot) != 0 {
             return 0;
         }
-        av_buffer_realloc(slot, (**slot).size)
+        copy_buffer(slot, (**slot).size, true)
     }
 }
 
@@ -76,24 +104,32 @@ unsafe extern "C" fn av_packet_from_data(pkt: *mut Packet, data: *mut u8, size: 
         if buf.is_null() {
             return ENOMEM;
         }
-        pkt.write(Packet {
-            buf,
-            data,
-            size,
-            ..Packet::blank()
-        });
+        // 只接管数据区，保留上层已经写好的时间戳、流号、附加信息及 opaque_ref。
+        (*pkt).buf = buf;
+        (*pkt).data = data;
+        (*pkt).size = size;
     }
     0
 }
 
 unsafe fn resize(p: &mut Packet, size: i32) -> i32 {
     // SAFETY: 包在调用期间独占有效的缓冲引用，显存不可通过通用包接口复制。
-    if unsafe { device_buffer(p.buf) } {
+    if unsafe { device_buffer(p.buf) } || crate::gpu::is_surface(p.data) {
         return ENOSYS;
     }
     if !(0..i32::MAX - PADDING as i32).contains(&size)
         || p.size < 0
         || (p.size > 0 && p.data.is_null())
+    {
+        return EINVAL;
+    }
+    if p.size > 0
+        // SAFETY: 非空引用在复制前一直由当前包持有。
+        && unsafe {
+            p.buf
+                .as_ref()
+                .is_some_and(|b| !b.covers(p.data.addr(), p.size as usize))
+        }
     {
         return EINVAL;
     }
@@ -119,13 +155,48 @@ pub(in crate::avformat) unsafe extern "C" fn av_grow_packet(pkt: *mut Packet, am
     // SAFETY: 调用者独占包，已有数据在复制期间可读。
     unsafe {
         let Some(p) = pkt.as_mut() else { return EINVAL };
-        if amount < 0 {
+        if !(0..=i32::MAX - PADDING as i32).contains(&p.size) {
             return EINVAL;
         }
-        let Some(n) = p.size.checked_add(amount) else {
-            return EINVAL;
+        if amount < 0 || amount > i32::MAX - PADDING as i32 - p.size {
+            return ENOMEM;
+        }
+        let len = p.size + amount;
+        let Some(buffer) = p.buf.as_ref() else {
+            return resize(p, len);
         };
-        resize(p, n)
+        if device_buffer(p.buf) {
+            return ENOSYS;
+        }
+        let base = if p.data.is_null() && p.size == 0 {
+            buffer.data
+        } else {
+            p.data
+        };
+        if !buffer.covers(base.addr(), p.size as usize) {
+            return EINVAL;
+        }
+        let offset = base.addr() - buffer.data.addr();
+        let needed = len as usize + PADDING;
+        if offset > i32::MAX as usize - needed {
+            return ENOMEM;
+        }
+        let shared = av_buffer_is_writable(p.buf) == 0;
+        if shared || needed + offset > buffer.size {
+            // 按原版预留 1/16 空间，减少反复小幅扩容。包可能来自已跳过头部的切片。
+            let mut capacity = needed + offset;
+            if capacity < i32::MAX as usize - needed / 16 {
+                capacity += needed / 16;
+            }
+            let code = copy_buffer(&mut p.buf, capacity, shared);
+            if code < 0 {
+                return code;
+            }
+        }
+        p.data = (*p.buf).data.add(offset);
+        p.size = len;
+        ptr::write_bytes(p.data.add(len as usize), 0, PADDING);
+        0
     }
 }
 
@@ -134,10 +205,18 @@ unsafe extern "C" fn av_shrink_packet(pkt: *mut Packet, size: i32) {
     // SAFETY: 调用者保证包具有解码填充及写权限。共享引用优先独立复制以保护其他读者。
     unsafe {
         let Some(p) = pkt.as_mut() else { return };
-        if size < 0 || size >= p.size || p.data.is_null() || device_buffer(p.buf) {
+        if size < 0
+            || size >= p.size
+            || p.data.is_null()
+            || device_buffer(p.buf)
+            || crate::gpu::is_surface(p.data)
+        {
             return;
         }
-        if !p.buf.is_null() && av_buffer_is_writable(p.buf) == 0 {
+        if let Some(b) = p.buf.as_ref()
+            && (av_buffer_is_writable(p.buf) == 0
+                || !b.covers(p.data.addr(), size as usize + PADDING))
+        {
             resize(p, size);
             return;
         }
@@ -244,13 +323,17 @@ pub(super) struct Side {
     pub(super) kind: i32,
 }
 
+// 单个包最多容纳 AV_PKT_DATA_NB 项。独立的流侧数组未受此枚举值约束。
+const PACKET_SIDE_MAX: i32 = 44;
+const SIDE_ARRAY_MAX: i32 = 4096;
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_packet_side_data_get(
     items: *const Side,
     count: i32,
     kind: i32,
 ) -> *const Side {
-    if items.is_null() {
+    if items.is_null() || !(0..=SIDE_ARRAY_MAX).contains(&count) {
         return ptr::null();
     }
     // SAFETY: 只遍历输入数组的有效条目，返回对原条目的借用。
@@ -279,11 +362,14 @@ unsafe extern "C" fn av_packet_side_data_add(
     }
     // SAFETY: 原数组由本库分配，扩容失败不接管 data，同种类型已有项原地替换。
     unsafe {
-        if !(0..i32::MAX).contains(&*count) {
+        if !(0..=SIDE_ARRAY_MAX).contains(&*count) || (*count > 0 && (*slot).is_null()) {
             return null_mut();
         }
         let mut entry = av_packet_side_data_get((*slot).cast(), *count, kind).cast_mut();
         if entry.is_null() {
+            if *count == SIDE_ARRAY_MAX {
+                return null_mut();
+            }
             let next =
                 crate::avutil::av_realloc_array(*slot, *count as usize + 1, size_of::<Side>());
             if next.is_null() {
@@ -364,7 +450,7 @@ pub(super) unsafe extern "C" fn av_packet_side_data_free(slot: *mut *mut c_void,
 }
 
 pub(super) unsafe fn copy_side(src: *const c_void, count: i32) -> Result<(*mut c_void, i32), i32> {
-    if count < 0 || (count != 0 && src.is_null()) {
+    if !(0..=SIDE_ARRAY_MAX).contains(&count) || (count != 0 && src.is_null()) {
         return Err(EINVAL);
     }
     let (mut out, mut n) = (null_mut(), 0);
@@ -372,6 +458,10 @@ pub(super) unsafe fn copy_side(src: *const c_void, count: i32) -> Result<(*mut c
     unsafe {
         for i in 0..count {
             let s = &*src.cast::<Side>().add(i as usize);
+            if s.size > 0 && (s.data.is_null() || crate::gpu::is_surface(s.data)) {
+                av_packet_side_data_free(&mut out, &mut n);
+                return Err(EINVAL);
+            }
             let d = av_packet_side_data_new(&mut out, &mut n, s.kind, s.size, 0);
             if d.is_null() {
                 av_packet_side_data_free(&mut out, &mut n);
@@ -395,6 +485,31 @@ pub(in crate::avformat) unsafe extern "C" fn av_packet_free_side_data(pkt: *mut 
     }
 }
 
+// 解复用器和编码器使用同一种 10 字节 AV_PKT_DATA_SKIP_SAMPLES。
+// 首尾计数为小端，两个原因码为零。分配失败时主包也必须清空。
+pub(in crate::avformat) fn skip_samples(
+    pkt: &mut Packet,
+    skip: i32,
+    discard: i32,
+) -> Result<(), i32> {
+    if skip == 0 && discard == 0 {
+        return Ok(());
+    }
+    // SAFETY: 仅用于库内刚分配的输出包，新增条目由包持有且可独占写入。
+    unsafe {
+        let dst = av_packet_new_side_data(pkt, 11, 10);
+        if dst.is_null() {
+            av_packet_unref(pkt);
+            return Err(ENOMEM);
+        }
+        let side = std::slice::from_raw_parts_mut(dst, 10);
+        side[..4].copy_from_slice(&skip.to_le_bytes());
+        side[4..8].copy_from_slice(&discard.to_le_bytes());
+        side[8..].fill(0);
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn av_packet_new_side_data(
     pkt: *mut Packet,
@@ -406,6 +521,12 @@ pub(super) unsafe extern "C" fn av_packet_new_side_data(
         let Some(p) = pkt.as_mut() else {
             return null_mut();
         };
+        if !(0..=PACKET_SIDE_MAX).contains(&p.side_data_elems)
+            || (p.side_data_elems == PACKET_SIDE_MAX
+                && av_packet_side_data_get(p.side_data.cast(), p.side_data_elems, kind).is_null())
+        {
+            return null_mut();
+        }
         av_packet_side_data_new(&mut p.side_data, &mut p.side_data_elems, kind, size, 0)
             .as_ref()
             .map_or(null_mut(), |s| s.data)
@@ -422,6 +543,12 @@ unsafe extern "C" fn av_packet_add_side_data(
     // SAFETY: 由本库创建的数据块在成功时转交包持有，失败后仍由原调用方管理。
     unsafe {
         let Some(p) = pkt.as_mut() else { return EINVAL };
+        if !(0..=PACKET_SIDE_MAX).contains(&p.side_data_elems)
+            || (p.side_data_elems == PACKET_SIDE_MAX
+                && av_packet_side_data_get(p.side_data.cast(), p.side_data_elems, kind).is_null())
+        {
+            return -34; // AVERROR(ERANGE)
+        }
         if av_packet_side_data_add(
             &mut p.side_data,
             &mut p.side_data_elems,
@@ -578,4 +705,69 @@ unsafe extern "C" fn av_packet_unpack_dictionary(
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_packet_slice_and_failed_grow_preserve_original() {
+        crate::avutil::isolated(|| {
+            // SAFETY: 原始数据均由本库分配，畸形偏移只用于检查拒绝路径。
+            unsafe {
+                let mut p = Packet::blank();
+                assert_eq!(av_new_packet(&mut p, 16), 0);
+                *p.data = 41;
+                let original = p.data;
+                let buffer = p.buf;
+                let mut snapshot = av_packet_clone(&p);
+                assert!(!snapshot.is_null());
+                p.data = original.add(79);
+                assert_eq!(av_grow_packet(&mut p, 2), EINVAL);
+                assert_eq!(av_packet_make_writable(&mut p), EINVAL);
+                av_shrink_packet(&mut p, 8);
+                assert_eq!(p.size, 16);
+                p.data = original;
+                crate::avutil::av_max_alloc(1);
+                assert_eq!(av_grow_packet(&mut p, 3), ENOMEM);
+                assert_eq!(av_packet_make_writable(&mut p), ENOMEM);
+                crate::avutil::av_max_alloc(i32::MAX as usize);
+                assert_eq!((p.data, p.buf, p.size), (original, buffer, 16));
+                assert_eq!(av_buffer_get_ref_count(buffer), 2);
+                assert_eq!(av_grow_packet(&mut p, 3), 0);
+                assert_ne!(p.data, original);
+                assert_eq!(*p.data, 41);
+                assert_eq!(*(*snapshot).data, 41);
+                assert!(
+                    std::slice::from_raw_parts(p.data.add(19), PADDING)
+                        .iter()
+                        .all(|&v| v == 0)
+                );
+                av_packet_free(&mut snapshot);
+                av_packet_unref(&mut p);
+            }
+        });
+    }
+    #[test]
+    fn invalid_side_capacity_is_rejected_without_taking_data() {
+        crate::avutil::isolated(|| {
+            // SAFETY: 故意提供不一致的数组长度和空指针，必须在读取条目前返回错误。
+            unsafe {
+                let mut p = Packet::blank();
+                let mut count = 1;
+                p.side_data_elems = i32::MAX;
+                let data = av_mallocz(PADDING + 1).cast::<u8>();
+                assert_eq!(av_packet_add_side_data(&mut p, 1, data, 1), -34);
+                assert!(
+                    av_packet_side_data_add(&mut p.side_data, &mut count, 1, data, 1, 0).is_null()
+                );
+                assert!(p.side_data.is_null());
+                assert!(copy_side(ptr::null(), i32::MAX).is_err());
+                av_free(data.cast());
+                p.side_data_elems = 0;
+                av_packet_unref(&mut p);
+            }
+        });
+    }
 }

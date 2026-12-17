@@ -181,7 +181,7 @@ fn detected() -> i32 {
     }
 }
 #[unsafe(no_mangle)]
-extern "C" fn av_get_cpu_flags() -> i32 {
+pub(crate) extern "C" fn av_get_cpu_flags() -> i32 {
     let f = FLAGS.load(Ordering::Relaxed);
     if f == -1 { detected() } else { f }
 }

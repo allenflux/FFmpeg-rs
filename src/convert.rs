@@ -13,10 +13,14 @@ mod display;
 pub(crate) mod image;
 pub(crate) mod layout;
 mod resample;
-pub(crate) use resample::audio_matrix;
+pub(crate) use resample::{AudioResampler, audio_matrix};
 pub(crate) mod sample;
 mod scale;
 mod vector;
+
+pub(crate) fn scale_format(fmt: i32) -> bool {
+    image::descriptor(fmt).is_some()
+}
 
 const EINVAL: i32 = -22;
 const ENOMEM: i32 = -12;

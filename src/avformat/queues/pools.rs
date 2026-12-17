@@ -263,7 +263,7 @@ unsafe extern "C" fn av_refstruct_exclusive(p: Ptr) -> i32 {
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_refstruct_unref(slot: *mut Ptr) {
+pub(in crate::avformat) unsafe extern "C" fn av_refstruct_unref(slot: *mut Ptr) {
     if slot.is_null() {
         return;
     }
@@ -287,7 +287,7 @@ unsafe extern "C" fn av_refstruct_unref(slot: *mut Ptr) {
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_refstruct_replace(slot: *mut Ptr, p: Ptr) {
+pub(in crate::avformat) unsafe extern "C" fn av_refstruct_replace(slot: *mut Ptr, p: Ptr) {
     // SAFETY: 先引用新对象再放弃旧对象，自替换保持不变。
     unsafe {
         if !slot.is_null() && *slot != p {

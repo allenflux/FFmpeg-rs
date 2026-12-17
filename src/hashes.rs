@@ -199,6 +199,7 @@ struct Murmur {
     b: u64,
     total: u64,
     buf: [u8; 16],
+    used: usize,
 }
 impl Murmur {
     fn seeded(seed: u64) -> Self {
@@ -228,12 +229,15 @@ impl Murmur {
     }
     fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
-            let offset = self.total as usize % 16;
+            let offset = self.used;
             let n = (16 - offset).min(data.len());
             self.buf[offset..offset + n].copy_from_slice(&data[..n]);
             data = &data[n..];
             self.total = self.total.wrapping_add(n as u64);
-            if offset + n == 16 {
+            // 原版分次传入且恰好补满最后一块时，保留整块供 final 当作尾块。
+            self.used = offset + n;
+            if self.used == 16 && (offset == 0 || !data.is_empty()) {
+                self.used = 0;
                 let (x, y) = self.mix();
                 self.a = (self.a ^ x)
                     .rotate_left(27)
@@ -439,65 +443,8 @@ macro_rules! family {
         }
     };
 }
-macro_rules! sized_family {
-    ($size:ident,$init:ident,$alloc:ident,$update:ident,$end:ident,$base:literal,$last:literal) => {
-        family!($alloc, $update, $end, $base);
-        #[unsafe(no_mangle)]
-        static $size: i32 = size_of::<State>() as i32;
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $init(p: *mut State, bits: i32) -> i32 {
-            if p.is_null() {
-                return -22;
-            }
-            let Some(id) = ($base..=$last).find(|&id| ALGS[id].1 as i32 * 8 == bits) else {
-                return -22;
-            };
-            // SAFETY: 对按导出大小分配的未初始化状态只写不读。
-            unsafe { p.write(State::new(id)) }
-            0
-        }
-    };
-}
-sized_family!(
-    av_sha_size,
-    av_sha_init,
-    av_sha_alloc,
-    av_sha_update,
-    av_sha_final,
-    6,
-    8
-);
-sized_family!(
-    av_sha512_size,
-    av_sha512_init,
-    av_sha512_alloc,
-    av_sha512_update,
-    av_sha512_final,
-    9,
-    12
-);
-sized_family!(
-    av_ripemd_size,
-    av_ripemd_init,
-    av_ripemd_alloc,
-    av_ripemd_update,
-    av_ripemd_final,
-    2,
-    5
-);
-family!(av_md5_alloc, av_md5_update, av_md5_final, 0);
+mod compact;
 family!(av_murmur3_alloc, av_murmur3_update, av_murmur3_final, 1);
-#[unsafe(no_mangle)]
-static av_md5_size: i32 = size_of::<State>() as i32;
-#[unsafe(no_mangle)]
-unsafe extern "C" fn av_md5_init(p: *mut State) {
-    // SAFETY: 状态大小由 av_md5_size 给出。
-    unsafe {
-        if !p.is_null() {
-            p.write(State::new(0))
-        }
-    }
-}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_murmur3_init_seeded(p: *mut State, seed: u64) {
     // SAFETY: 调用者持有独占的摘要状态。

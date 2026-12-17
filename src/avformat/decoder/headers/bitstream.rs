@@ -314,6 +314,32 @@ unsafe extern "C" fn avpriv_mpegaudio_decode_header2(slot: *mut *mut [i32; 16], 
     }
     i32::from(values[0] == 0)
 }
+pub(in crate::avformat::decoder) fn aac_info(data: &[u8], p: &mut Parameters) {
+    if data.len() > 1 << 20 {
+        return;
+    }
+    let Ok((a, _)) = config(Bits { data, pos: 0 }, true) else {
+        return;
+    };
+    if a[2] <= 0 || a[12] <= 0 {
+        return;
+    }
+    p.format = 8;
+    p.profile = if a[10] == 1 {
+        28
+    } else if a[4] == 1 {
+        4
+    } else {
+        a[0] - 1
+    };
+    let extension = a[4] == 1 && a[7] > a[2];
+    p.sample_rate = if extension { a[7] } else { a[2] };
+    p.frame_size = a[12] << u32::from(extension && a[0] != 39);
+    if (1..=8).contains(&a[9]) {
+        p.ch_layout = audio::layout(if a[10] == 1 { 2 } else { a[9] }, true);
+    }
+}
+
 fn object(b: &mut Bits<'_>) -> Result<i32, i32> {
     let value = b.read(5)?;
     Ok(if value == 31 { 32 + b.read(6)? } else { value } as i32)
@@ -496,27 +522,68 @@ impl Bits<'_> {
         self.read(20)?;
         Ok(())
     }
-    fn vui(&mut self) -> Result<Option<i32>, i32> {
-        if self.flag()? && self.read(8)? == 255 {
-            self.read(32)?;
-        }
+    fn vui(&mut self, p: &mut Parameters) -> Result<Option<i32>, i32> {
         if self.flag()? {
-            self.flag()?;
-        }
-        if self.flag()? {
-            self.read(4)?;
-            if self.flag()? {
-                self.read(24)?;
+            let idc = self.read(8)? as usize;
+            let aspect = if idc == 255 {
+                Some((self.read(16)? as i32, self.read(16)? as i32))
+            } else {
+                [
+                    (0, 1),
+                    (1, 1),
+                    (12, 11),
+                    (10, 11),
+                    (16, 11),
+                    (40, 33),
+                    (24, 11),
+                    (20, 11),
+                    (32, 11),
+                    (80, 33),
+                    (18, 11),
+                    (15, 11),
+                    (64, 33),
+                    (160, 99),
+                    (4, 3),
+                    (3, 2),
+                    (2, 1),
+                ]
+                .get(idc)
+                .copied()
+            };
+            if let Some((num, den)) = aspect
+                && num > 0
+                && den > 0
+            {
+                p.sample_aspect_ratio = Ratio { num, den };
             }
         }
         if self.flag()? {
-            self.ue()?;
+            self.flag()?;
+        }
+        if self.flag()? {
+            self.read(3)?;
+            p.color_range = 1 + self.read(1)? as i32;
+            if self.flag()? {
+                p.color_primaries = self.read(8)? as i32;
+                p.color_trc = self.read(8)? as i32;
+                p.color_space = self.read(8)? as i32;
+            }
+        }
+        if self.flag()? {
+            let loc = self.ue()?;
+            if loc <= 5 {
+                p.chroma_location = loc as i32 + 1;
+            }
             self.ue()?;
         }
         if self.flag()? {
-            self.read(32)?;
-            self.read(32)?;
+            let tick = self.read(32)?;
+            let scale = self.read(32)?;
             self.flag()?;
+            if tick > 0 && scale > 0 {
+                p.framerate =
+                    average_rate(scale.into(), i64::from(tick) * 2, Ratio { num: 1, den: 1 });
+            }
         }
         let nal = self.flag()?;
         if nal {
@@ -539,20 +606,34 @@ impl Bits<'_> {
         }
         Ok(None)
     }
-    fn reorder(&mut self) -> Result<i32, i32> {
+    fn reorder(&mut self, p: &mut Parameters) -> Result<i32, i32> {
         let profile = self.read(8)?;
-        self.read(8)?;
+        let constraints = self.read(8)?;
         let level = self.read(8)?;
+        p.profile = profile as i32;
+        if profile == 66 && constraints & 64 != 0 {
+            p.profile |= 1 << 9;
+        }
+        if matches!(profile, 110 | 122 | 244) && constraints & 16 != 0 {
+            p.profile |= 1 << 11;
+        }
+        p.level = level as i32;
+        p.bits_per_raw_sample = 8;
+        let mut chroma = 1;
         self.ue()?;
         if matches!(
             profile,
             100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135 | 144
         ) {
-            let chroma = self.ue()?;
+            chroma = self.ue()?;
             if chroma == 3 {
                 self.flag()?;
             }
-            self.ue()?;
+            let depth = self.ue()?;
+            if depth > 8 {
+                return Err(INVALID);
+            }
+            p.bits_per_raw_sample = 8 + depth as i32;
             self.ue()?;
             self.flag()?;
             if self.flag()? {
@@ -583,6 +664,22 @@ impl Bits<'_> {
             2 => (),
             _ => return Err(INVALID),
         }
+        p.format = match (chroma, p.bits_per_raw_sample) {
+            (0, 8) => 8,
+            (1, 8) => 0,
+            (2, 8) => 4,
+            (3, 8) => 5,
+            (1, 10) => 62,
+            (2, 10) => 64,
+            (3, 10) => 68,
+            (1, 12) => 123,
+            (2, 12) => 127,
+            (3, 12) => 131,
+            _ => -1,
+        };
+        if chroma == 1 {
+            p.chroma_location = 1;
+        }
         let refs = self.ue()?;
         self.flag()?;
         let w = u64::from(self.ue()?) + 1;
@@ -590,6 +687,8 @@ impl Bits<'_> {
         if !self.flag()? {
             h *= 2;
             self.flag()?;
+        } else {
+            p.field_order = 1;
         }
         self.flag()?;
         if self.flag()? {
@@ -598,8 +697,9 @@ impl Bits<'_> {
             }
         }
         if self.flag()?
-            && let Some(n) = self.vui()?
+            && let Some(n) = self.vui(p)?
         {
+            p.video_delay = n;
             return Ok(n);
         }
         if refs == 0 {
@@ -623,6 +723,9 @@ impl Bits<'_> {
     }
 }
 pub(in crate::avformat::decoder) fn reorder(data: &[u8]) -> Option<i32> {
+    avc_info(data, &mut Parameters::empty())
+}
+pub(in crate::avformat::decoder) fn avc_info(data: &[u8], p: &mut Parameters) -> Option<i32> {
     let nal = avc::split_annexb(data)
         .into_iter()
         .rev()
@@ -645,8 +748,19 @@ pub(in crate::avformat::decoder) fn reorder(data: &[u8]) -> Option<i32> {
         data: &rbsp,
         pos: 0,
     }
-    .reorder()
+    .reorder(p)
     .ok()
+}
+
+// slice_type 与 FFmpeg 的 AVPictureType 编号不同。仅读取首宏块地址和切片类型。
+pub(in crate::avformat::decoder) fn slice_type(nal: &[u8]) -> Option<i32> {
+    let mut b = Bits {
+        data: nal.get(1..)?,
+        pos: 0,
+    };
+    b.ue().ok()?;
+    let n = b.ue().ok()?;
+    (n < 10).then(|| [2, 3, 1, 6, 7][(n % 5) as usize])
 }
 
 #[derive(Default)]

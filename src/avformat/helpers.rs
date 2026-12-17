@@ -63,26 +63,43 @@ unsafe extern "C" fn av_guess_sample_aspect_ratio(
     st: *mut AvStream,
     frame: *const decoder::AvFrame,
 ) -> Ratio {
-    let valid = |q: Ratio| q.num > 0 && q.den > 0;
+    let normalized = |q: Ratio| {
+        let mut out = ZERO;
+        // SAFETY: 两个可写字段独立，原分子分母按值传递。
+        unsafe {
+            crate::utility::av_reduce(
+                &mut out.num,
+                &mut out.den,
+                q.num.into(),
+                q.den.into(),
+                i32::MAX.into(),
+            );
+        }
+        if out.num > 0 && out.den > 0 {
+            out
+        } else {
+            ZERO
+        }
+    };
     // SAFETY: st、codecpar 和帧在调用期间可读。
     unsafe {
-        if let Some(s) = st.as_ref() {
-            if valid(s.sample_aspect_ratio) {
-                return s.sample_aspect_ratio;
-            }
-            if let Some(p) = s.codecpar.as_ref()
-                && valid(p.sample_aspect_ratio)
-            {
-                return p.sample_aspect_ratio;
-            }
-        }
-        if let Some(f) = frame.as_ref()
-            && valid(f.sample_aspect_ratio)
+        let stream = st.as_ref();
+        if let Some(q) = stream.map(|s| normalized(s.sample_aspect_ratio))
+            && q.num > 0
         {
-            return f.sample_aspect_ratio;
+            return q;
         }
+        // 已解码帧显式声明比例未知时保持未知，仅在没有帧时退回编码参数。
+        frame
+            .as_ref()
+            .map(|f| f.sample_aspect_ratio)
+            .or_else(|| {
+                stream
+                    .and_then(|s| s.codecpar.as_ref())
+                    .map(|p| p.sample_aspect_ratio)
+            })
+            .map_or(ZERO, normalized)
     }
-    Ratio { num: 0, den: 1 }
 }
 
 #[unsafe(no_mangle)]

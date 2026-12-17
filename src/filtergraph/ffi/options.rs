@@ -30,15 +30,22 @@ impl Drop for Context {
 }
 
 pub(super) fn pixel(s: &str) -> Fallible<i32> {
+    if s == "none" {
+        return Ok(-1);
+    }
     if let Ok(n) = s.parse::<i32>()
-        && (n == -1 || !crate::convert::image::av_get_pix_fmt_name(n).is_null())
+        && (n == -1 || crate::convert::scale_format(n))
     {
         return Ok(n);
     }
     let name = CString::new(s).map_err(|_| EINVAL)?;
     // SAFETY: 像素格式名称的临时缓冲区在查询期间有效。
     let n = unsafe { crate::convert::image::av_get_pix_fmt(name.as_ptr()) };
-    if n < 0 { Err(EINVAL) } else { Ok(n) }
+    if !crate::convert::scale_format(n) {
+        Err(EINVAL)
+    } else {
+        Ok(n)
+    }
 }
 fn recognized(kind: &str, key: &str) -> bool {
     match kind {
@@ -363,7 +370,7 @@ unsafe extern "C" fn av_opt_get(
     })
 }
 macro_rules! getter {
-    ($fn_name:ident,$ty:ty,$parse:expr) => {
+    ($fn_name:ident,$ty:ty,$convert:expr,$parse:expr) => {
         #[unsafe(no_mangle)]
         unsafe extern "C" fn $fn_name(
             obj: *const c_void,
@@ -376,27 +383,54 @@ macro_rules! getter {
                 if out.is_null() {
                     return Err(EINVAL);
                 }
-                let value =
-                    if matches!(stringify!($fn_name), "av_opt_get_int" | "av_opt_get_double") {
-                        generic::numeric(obj, name, flags).or_else(|_| get(obj, name, flags))?
-                    } else {
-                        get(obj, name, flags)?
-                    };
-                out.write(($parse)(&value)?);
+                let value = match generic::numeric(obj, name, flags) {
+                    Ok(number) => ($convert)(number),
+                    // 缩放、重采样、滤镜使用各自的运行时选项表。
+                    Err(NOT_FOUND) => ($parse)(&get(obj, name, flags)?)?,
+                    Err(code) => return Err(code),
+                };
+                out.write(value);
                 Ok(())
             })
         }
     };
 }
-getter!(av_opt_get_q, Ratio, ratio);
-getter!(av_opt_get_video_rate, Ratio, ratio);
-getter!(av_opt_get_pixel_fmt, i32, pixel);
-getter!(av_opt_get_int, i64, |s: &str| s
+getter!(av_opt_get_q, Ratio, generic::Number::rational, ratio);
+getter!(
+    av_opt_get_video_rate,
+    Ratio,
+    generic::Number::rational,
+    ratio
+);
+getter!(av_opt_get_int, i64, generic::Number::integer, |s: &str| s
     .parse::<i64>()
     .map_err(|_| EINVAL));
-getter!(av_opt_get_double, f64, |s: &str| s
+getter!(av_opt_get_double, f64, generic::Number::real, |s: &str| s
     .parse::<f64>()
     .map_err(|_| EINVAL));
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_opt_get_pixel_fmt(
+    obj: *const c_void,
+    name: *const c_char,
+    flags: i32,
+    out: *mut i32,
+) -> i32 {
+    // SAFETY: 外部类必须声明像素格式类型。输出槽在成功取得格式后才会改写。
+    status(|| unsafe {
+        if out.is_null() {
+            return Err(EINVAL);
+        }
+        let value = match generic::numeric(obj, name, flags) {
+            Ok(generic::Number::Pixel(fmt)) => fmt,
+            Ok(_) => return Err(EINVAL),
+            Err(NOT_FOUND) => pixel(&get(obj, name, flags)?)?,
+            Err(code) => return Err(code),
+        };
+        out.write(value);
+        Ok(())
+    })
+}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_get_image_size(
@@ -406,15 +440,18 @@ unsafe extern "C" fn av_opt_get_image_size(
     w: *mut i32,
     h: *mut i32,
 ) -> i32 {
-    // SAFETY: 宽高输出均指向可独占写入的整型，键名在查询期间有效。
+    // SAFETY: 宽高输出均可省略，非空指针指向可独占写入的整型，键名在查询期间有效。
     status(|| unsafe {
-        if w.is_null() || h.is_null() {
-            return Err(EINVAL);
-        }
         let value = get(obj, name, flags)?;
         let (width, height) = value.split_once('x').ok_or(EINVAL)?;
-        w.write(width.parse().map_err(|_| EINVAL)?);
-        h.write(height.parse().map_err(|_| EINVAL)?);
+        let width = width.parse().map_err(|_| EINVAL)?;
+        let height = height.parse().map_err(|_| EINVAL)?;
+        if !w.is_null() {
+            w.write(width);
+        }
+        if !h.is_null() {
+            h.write(height);
+        }
         Ok(())
     })
 }

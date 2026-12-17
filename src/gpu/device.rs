@@ -8,31 +8,45 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+// 名称查询按 9.1.git 的公开枚举顺序。只有设备遍历和创建才受实际后端限制。
+const DEVICE_NAMES: [&CStr; 14] = [
+    c"vdpau",
+    c"cuda",
+    c"vaapi",
+    c"dxva2",
+    c"qsv",
+    c"videotoolbox",
+    c"d3d11va",
+    c"drm",
+    c"opencl",
+    c"mediacodec",
+    c"vulkan",
+    c"d3d12va",
+    c"amf",
+    c"ohcodec",
+];
+
 #[unsafe(no_mangle)]
 extern "C" fn av_hwdevice_iterate_types(prev: i32) -> i32 {
     if cfg!(nvidia) && prev == 0 { 2 } else { 0 }
 }
 #[unsafe(no_mangle)]
 extern "C" fn av_hwdevice_get_type_name(id: i32) -> *const c_char {
-    if cfg!(nvidia) && id == 2 {
-        c"cuda".as_ptr()
-    } else {
-        null()
-    }
+    DEVICE_NAMES
+        .get(id.wrapping_sub(1) as usize)
+        .map_or(null(), |name| name.as_ptr())
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_hwdevice_find_type_by_name(name: *const c_char) -> i32 {
-    if cfg!(nvidia)
-        && !name.is_null()
-        // SAFETY: 非空名称必须是调用者提供的完整 C 字符串。
-        && unsafe { CStr::from_ptr(name) }
-            .to_bytes()
-            .eq_ignore_ascii_case(b"cuda")
-    {
-        2
-    } else {
-        0
+    if name.is_null() {
+        return 0;
     }
+    // SAFETY: 非空名称由调用者保证以零结尾，原版按大小写精确匹配。
+    let name = unsafe { CStr::from_ptr(name) };
+    DEVICE_NAMES
+        .iter()
+        .position(|&candidate| name == candidate)
+        .map_or(0, |index| index as i32 + 1)
 }
 #[cfg(nvidia)]
 static DEVICES: LazyLock<Mutex<HashMap<usize, Option<i32>>>> = LazyLock::new(Mutex::default);
@@ -186,11 +200,12 @@ unsafe extern "C" fn av_hwdevice_ctx_create(
     // SAFETY: 输出槽可写，设备名由调用者在本次调用期间持有。失败时撤销全部引用。
     unsafe {
         *out = null_mut();
-        if !matches!(flags, 0..=2) || kind != 2 || !opts.is_null() {
-            return -22;
+        if kind != 2 || !cfg!(nvidia) {
+            // 未注册的后端无法分配设备。原版创建函数在此处返回 AVERROR(ENOMEM)。
+            return -12;
         }
-        if !cfg!(nvidia) {
-            return if cfg!(target_os = "macos") { -78 } else { -38 };
+        if !matches!(flags, 0..=2) || !opts.is_null() {
+            return -22;
         }
         let id = if name.is_null() {
             0

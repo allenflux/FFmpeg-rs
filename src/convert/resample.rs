@@ -926,6 +926,52 @@ unsafe extern "C" fn swr_set_compensation(p: *mut Swr, delta: i32, distance: i32
     0
 }
 
+/// 命令行与 swr_convert 共用相位、窗函数及尾部反射规则。每次只暂存一个音频块。
+pub(crate) struct AudioResampler {
+    kernel: Kernel,
+    channels: usize,
+    limit: usize,
+}
+impl AudioResampler {
+    pub(crate) fn new(src: u32, dst: u32, channels: u16, limit: usize) -> Result<Self, String> {
+        let channels = usize::from(channels);
+        let fmt = |rate: u32| Format {
+            rate: rate as i32,
+            fmt: 3,
+            channels,
+            mask: 0,
+        };
+        if !fmt(src).complete() || !fmt(dst).complete() {
+            return Err("重采样仅支持 1 到 8 声道的有效音频".into());
+        }
+        let kernel = Kernel::new(fmt(src), fmt(dst)).map_err(|_| "重采样滤波器超出内存预算")?;
+        Ok(Self {
+            kernel,
+            channels,
+            limit,
+        })
+    }
+
+    pub(crate) fn process(&mut self, input: &[f32], flush: bool) -> Result<Vec<f32>, String> {
+        let err = "重采样缓冲区超出内存预算";
+        let n = i32::try_from(input.len() / self.channels).map_err(|_| err)?;
+        let count = usize::try_from(self.kernel.estimate(n)).map_err(|_| err)?;
+        let len = count.checked_mul(self.channels).ok_or(err)?;
+        if input.len() > self.limit / 8 || len > self.limit / 4 {
+            return Err(err.into());
+        }
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(input.len()).map_err(|_| err)?;
+        samples.extend(input.iter().copied().map(f64::from));
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| err)?;
+        self.kernel
+            .run(&samples, flush, len, |_, value| out.push(value as f32))
+            .map_err(|_| err)?;
+        Ok(out)
+    }
+}
+
 // CLI 音频轨仅提供声道数时使用默认布局，并沿用转换库的混音增益。
 pub(crate) fn audio_matrix(input: u16, output: u16, integer: bool) -> Option<[[f64; 8]; 8]> {
     let make = |n: u16| {

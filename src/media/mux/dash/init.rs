@@ -64,12 +64,33 @@ fn sample_entry(s: &Stream, config: &[u8], bitrate: u32) -> Vec<u8> {
     }
 }
 
+/// 每个文件只有一个自包含分片。索引里的首个可见 PTS 和时长必须用 MPD
+/// 的展示时间轴，不能把 AAC 预卷及最后一包的填充采样也算入可播放区间。
+pub(super) fn prefix(t: &Track, len: usize, elapsed: u64) -> Result<Vec<u8>> {
+    let duration = u32::try_from(elapsed).map_err(|_| Error::invalid("分片展示时间过长"))?;
+    let size = u32::try_from(len)
+        .ok()
+        .filter(|n| *n < 1 << 31)
+        .ok_or_else(|| Error::invalid("分片超过 sidx 引用范围"))?;
+    let mut data = atom(b"styp", b"msdh\0\0\0\0msdhmsix");
+    let mut index = words(&[t.id + 1, t.scale]);
+    index.extend_from_slice(&t.span.to_be_bytes());
+    let sap = if t.samples.first().is_some_and(|s| s.keyframe) {
+        1 << 31
+    } else {
+        0
+    };
+    index.extend_from_slice(&words(&[0, 0, 1, size, duration, sap]));
+    data.extend_from_slice(&full(b"sidx", 1 << 24, &index));
+    Ok(data)
+}
+
 pub(super) fn segment(t: &Track, bitrate: u32) -> Vec<u8> {
     let id = t.id + 1;
     let s = &t.stream;
     let video = t.video();
     let matrix = words(&[65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30]);
-    let mut mvhd = words(&[0, 0, 1000, 0, 65536, 1 << 24, 0, 0]);
+    let mut mvhd = words(&[0, 0, t.scale, 0, 65536, 1 << 24, 0, 0]);
     mvhd.extend_from_slice(&matrix);
     mvhd.extend_from_slice(&[0; 24]);
     mvhd.extend_from_slice(&(id + 1).to_be_bytes());

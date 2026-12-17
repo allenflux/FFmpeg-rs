@@ -1,12 +1,12 @@
 //! 按包转码音频，每次提交后立即取走可用的帧和包，避免攒下整条音轨。
 
+use crate::convert::AudioResampler;
 use rff_codec::{CodecParams, CodecRegistry, Decoder, Encoder};
 use rff_codec_aac::rusty_aac::{self, AacEncoder, AacEncoderConfig};
 use rff_codec_mp3::rusty_mp3::{encode::lametag::DECODER_DELAY, header::FrameHeader};
 use rff_core::{AudioFrame, CodecId, Dictionary, Error, Frame, Packet, Rational, SampleFormat};
 use rff_filter::AudioFilterChain;
 use rff_format::Stream;
-use rff_resample::Resampler;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -96,8 +96,10 @@ pub struct Audio {
     decoder: Box<dyn Decoder>,
     encoder: Output,
     filters: AudioFilterChain,
-    resampler: Option<(u32, Resampler)>,
+    resampler: Option<(u32, AudioResampler)>,
     window: (f64, Option<f64>),
+    // 变采样时，输出侧裁剪必须等滤波器读到前后文再按输出采样索引执行。
+    output_trim: Option<(u64, u64)>,
     input_codec: CodecId,
     in_time_base: Rational,
     next_time: f64,
@@ -249,6 +251,7 @@ impl Audio {
                 filters,
                 resampler: None,
                 window,
+                output_trim: None,
                 input_codec: input.codec_id,
                 in_time_base: input.time_base,
                 next_time: 0.0,
@@ -284,6 +287,24 @@ impl Audio {
         stream.extradata = head;
         stream.codec_delay_ns = u64::from(self.opus_delay) * 1_000_000_000 / 48_000;
         stream.seek_preroll_ns = 80_000_000;
+    }
+
+    pub(crate) fn trim_after_resample(&mut self, input_rate: u32, input_seek: bool) {
+        if input_rate == self.rate {
+            return;
+        }
+        let (start, end) = self.window;
+        let rate = f64::from(self.rate);
+        // 输入侧 -ss 已经完成跳转，重采样从第一份有效输入开始。输出侧 -ss
+        // 则维持原来的相位，直到取到目标采样点。-t 在两个分支都按输出采样计时。
+        let skip = if input_seek {
+            0
+        } else {
+            (start * rate).round() as u64
+        };
+        let length = end.map_or(u64::MAX, |t| ((t - start) * rate).round() as u64);
+        self.window = (if input_seek { start } else { 0. }, None);
+        self.output_trim = Some((skip, length));
     }
 
     pub fn process(&mut self, packet: Option<&Packet>) -> Result<Vec<Packet>, String> {
@@ -335,7 +356,7 @@ impl Audio {
         if packet.is_none() {
             // 先排空滤波器尾部，再结束编码器，避免丢掉最后几十个采样。
             if let Some((_, mut rs)) = self.resampler.take() {
-                self.encode(&rs.finish(), &mut packets, &mut available)?;
+                self.encode_trimmed(&rs.process(&[], true)?, &mut packets, &mut available)?;
             }
             if self.opus_delay != 0 && self.sent > 0 {
                 // 补一个重叠窗才能取回末端声音，未使用的末包空间由 discard_padding 剪掉。
@@ -448,7 +469,7 @@ impl Audio {
             _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
         };
         let bytes = frame.format.bytes_per_sample();
-        let matrix = if frame.channels != self.channels && frame.channels.max(self.channels) > 2 {
+        let matrix = if frame.channels != self.channels {
             Some(
                 crate::convert::audio_matrix(
                     frame.channels,
@@ -465,32 +486,80 @@ impl Audio {
         } else {
             None
         };
+        // 同采样率的 16 位整数转换使用 Q15 权重，负样本也在加偏移后算术右移。
+        let fixed = rate == self.rate
+            && frame.format == SampleFormat::S16
+            && self.format == SampleFormat::S16;
+        let matrix = matrix.map(|mut m| {
+            if fixed {
+                for row in &mut m {
+                    let mut error = 0.;
+                    for w in row {
+                        let value = *w * 32768. + error;
+                        *w = value.round_ties_even();
+                        error = value - *w;
+                    }
+                }
+            }
+            m
+        });
         for group in frame.planes[0][..frame.samples * stride].chunks_exact(stride) {
             if let Some(m) = matrix.as_ref() {
                 for row in &m[..self.channels as usize] {
-                    let sample = group
-                        .chunks_exact(bytes)
-                        .zip(row)
-                        .map(|(b, w)| f64::from(read(b)) * w)
-                        .sum::<f64>();
-                    samples.push(sample as f32);
+                    let values = group.chunks_exact(bytes).zip(row);
+                    let value = if fixed {
+                        let sum = values
+                            .map(|(b, w)| i64::from(i16::from_le_bytes([b[0], b[1]])) * *w as i64)
+                            .sum::<i64>();
+                        ((sum + 16384) >> 15).clamp(-32768, 32767) as f32 / 32768.
+                    } else {
+                        values.map(|(b, w)| read(b) * *w as f32).sum::<f32>()
+                    };
+                    samples.push(value);
                 }
-                continue;
-            }
-            match (frame.channels, self.channels) {
-                (1, 2) => samples.extend([read(group); 2]),
-                (2, 1) => samples.push((read(group) + read(&group[bytes..])) * 0.5),
-                (a, b) if a == b => samples.extend(group.chunks_exact(bytes).map(read)),
-                (a, b) => return Err(format!("暂不支持从 {a} 声道混音到 {b} 声道")),
+            } else {
+                samples.extend(group.chunks_exact(bytes).map(read));
             }
         }
         if rate != self.rate {
-            let (_, rs) = self
-                .resampler
-                .get_or_insert_with(|| (rate, Resampler::new(rate, self.rate, self.channels)));
-            samples = rs.process(&samples);
+            let rs = match &mut self.resampler {
+                Some((_, rs)) => rs,
+                None => {
+                    &mut self
+                        .resampler
+                        .insert((
+                            rate,
+                            AudioResampler::new(rate, self.rate, self.channels, self.block_limit)?,
+                        ))
+                        .1
+                }
+            };
+            samples = rs.process(&samples, false)?;
         }
-        self.encode(&samples, packets, available)
+        self.encode_trimmed(&samples, packets, available)
+    }
+
+    fn encode_trimmed(
+        &mut self,
+        samples: &[f32],
+        packets: &mut Vec<Packet>,
+        available: &mut usize,
+    ) -> Result<(), String> {
+        let Some((skip, left)) = &mut self.output_trim else {
+            return self.encode(samples, packets, available);
+        };
+        let channels = usize::from(self.channels);
+        let n = (samples.len() / channels) as u64;
+        let first = n.min(*skip);
+        let count = (n - first).min(*left);
+        *skip -= first;
+        *left -= count;
+        self.done = *left == 0;
+        self.encode(
+            &samples[first as usize * channels..(first + count) as usize * channels],
+            packets,
+            available,
+        )
     }
 
     fn encode(
@@ -511,7 +580,9 @@ impl Audio {
                 let mut plane = Vec::with_capacity(samples.len() * self.format.bytes_per_sample());
                 for &s in samples {
                     if self.format == SampleFormat::S16 {
-                        plane.extend_from_slice(&((s * 32768.0).round() as i16).to_le_bytes());
+                        plane.extend_from_slice(
+                            &((s * 32768.0).round_ties_even() as i16).to_le_bytes(),
+                        );
                     } else {
                         plane.extend_from_slice(&s.to_le_bytes());
                     }
@@ -742,7 +813,8 @@ mod tests {
         packets.extend(tail);
         assert_eq!(packets.iter().map(|p| p.data.len()).sum::<usize>(), 240 * 4);
         assert_eq!(packets.iter().map(|p| p.duration).sum::<i64>(), 240);
-        assert_eq!(&packets[0].data[400..404], &packet([4000, 4000]).data);
+        // 原版单声道中置映射到左右声道各乘 1/√2，先衰减到 4000 再分配。
+        assert_eq!(&packets[0].data[400..404], &packet([2828, 2828]).data);
     }
 
     #[test]

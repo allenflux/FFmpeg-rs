@@ -881,7 +881,7 @@ static RIFF: Tables = Tables([RIFF_VIDEO.as_ptr(), RIFF_AUDIO.as_ptr(), null()])
 static WAVE: Tables = Tables([RIFF_AUDIO.as_ptr(), null(), null()]);
 pub(in crate::avformat) const fn for_name(name: &str) -> *const c_void {
     match name.as_bytes() {
-        b"mp4" | b"mov" => MOV.0.as_ptr().cast(),
+        b"mp4" | b"mov" | b"ipod" => MOV.0.as_ptr().cast(),
         b"avi" | b"matroska" => RIFF.0.as_ptr().cast(),
         b"wav" => WAVE.0.as_ptr().cast(),
         _ => null(),

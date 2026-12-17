@@ -150,6 +150,9 @@ unsafe extern "C" fn avformat_flush(p: *mut Context) -> i32 {
     // SAFETY: 清空所有待读包并重置解析器，保留已定位的文件位置。
     unsafe {
         let Some(c) = p.as_mut() else { return EINVAL };
+        if let Some(input) = c.input.as_mut() {
+            input.clear_packets();
+        }
         for mut pkt in c.extra.pictures.drain(..) {
             av_packet_unref(&mut pkt)
         }

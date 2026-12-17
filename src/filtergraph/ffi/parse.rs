@@ -84,6 +84,7 @@ unsafe fn endpoint(
         let p = &**list;
         if !p.next.is_null()
             || p.ctx.is_null()
+            || !(*graph).contexts.contains(&p.ctx)
             || (*p.ctx).graph != graph
             || p.pad < 0
             || text(p.name)? != label
@@ -109,7 +110,13 @@ unsafe fn parse(
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
         .map(|(s, _)| s);
-    let plan = Graph::parse(s, label.unwrap_or("in")).map_err(|_| EINVAL)?;
+    let plan = Graph::parse(s, label.unwrap_or("in")).map_err(|e| {
+        if e.is::<crate::filtergraph::UnknownFilter>() {
+            -i32::from_le_bytes(*b"\xf8FIL")
+        } else {
+            EINVAL
+        }
+    })?;
     if plan.uses[0] != 1 {
         return Err(EINVAL);
     }
@@ -170,12 +177,18 @@ unsafe fn append(
     if graph.is_null() {
         return EINVAL;
     }
-    // SAFETY: 图和端口在解析期间保持有效，失败只销毁本次新建的节点。
+    // SAFETY: 图和端口在解析期间保持有效。9.1 的 parse_ptr 遇错会释放
+    // 整张图上的节点，但原有 AVFilterInOut 链表仍由调用者释放。
     unsafe {
         let before = ((*graph).contexts.len(), (*graph).links.len());
         let ret = status(|| parse(graph, text(filters)?, inputs, outputs, defaults));
         if ret < 0 {
-            (*graph).rollback(before.0, before.1)
+            if defaults || ret == -i32::from_le_bytes(*b"\xf8FIL") {
+                (*graph).clear_session();
+                (*graph).rollback(0, 0);
+            } else {
+                (*graph).rollback(before.0, before.1)
+            }
         }
         ret
     }
@@ -255,15 +268,45 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
             }
         }
         let (source, sink) = (src.ok_or(EINVAL)?, dst.ok_or(EINVAL)?);
-        let params = (*source).params;
+        let mut params = (*source).params;
         let audio = (*(*source).filter).kind == "abuffer";
         if audio != ((*(*sink).filter).kind == "abuffersink") {
             return Err(EINVAL);
         }
-        if audio || params.format == 117 {
-            return frames::audio::linear(g, source, sink, audio);
+        if audio {
+            // 初始化后还可能经 parameters_set 更改采样率、声道数或时基。
+            frames::audio::parse(&mut params, "")?;
+            (*source).params = params;
+            return frames::audio::linear(g, source, sink, true);
         }
         let format = params.validate()?;
+        if params.format == 117 {
+            return frames::audio::linear(g, source, sink, audio);
+        }
+        // 空读时同一上游节点的请求会合并。分支在不同滤镜中分别激活时，
+        // 源端能观察到多次失败。堆叠滤镜重新创建输出帧，时长初始值为 0。
+        g.requests = 1;
+        g.branch_peak = 1;
+        for &ctx in &pending {
+            let c = &*ctx;
+            let kind = (*c.filter).kind;
+            if kind == "split" {
+                g.branch_peak = g.branch_peak.max(c.n_out as usize);
+            }
+            if matches!(kind, "hstack" | "vstack" | "xstack" | "overlay") {
+                g.stack |= kind != "overlay";
+                let mut sources = std::collections::BTreeSet::new();
+                for &link in &c.incoming[..c.n_in as usize] {
+                    sources.insert((*link).src);
+                }
+                let requests = if kind == "overlay" {
+                    c.n_in
+                } else {
+                    sources.len() as u32
+                };
+                g.requests = g.requests.max(requests);
+            }
+        }
         let mut slots = BTreeMap::from([((*source).outgoing[0], 0usize)]);
         let mut nodes = Vec::new();
         while !pending.is_empty() {
@@ -343,6 +386,14 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
         {
             return Err(EINVAL);
         }
+        // 自动插入的灰度转换只接受原版 swscale 协商支持的 YUV 矩阵。
+        if requested == 8 && params.format == 0 && g.contexts.len() == 2 {
+            match params.colorspace {
+                0..=2 | 4..=7 | 9 => {}
+                3 => return Err(EINVAL),
+                _ => return Err(-rustix::io::Errno::NOSYS.raw_os_error()),
+            }
+        }
         // 缩放保持显示宽高比，旋转交换像素宽高比，其余节点沿用主输入比例。
         let mut aspects = vec![params.sar; pipeline.dimensions.len()];
         for node in &graph.nodes {
@@ -382,14 +433,18 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
             link.side_data = params.side_data;
             link.nb_side_data = params.nb_side_data;
             link.sar = aspects[slot];
-            link.colorspace = params.colorspace;
-            link.color_range = if link.format == 8 {
-                2
+            if link.format == 8 {
+                // 灰度输出协商为全范围，链接不携带色度位置及彩色矩阵。
+                link.colorspace = 2;
+                link.color_range = 2;
+                link.alpha_mode = 0;
+                link.chroma_location = 0;
             } else {
-                params.color_range
-            };
-            link.alpha_mode = params.alpha_mode;
-            link.chroma_location = params.chroma_location;
+                link.colorspace = params.colorspace;
+                link.color_range = params.color_range;
+                link.alpha_mode = params.alpha_mode;
+                link.chroma_location = params.chroma_location;
+            }
         }
         g.pipeline = Some(pipeline);
         g.source = source;

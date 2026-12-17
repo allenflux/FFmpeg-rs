@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! 移植自 libavutil/mathematics.c 和 mem.c。
+//! 移植自 libavutil/mathematics.c、intmath.c 和 mem.c。
 //! 原算法版权归 Michael Niedermayer、Fabrice Bellard 等作者所有。
 #![forbid(unsafe_code)]
 
@@ -76,12 +76,25 @@ pub fn av_compare_mod(a: u64, b: u64, modulus: u64) -> i64 {
     }
 }
 
+/// 原版返回最高有效位的序号，零和一的序号均为零。
+pub fn av_log2(v: u32) -> i32 {
+    (v | 1).ilog2() as i32
+}
+
+pub fn av_log2_16bit(v: u32) -> i32 {
+    av_log2(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn boundaries() {
+        for (v, expected) in [(0, 0), (1, 0), (2, 1), (65535, 15), (u32::MAX, 31)] {
+            assert_eq!(av_log2(v), expected);
+            assert_eq!(av_log2_16bit(v), expected);
+        }
         let mut n = 10;
         assert_eq!(av_size_mult(usize::MAX, 2, Some(&mut n)), -22);
         assert_eq!(n, 10);

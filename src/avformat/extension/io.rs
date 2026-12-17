@@ -188,11 +188,13 @@ unsafe extern "C" fn avio_seek_time(p: *mut Avio, stream: i32, ts: i64, flags: i
         let ret = seek(io.opaque, stream, ts, flags);
         if ret >= 0 {
             io.eof = 0;
-            io.replay.clear();
+            io.reset_input();
             if let Some(pos) = io.seek {
                 let n = pos(io.opaque, 0, 1);
                 if n >= 0 {
                     io.pos = n
+                } else if n != i64::from(ENOSYS) {
+                    return n;
                 }
             }
         }
@@ -204,13 +206,29 @@ unsafe extern "C" fn avio_write_marker(p: *mut Avio, ts: i64, kind: i32) {
     // SAFETY: 刷新后更新下一个数据块的标记，回调在 Avio::write 中消费。
     unsafe {
         let Some(io) = p.as_mut() else { return };
+        if kind == 5 {
+            if io.used() >= io.min_packet_size.max(0) as usize
+                && let Err(e) = io.flush()
+            {
+                io.error = io_error(e);
+            }
+            return;
+        }
+        if io.write_type.is_none() {
+            return;
+        }
+        let kind = if kind == 2 && io.ignore != 0 { 3 } else { kind };
+        // 连续的头尾标记合并。普通数据只有在离开头尾区段时才需要刷新。
+        if (kind == 3 && !matches!(io.marker.0, 0 | 4))
+            || (matches!(kind, 0 | 4) && kind == io.marker.0)
+        {
+            return;
+        }
         if let Err(e) = io.flush() {
             io.error = io_error(e);
             return;
         }
-        if kind != 5 {
-            io.marker = (if kind == 2 && io.ignore != 0 { 3 } else { kind }, ts);
-        }
+        io.marker = (kind, ts);
     }
 }
 
@@ -254,7 +272,7 @@ unsafe extern "C" fn av_get_packet(io: *mut Avio, p: *mut Packet, n: i32) -> i32
     // SAFETY: 输出包必须未持有其他资源，写入初始空包后再填充数据。
     unsafe {
         p.write(Packet {
-            pos: (*io).pos,
+            pos: (*io).tell(),
             ..Packet::blank()
         });
         append_packet(io, p, n)
@@ -282,15 +300,50 @@ struct Probe {
 fn identify(bytes: &[u8], name: &[u8], mime: &[u8]) -> (*const InputFormat, i32) {
     let reg = crate::media::formats();
     let magic = reg.probe(bytes);
+    // 仅用解复用器公布的扩展名和 MIME 类型打分，不能直接复用封装器的输出提示。
     let extension = name
-        .rsplit(|&b| b == b'.')
-        .next()
-        .and_then(|b| std::str::from_utf8(b).ok());
-    let hint = extension.and_then(|s| reg.by_extension(&s.to_ascii_lowercase()));
-    let Some(format) = magic.or(hint) else {
+        .iter()
+        .rposition(|&b| b == b'.')
+        .map_or(&[][..], |i| &name[i + 1..]);
+    let ext = |list: &[u8]| {
+        list.split(|&x| x == b',')
+            .any(|s| s.eq_ignore_ascii_case(extension))
+    };
+    let hinted = if ext(b"mov,mp4,m4a,3gp,3g2,mj2,psp,m4v,m4b,ism,ismv,isma,f4v,avif,heic,heif") {
+        Some("mp4")
+    } else if ext(b"mp2,mp3,m2a,mpa") {
+        Some("mp3")
+    } else if ext(b"mkv,mk3d,mka,mks,webm") {
+        Some("matroska")
+    } else if ext(b"flac") {
+        Some("flac")
+    } else {
+        None
+    };
+    let typed = if mime.eq_ignore_ascii_case(b"audio/mpeg") {
+        Some("mp3")
+    } else if [
+        b"audio/webm".as_slice(),
+        b"audio/x-matroska",
+        b"video/webm",
+        b"video/x-matroska",
+    ]
+    .iter()
+    .any(|s| s.eq_ignore_ascii_case(mime))
+    {
+        Some("matroska")
+    } else {
+        None
+    };
+    let detected = magic.map(|f| match f.name {
+        "mov" => "mp4",
+        "webm" => "matroska",
+        n => n,
+    });
+    let Some(name) = detected.or(typed).or(hinted) else {
         return (null(), 0);
     };
-    let Ok(key) = CString::new(format.name) else {
+    let Ok(key) = CString::new(name) else {
         return (null(), 0);
     };
     // SAFETY: 查找使用本地零终止名称，返回静态描述。
@@ -298,17 +351,17 @@ fn identify(bytes: &[u8], name: &[u8], mime: &[u8]) -> (*const InputFormat, i32)
     if p.is_null() {
         return (null(), 0);
     }
-    let score = if magic.is_some() {
-        match format.name {
+    let base = if detected.is_some() {
+        match name {
             "mp3" => 51,
             "mpegts" => 50,
+            "wav" => 99,
             _ => 100,
         }
-    } else if !mime.is_empty() {
-        30
     } else {
-        1
+        i32::from(hinted == Some(name))
     };
+    let score = (base + 30 * i32::from(typed == Some(name))).min(100);
     (p, score)
 }
 #[unsafe(no_mangle)]
@@ -391,7 +444,7 @@ unsafe extern "C" fn av_probe_input_buffer2(
     // SAFETY: 上下文由调用者独占，探测完成后还原读位置或缓存无法回退的回调输入。
     unsafe {
         let Some(io) = p.as_mut() else { return EINVAL };
-        let start = io.pos;
+        let start = io.tell();
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(limit).is_err() || io.replay.try_reserve(limit).is_err() {
             return ENOMEM;
@@ -433,8 +486,9 @@ unsafe extern "C" fn av_probe_input_buffer2(
             }
         }
         if io.seekable == 0 || io.seek(SeekFrom::Start(start.max(0) as u64)).is_err() {
+            io.replay.truncate(io.replay_left);
             io.replay.extend(bytes.into_iter().rev());
-            io.pos = start;
+            io.replay_left = io.replay.len();
         }
         io.eof = 0;
         outcome
@@ -623,6 +677,9 @@ unsafe extern "C" fn avio_accept(p: *mut Avio, out: *mut *mut Avio) -> i32 {
         let (Some(io), Some(slot)) = (p.as_mut(), out.as_mut()) else {
             return EINVAL;
         };
+        if matches!(io.storage, Storage::File(_)) {
+            return -9; // AVERROR(EBADF)，普通文件没有监听操作，保留原输出槽。
+        }
         *slot = null_mut();
         let Storage::Listener(server) = &io.storage else {
             return ENOSYS;
@@ -649,6 +706,10 @@ unsafe extern "C" fn avio_handshake(p: *mut Avio) -> i32 {
     let Some(io) = (unsafe { p.as_ref() }) else {
         return EINVAL;
     };
+    if matches!(io.storage, Storage::File(_)) {
+        // 本地文件打开后即可直接读写，不需要额外握手。
+        return 0;
+    }
     let Storage::Socket(s) = &io.storage else {
         return ENOSYS;
     };

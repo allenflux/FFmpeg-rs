@@ -736,6 +736,10 @@ unsafe fn transfer(dst: *mut AvFrame, src: *const AvFrame) -> Result<()> {
         let input = src.as_ref().ok_or(EINVAL)?;
         let output = dst.as_ref().ok_or(EINVAL)?;
         let upload = !output.hw_frames_ctx.is_null();
+        // 两个软件帧之间没有设备传输后端，调用者应改用普通帧复制。
+        if !upload && input.hw_frames_ctx.is_null() {
+            return Err(ENOSYS);
+        }
         if upload && !input.hw_frames_ctx.is_null() {
             #[cfg(nvidia)]
             {
@@ -906,6 +910,9 @@ unsafe fn map_frame(dst: *mut AvFrame, src: *const AvFrame, flags: i32) -> Resul
             || target.data.iter().any(|p| !p.is_null())
         {
             return Err(EINVAL);
+        }
+        if source.hw_frames_ctx.is_null() && target.hw_frames_ctx.is_null() {
+            return Err(ENOSYS);
         }
         let (frames, layout, _) = surface(source)?;
         if !target.hw_frames_ctx.is_null() {

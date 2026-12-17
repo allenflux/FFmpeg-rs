@@ -6,11 +6,14 @@
  * 对照原库时将 -Ltarget/debug -lffmpeg_rs 替换为原库目录和 -lavdevice -lavformat -lavcodec -lavutil，并配置对应动态库搜索路径。 */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+#include <libavcodec/avcodec.h>
 #include <libavdevice/avdevice.h>
 #include <libavformat/demux.h>
 #include <libavformat/mux.h>
 #include <libavformat/avformat_internal.h>
 #include <libavutil/mem.h>
+#include <libavutil/hwcontext.h>
 static int notify(AVFormatContext *ctx, int id, void *msg, size_t len){
     return ctx && msg && len==4 ? id : -1;
 }
@@ -32,6 +35,13 @@ static const AVClass oc={.class_name="sample screen",.item_name=av_default_item_
 static const FFInputFormat input={.p={.name="testmic",.flags=AVFMT_NOFILE,.priv_class=&ic},.get_device_list=list};
 static const FFOutputFormat output={.p={.name="testdisp",.flags=AVFMT_NOFILE,.priv_class=&oc},.get_device_list=list,.control_message=notify,.get_output_timestamp=stamp};
 int main(void){
+    // 不伪造硬件上下文，只核对无设备时的分配和软件解码器能力查询。
+    assert(!av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_NONE));
+    AVHWFramesConstraints *caps=NULL;
+    av_hwframe_constraints_free(&caps);
+    assert(!caps);
+    const AVCodec *pcm=avcodec_find_decoder(AV_CODEC_ID_PCM_S16LE);
+    assert(pcm && !avcodec_get_hw_config(pcm,0));
     static const FFOutputFormat *const outs[]={&output,NULL};
     static const FFInputFormat *const ins[]={&input,NULL};
     avpriv_register_devices(outs,ins);
@@ -55,6 +65,11 @@ int main(void){
     avdevice_free_list_devices(&l);
     AVFormatContext *ctx=avformat_alloc_context();
     ctx->oformat=&output.p;
+    assert(avdevice_list_devices(ctx,&l)==1);
+    assert(l && l->default_device==0 && l->nb_devices==1);
+    assert(!strcmp(l->devices[0]->device_description,"sample device"));
+    avdevice_free_list_devices(&l);
+    assert(!l);
     ctx->control_message_cb=notify;
     int msg=7;
     assert(avdevice_app_to_dev_control_message(ctx,42,&msg,4)==42);

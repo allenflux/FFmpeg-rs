@@ -44,6 +44,16 @@ fn label(text: &mut &str) -> Result<String> {
     Ok(label.to_owned())
 }
 
+#[derive(Debug)]
+struct UnknownFilter(String);
+
+impl std::fmt::Display for UnknownFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "不支持的视频滤镜 {}", self.0)
+    }
+}
+impl std::error::Error for UnknownFilter {}
+
 fn arity(name: &str, args: &str) -> Result<(usize, usize)> {
     let count = |key: &str| -> Result<usize> {
         let s = args.strip_prefix(key).unwrap_or(args);
@@ -62,7 +72,7 @@ fn arity(name: &str, args: &str) -> Result<(usize, usize)> {
         "anull" | "volume" | "null" | "scale" | "crop" | "pad" | "hflip" | "vflip"
         | "transpose" | "format" | "negate" | "gray" | "grayscale" | "setrange" | "fade"
         | "setpts" | "select" | "fps" | "thumbnail" => (1, 1),
-        _ => return Err(format!("不支持的视频滤镜 {name}").into()),
+        _ => return Err(UnknownFilter(name.to_owned()).into()),
     })
 }
 

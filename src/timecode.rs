@@ -34,7 +34,7 @@ unsafe extern "C" fn av_timecode_init(
     rate: Q,
     flags: u32,
     start: i32,
-    _log: *mut c_void,
+    log: *mut c_void,
 ) -> i32 {
     if t.is_null() {
         return -22;
@@ -49,11 +49,35 @@ unsafe extern "C" fn av_timecode_init(
             fps: fps as u32,
         })
     }
-    if fps <= 0 || flags & 1 != 0 && fps % 30 != 0 {
-        -22
-    } else {
-        0
+    // SAFETY: 日志上下文由调用方提供，整数参数对应格式串中的两个分量。
+    unsafe {
+        if fps <= 0 {
+            crate::utility::log::av_log(
+                log,
+                16,
+                c"Valid timecode frame rate must be specified. Minimum value is 1\n".as_ptr(),
+            );
+            return -22;
+        }
+        if flags & 1 != 0 && fps % 30 != 0 {
+            crate::utility::log::av_log(
+                log,
+                16,
+                c"Drop frame is only allowed with multiples of 30000/1001 FPS\n".as_ptr(),
+            );
+            return -22;
+        }
+        if av_timecode_check_frame_rate(rate) < 0 {
+            crate::utility::log::av_log(
+                log,
+                24,
+                c"Using non-standard frame rate %d/%d\n".as_ptr(),
+                rate.num,
+                rate.den,
+            );
+        }
     }
+    0
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_timecode_init_from_components(
@@ -102,6 +126,17 @@ unsafe extern "C" fn av_timecode_init_from_string(
     }
     // SAFETY: 字符串以零结尾，解析过程只读。
     let mut text = unsafe { CStr::from_ptr(input) }.to_bytes();
+    let invalid = || {
+        // SAFETY: 错误消息不需要额外参数，日志上下文在当前调用中有效。
+        unsafe {
+            crate::utility::log::av_log(
+                log,
+                16,
+                c"Unable to parse timecode, syntax: hh:mm:ss[:;.]ff\n".as_ptr(),
+            );
+        }
+        -1094995529
+    };
     let mut num = [0; 4];
     let mut flags = 0;
     for (i, d) in num.iter_mut().enumerate() {
@@ -118,16 +153,16 @@ unsafe extern "C" fn av_timecode_init_from_string(
             .ok()
             .and_then(|s| s.parse().ok())
         else {
-            return -1094995529;
+            return invalid();
         };
         *d = v;
         if i < 3 {
             let Some((&sep, rest)) = text[n..].split_first() else {
-                return -1094995529;
+                return invalid();
             };
             if sep != b':' {
                 if i != 2 {
-                    return -1094995529;
+                    return invalid();
                 }
                 flags = 1
             }

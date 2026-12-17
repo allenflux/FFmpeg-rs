@@ -312,14 +312,56 @@ struct RawGraph {
     commands: VecDeque<commands::Command>,
     audio: bool,
     audio_offset: i32,
+    audio_peek: Option<frames::OwnedFrame>,
     source: *mut Context,
     sink: *mut Context,
     queue: VecDeque<frames::OwnedFrame>,
     eof: bool,
     failed: u32,
+    limits: [Option<u32>; 5],
+    peeked: bool,
+    ready: usize,
+    requests: u32,
+    stack: bool,
+    branch_peak: usize,
 }
 
 impl RawGraph {
+    // 接收端预览的帧已从连线队列取出，后续读取仍应获得同一引用。
+    fn queued(&self) -> usize {
+        self.queue.len().saturating_sub(usize::from(self.peeked))
+    }
+
+    fn queue_limit(&self) -> usize {
+        let n = self.limits[usize::from(self.audio)].unwrap_or(self.max_buffered_frames);
+        if n == 0 { usize::MAX } else { n as usize }
+    }
+
+    fn clear_session(&mut self) {
+        for &link in &self.links {
+            // SAFETY: 这些链接都由图独占。源端可能即将释放，在此撤销下游借用。
+            unsafe {
+                (*link).side_data = null_mut();
+                (*link).nb_side_data = 0;
+            }
+        }
+        self.pipeline = None;
+        self.queue.clear();
+        self.commands.clear();
+        self.audio = false;
+        self.audio_offset = 0;
+        self.audio_peek = None;
+        self.source = null_mut();
+        self.sink = null_mut();
+        self.eof = false;
+        self.failed = 0;
+        self.ready = 0;
+        self.peeked = false;
+        self.requests = 1;
+        self.stack = false;
+        self.branch_peak = 1;
+    }
+
     fn refresh(&mut self) {
         self.nb_filters = self.contexts.len() as u32;
         self.filters = if self.contexts.is_empty() {
@@ -385,10 +427,13 @@ unsafe extern "C" fn avfilter_graph_set_max_buffered_frames(
     let Some(g) = (unsafe { graph.as_mut() }) else {
         return EINVAL;
     };
-    if !(0..=1).contains(&media) {
+    if !(0..5).contains(&media) {
         return EINVAL;
     }
-    g.max_buffered_frames = n;
+    if n != 0 && media == i32::from(g.audio) && g.queued() > n as usize {
+        return EINVAL;
+    }
+    g.limits[media as usize] = Some(n);
     0
 }
 
@@ -785,8 +830,8 @@ unsafe extern "C" fn av_buffersrc_parameters_set(ctx: *mut Context, param: *cons
             s.hardware = reference.cast();
         }
         if let Some(data) = owner {
-            s.side_data = (*data.0).side_data.cast();
-            s.nb_side_data = (*data.0).nb_side_data;
+            s.side_data = (*data.ptr).side_data.cast();
+            s.nb_side_data = (*data.ptr).nb_side_data;
             c.side_owner = Some(data)
         }
         if p.sample_rate > 0 {
@@ -832,14 +877,7 @@ unsafe extern "C" fn avfilter_free(p: *mut Context) {
         let Some(i) = g.contexts.iter().position(|&c| c == p) else {
             return;
         };
-        g.pipeline = None;
-        g.audio = false;
-        g.audio_offset = 0;
-        g.queue.clear();
-        g.eof = false;
-        g.failed = 0;
-        g.source = null_mut();
-        g.sink = null_mut();
+        g.clear_session();
         g.links.retain(|&link| {
             if (*link).src != p && (*link).dst != p {
                 return true;

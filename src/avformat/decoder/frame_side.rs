@@ -296,7 +296,13 @@ unsafe fn duplicate(
         if deep && device_buffer(s.buf) {
             return Err(ENOSYS);
         }
-        if s.size > 0 && s.data.is_null() {
+        if s.size > 0
+            && (s.data.is_null()
+                || s.buf
+                    .as_ref()
+                    .is_some_and(|b| !b.covers(s.data.addr(), s.size))
+                || (deep && crate::gpu::is_surface(s.data)))
+        {
             return Err(EINVAL);
         }
         let mut buf = if deep {
@@ -366,6 +372,12 @@ pub(super) unsafe fn copy(dst: &mut AvFrame, src: &AvFrame, deep: bool) -> Resul
     unsafe {
         for i in 0..src.nb_side_data {
             let item = (*src.side_data.add(i as usize)).cast::<Entry>();
+            // PANSCAN 使用原始画面坐标，跨尺寸复制属性时必须丢弃。
+            if (src.width != dst.width || src.height != dst.height)
+                && item.as_ref().is_some_and(|s| s.kind == 0)
+            {
+                continue;
+            }
             if let Err(code) =
                 duplicate(&mut dst.side_data, &mut dst.nb_side_data, item, deep, None)
             {

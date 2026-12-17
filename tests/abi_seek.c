@@ -1,4 +1,4 @@
-/* 使用原 9.1.git 头文件验证 MP4 索引定位，只链接 Rust 库。 */
+/* 同一个程序分别链接 9.1.git 基线和 Rust 库，验证 MP4 索引定位。 */
 #include <assert.h>
 #include <inttypes.h>
 #include <stddef.h>
@@ -40,12 +40,27 @@ int main(int argc, char **argv)
     assert(av_seek_frame(ctx, v, first, AVSEEK_FLAG_BACKWARD) == 0);
     assert(next_video(ctx, pkt, v, 1) == first);
     /* 无效区间、流号和未支持的定位方式均不应改变读取位置。 */
-    assert(avformat_seek_file(ctx, v, second, first, second, 0) == AVERROR(EINVAL));
+    assert(avformat_seek_file(ctx, v, second, first, second, 0) == -1);
     assert(av_seek_frame(ctx, -2, first, 0) == AVERROR(EINVAL));
-    assert(av_seek_frame(ctx, v, first, AVSEEK_FLAG_BYTE) == AVERROR(ENOSYS));
+    assert(av_seek_frame(ctx, v, first, AVSEEK_FLAG_BYTE) == -1);
     assert(next_video(ctx, pkt, v, 0) == second);
+    /* MOV 对 ANY 也使用 DTS 索引。B 帧可使落点的视频 PTS 与请求值不同。 */
+    const AVIndexEntry *entry = avformat_index_get_entry(ctx->streams[v], 0);
+    assert(entry);
+    int64_t dts = second - (first - entry->timestamp);
+    int index = av_index_search_timestamp(ctx->streams[v], dts, AVSEEK_FLAG_ANY);
+    entry = avformat_index_get_entry(ctx->streams[v], index);
+    assert(entry);
+    int64_t expected = entry->timestamp;
     assert(avformat_seek_file(ctx, v, second, second, second, AVSEEK_FLAG_ANY) == 0);
-    assert(next_video(ctx, pkt, v, 0) == second);
+    for (;;) {
+        assert(av_read_frame(ctx, pkt) == 0);
+        if (pkt->stream_index == v) break;
+        av_packet_unref(pkt);
+    }
+    assert(pkt->dts == expected);
+    printf("any pts=%" PRId64 " dts=%" PRId64 "\n", pkt->pts, pkt->dts);
+    av_packet_unref(pkt);
     assert(av_seek_frame(ctx, v, first, 0) == 0);
     assert(next_video(ctx, pkt, v, 1) == first);
     int64_t us = av_rescale_q(first, ctx->streams[v]->time_base, AV_TIME_BASE_Q);

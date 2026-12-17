@@ -18,7 +18,7 @@ for arch in "$@"; do
     for file in README.md NOTICE; do if test -f "$file"; then cp "$file" "$dir/"; fi; done
     if test -f rust/MAP.md; then
         mkdir -p "$dir/rust"
-        cp rust/MAP.md rust/VALIDATION.md rust/exports.txt "$dir/rust/"
+        cp rust/MAP.md rust/VALIDATION.md rust/ENDURANCE.md rust/unreferenced-client-symbols.txt rust/exports.txt "$dir/rust/"
     fi
     tar -czf "$dir.tar.gz" -C target "ffmpeg-rs-linux-$arch"
 done

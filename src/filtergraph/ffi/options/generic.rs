@@ -173,6 +173,78 @@ unsafe fn objects(obj: *mut c_void, flags: i32) -> Vec<*mut c_void> {
     all.reverse();
     all
 }
+// 依照回调顺序深度优先查找。类图可能有环，另对深度和回调次数设置上界。
+struct Search<'a> {
+    name: &'a CStr,
+    unit: Option<&'a CStr>,
+    required: i32,
+    flags: i32,
+    path: [usize; 64],
+    budget: usize,
+    owner: Option<*mut c_void>,
+}
+impl Search<'_> {
+    unsafe fn find(&mut self, obj: *mut c_void, depth: usize) -> Option<*const Descriptor> {
+        // SAFETY: 对象和类由调用方保持有效，模拟对象只读首个类指针，递归返回前子类指针始终在栈上。
+        unsafe {
+            let c = class(obj)?;
+            let fake = self.flags & 2 != 0;
+            let id = if fake {
+                ptr::from_ref(c).addr()
+            } else {
+                obj.addr()
+            };
+            if depth >= self.path.len() || self.path[..depth].contains(&id) {
+                return None;
+            }
+            self.path[depth] = id;
+            if self.flags & 1 != 0 {
+                let mut cursor = null_mut();
+                while self.budget > 0 {
+                    self.budget -= 1;
+                    let child;
+                    let next = if fake {
+                        child = av_opt_child_class_iterate(c, &mut cursor);
+                        if child.is_null() {
+                            break;
+                        }
+                        ptr::from_ref(&child).cast_mut().cast()
+                    } else {
+                        cursor = av_opt_child_next(obj, cursor);
+                        if cursor.is_null() {
+                            break;
+                        }
+                        cursor
+                    };
+                    if let Some(found) = self.find(next, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            for p in descriptors(obj) {
+                let d = &*p;
+                if d.flags & self.required == self.required
+                    && CStr::from_ptr(d.name) == self.name
+                    && match self.unit {
+                        None => d.kind != 11,
+                        Some(unit) => {
+                            d.kind == 11 && !d.unit.is_null() && CStr::from_ptr(d.unit) == unit
+                        }
+                    }
+                {
+                    // 递归查找子类时原版不向下传递输出槽，直接查找模拟对象才将它置空。
+                    if !fake {
+                        self.owner = Some(obj);
+                    } else if depth == 0 {
+                        self.owner = Some(null_mut());
+                    }
+                    return Some(p);
+                }
+            }
+            None
+        }
+    }
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_find2(
     obj: *mut c_void,
@@ -185,32 +257,24 @@ unsafe extern "C" fn av_opt_find2(
     if name.is_null() {
         return null();
     }
-    // SAFETY: 对象树及名称在查找期间有效；模拟对象仅可读类定义，不回传可写地址。
+    // SAFETY: 名称、可选单位和对象树在当前调用有效，模拟对象不回传可写地址。
     unsafe {
-        if !target.is_null() {
-            *target = null_mut()
+        let mut search = Search {
+            name: CStr::from_ptr(name),
+            unit: (!unit.is_null()).then(|| CStr::from_ptr(unit)),
+            required,
+            flags,
+            path: [0; 64],
+            budget: MAX_OPTIONS,
+            owner: None,
+        };
+        let option = search.find(obj, 0).unwrap_or(null());
+        if !target.is_null()
+            && let Some(owner) = search.owner
+        {
+            *target = owner;
         }
-        for current in objects(obj, flags) {
-            for p in descriptors(current) {
-                let d = &*p;
-                if d.flags & required == required
-                    && CStr::from_ptr(d.name) == CStr::from_ptr(name)
-                    && if unit.is_null() {
-                        d.kind != 11
-                    } else {
-                        d.kind == 11
-                            && !d.unit.is_null()
-                            && CStr::from_ptr(d.unit) == CStr::from_ptr(unit)
-                    }
-                {
-                    if !target.is_null() && flags & 2 == 0 {
-                        *target = current
-                    }
-                    return p;
-                }
-            }
-        }
-        null()
+        option
     }
 }
 #[unsafe(no_mangle)]
@@ -300,6 +364,7 @@ impl Descriptor {
             "false" | "no" | "off" if self.kind == 18 => 0.0,
             "auto" if self.kind == 18 => -1.0,
             "none" if self.kind == 1 => 0.0,
+            "none" if matches!(self.kind, 13 | 14) => -1.0,
             "all" if self.kind == 1 => u32::MAX as f64,
             // SAFETY: 默认值从当前选项的活动联合体字段读取。
             "default" => unsafe { self.initial()? }.parse().map_err(|_| EINVAL)?,
@@ -483,7 +548,20 @@ impl Descriptor {
             Ok(match self.kind {
                 k if k & ARRAY != 0 => arrays::format(self, p)?,
                 1 => format!("0x{:08X}", p.cast::<u32>().read_unaligned()),
-                2 | 13 | 14 => p.cast::<i32>().read_unaligned().to_string(),
+                2 => p.cast::<i32>().read_unaligned().to_string(),
+                13 | 14 => {
+                    let format = p.cast::<i32>().read_unaligned();
+                    let name = if self.kind == 13 {
+                        crate::convert::image::av_get_pix_fmt_name(format)
+                    } else {
+                        av_get_sample_fmt_name(format)
+                    };
+                    if name.is_null() {
+                        "none".into()
+                    } else {
+                        text(name)?.to_owned()
+                    }
+                }
                 18 => match p.cast::<i32>().read_unaligned() {
                     0 => "false",
                     1 => "true",
@@ -625,23 +703,67 @@ pub(super) unsafe fn set_binary(
     }
 }
 
+// 保留字段原值，避免大整数经浮点中转精度丢失，也避免将格式名称重新解析为枚举。
+pub(super) enum Number {
+    Integer(i64),
+    Float(f64),
+    Rational(Ratio),
+    Pixel(i32),
+}
+impl Number {
+    pub(super) fn integer(self) -> i64 {
+        match self {
+            Self::Integer(v) => v,
+            other => other.real() as i64,
+        }
+    }
+    pub(super) fn real(self) -> f64 {
+        match self {
+            Self::Integer(v) => v as f64,
+            Self::Float(v) => v,
+            Self::Rational(q) => f64::from(q.num) / f64::from(q.den),
+            Self::Pixel(v) => f64::from(v),
+        }
+    }
+    pub(super) fn rational(self) -> Ratio {
+        match self {
+            Self::Rational(q) => q,
+            Self::Integer(v) if i32::try_from(v).is_ok() => Ratio {
+                num: v as i32,
+                den: 1,
+            },
+            other => {
+                let value = other.real();
+                let mut q = crate::utility::av_d2q(value, 1 << 24);
+                if (q.num == 0 || q.den == 0) && value != 0.0 {
+                    q = crate::utility::av_d2q(value, i32::MAX);
+                }
+                Ratio {
+                    num: q.num,
+                    den: q.den,
+                }
+            }
+        }
+    }
+}
 pub(super) unsafe fn numeric(
     obj: *const c_void,
     name: *const c_char,
     flags: i32,
-) -> Fallible<String> {
-    // SAFETY: 读取字段的原始数值，避免字符串格式化引入浮点舍入误差。
+) -> Fallible<Number> {
+    // SAFETY: 只按查找得到的描述符类型读取字段，未支持的类型不解引用。
     unsafe {
         let (d, p) = locate(obj.cast_mut(), name, flags, false)?;
         Ok(match d.kind {
-            1 | 18 => p.cast::<i32>().read_unaligned().to_string(),
-            4 => p.cast::<f64>().read_unaligned().to_string(),
-            5 => p.cast::<f32>().read_unaligned().to_string(),
-            7 | 15 => {
-                let q = p.cast::<Ratio>().read_unaligned();
-                (q.num as f64 / q.den as f64).to_string()
-            }
-            _ => d.read(p)?,
+            1 | 20 => Number::Integer(i64::from(p.cast::<u32>().read_unaligned())),
+            2 | 14 | 18 => Number::Integer(i64::from(p.cast::<i32>().read_unaligned())),
+            3 | 10 | 16 => Number::Integer(p.cast::<i64>().read_unaligned()),
+            4 => Number::Float(p.cast::<f64>().read_unaligned()),
+            5 => Number::Float(f64::from(p.cast::<f32>().read_unaligned())),
+            7 => Number::Rational(p.cast::<Ratio>().read_unaligned()),
+            13 => Number::Pixel(p.cast::<i32>().read_unaligned()),
+            // 9.1 的 get_video_rate 沿用 get_q 的数值读取路径，不接受 VIDEO_RATE 字段。
+            _ => return Err(EINVAL),
         })
     }
 }

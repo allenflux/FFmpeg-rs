@@ -47,10 +47,13 @@ struct Format {
     precision: Option<usize>,
 }
 
-fn decimal(input: &mut &[u8]) -> usize {
-    let mut n = 0;
+fn decimal(input: &mut &[u8], limit: usize) -> usize {
+    let mut n = 0usize;
     while let [d @ b'0'..=b'9', tail @ ..] = *input {
-        n = (n * 10 + usize::from(*d - b'0')).min(LIMIT);
+        n = n
+            .saturating_mul(10)
+            .saturating_add(usize::from(*d - b'0'))
+            .min(limit);
         *input = tail;
     }
     n
@@ -64,7 +67,7 @@ fn take(s: &mut &[u8], token: &[u8]) -> bool {
     }
 }
 
-unsafe fn parse(s: &mut &[u8], args: &mut VaList<'_>) -> Format {
+unsafe fn parse(s: &mut &[u8], args: &mut VaList<'_>, limit: usize) -> Format {
     let mut f = Format::default();
     loop {
         match s.first() {
@@ -82,18 +85,18 @@ unsafe fn parse(s: &mut &[u8], args: &mut VaList<'_>) -> Format {
         // SAFETY: 宽度由星号指定，仅读取相应的 int 实参。
         let width = unsafe { args.next_arg::<i32>() };
         f.left |= width < 0;
-        (width.unsigned_abs() as usize).min(LIMIT)
+        (width.unsigned_abs() as usize).min(limit)
     } else {
-        decimal(s)
+        decimal(s, limit)
     };
     if take(s, b".") {
         f.precision = if take(s, b"*") {
             // SAFETY: 动态精度的实参类型必须为 int。
             usize::try_from(unsafe { args.next_arg::<i32>() })
                 .ok()
-                .map(|p| p.min(LIMIT))
+                .map(|p| p.min(limit))
         } else {
-            Some(decimal(s))
+            Some(decimal(s, limit))
         };
     }
     f
@@ -146,34 +149,84 @@ fn float(v: f64, kind: u8, precision: usize, alternate: bool) -> String {
     text
 }
 
-fn pad(output: &mut Vec<u8>, byte: u8, count: usize) {
-    output.resize((output.len() + count).min(LIMIT), byte)
+// 输出容量与逻辑长度分开计算。短缓冲区及只计数模式下，即使宽度为数百万，
+// 也不必为填充字符分配同样大的临时数组。
+struct Text {
+    data: Vec<u8>,
+    limit: usize,
+    total: usize,
 }
+
+impl Text {
+    fn room(&mut self, count: usize) -> usize {
+        self.total = self.total.saturating_add(count);
+        let n = count.min(self.limit.saturating_sub(self.data.len()));
+        if self.data.try_reserve(n).is_err() {
+            self.limit = self.data.len();
+            return 0;
+        }
+        n
+    }
+    fn put(&mut self, bytes: &[u8]) {
+        let n = self.room(bytes.len());
+        self.data.extend_from_slice(&bytes[..n]);
+    }
+    fn pad(&mut self, byte: u8, count: usize) {
+        let n = self.room(count);
+        self.data.resize(self.data.len() + n, byte);
+    }
+}
+
 fn append(output: &mut Vec<u8>, s: &[u8]) {
     output.extend_from_slice(&s[..s.len().min(LIMIT - output.len())])
 }
 
 /// 调用者按 printf 的实参提升规则传入参数。未知格式立即停止，避免错误解释后续指针。
-pub(crate) unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
+pub(crate) unsafe fn body(fmt: *const c_char, args: VaList<'_>) -> Vec<u8> {
+    // SAFETY: 仅日志使用固定截断上限，达到上限后不再扫描剩余参数。
+    unsafe { render(fmt, args, LIMIT, false).0 }
+}
+
+pub(crate) unsafe fn text(
+    fmt: *const c_char,
+    args: VaList<'_>,
+    capacity: usize,
+) -> (Vec<u8>, usize) {
+    let budget = (crate::limits::memory_bytes() / 16).min(16 << 20);
+    // SAFETY: 调用者保证实参和格式串一致。文本接口需要知道未截断时的长度。
+    unsafe { render(fmt, args, capacity.min(budget), true) }
+}
+
+unsafe fn render(
+    fmt: *const c_char,
+    mut args: VaList<'_>,
+    limit: usize,
+    count_all: bool,
+) -> (Vec<u8>, usize) {
+    let mut out = Text {
+        data: Vec::new(),
+        total: 0,
+        limit,
+    };
     if fmt.is_null() {
-        return out;
+        return (out.data, 0);
     }
+    let max_field = if count_all { i32::MAX as usize } else { LIMIT };
     // SAFETY: 非空格式串在本次调用期间有效且以 NUL 结尾。
     let mut s = unsafe { CStr::from_ptr(fmt) }.to_bytes();
-    while !s.is_empty() && out.len() < LIMIT {
+    while !s.is_empty() && (count_all || out.total < limit) {
         let n = s.iter().position(|b| *b == b'%').unwrap_or(s.len());
-        append(&mut out, &s[..n]);
+        out.put(&s[..n]);
         if n == s.len() {
             break;
         }
         s = &s[n + 1..];
         if take(&mut s, b"%") {
-            append(&mut out, b"%");
+            out.put(b"%");
             continue;
         }
         // SAFETY: 按照格式串读取调用方匹配的宽度和精度实参。
-        let f = unsafe { parse(&mut s, &mut args) };
+        let f = unsafe { parse(&mut s, &mut args, max_field) };
         let size = if take(&mut s, b"ll")
             || take(&mut s, b"l")
             || take(&mut s, b"j")
@@ -200,6 +253,7 @@ pub(crate) unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
             ""
         };
         let mut zeros = 0usize;
+        let mut string = None;
         let mut zero_pad = f.zero && !f.left;
         // SAFETY: 仅按已识别的长度修饰符和类型读入对应的实参；浮点数已提升为 double。
         let bytes = unsafe {
@@ -213,21 +267,24 @@ pub(crate) unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
                     prefix = "";
                     zero_pad = false;
                     let p = args.next_arg::<*const c_char>();
-                    let max = f.precision.unwrap_or(LIMIT).min(LIMIT - out.len());
-                    if p.is_null() {
-                        b"(null)"[..6.min(max)].to_vec()
+                    let max = f.precision.unwrap_or(max_field).min(if count_all {
+                        max_field
                     } else {
-                        // 指定最大长度时，%s 的实参不一定包含结尾的 NUL。
-                        let mut data = Vec::new();
-                        for i in 0..max {
-                            let b = p.add(i).read() as u8;
-                            if b == 0 {
-                                break;
-                            }
-                            data.push(b)
+                        limit.saturating_sub(out.total)
+                    });
+                    string = Some(if p.is_null() {
+                        &b"(null)"[..6.min(max)]
+                    } else if count_all && f.precision.is_none() {
+                        CStr::from_ptr(p).to_bytes()
+                    } else {
+                        // 带精度的 %s 可以是未补零字节串，最多读取指定长度。
+                        let mut n = 0;
+                        while n < max && p.add(n).read() != 0 {
+                            n += 1;
                         }
-                        data
-                    }
+                        std::slice::from_raw_parts(p.cast::<u8>(), n)
+                    });
+                    Vec::new()
                 }
                 b'p' => {
                     prefix = "0x";
@@ -272,7 +329,13 @@ pub(crate) unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
                         zero_pad = false;
                         zeros = p.saturating_sub(text.len());
                     }
-                    if value == 0 && f.precision == Some(0) {
+                    // 八进制的 # 只要求首字符为零。精度已经补零时不再添加前缀，
+                    // 数值和精度同时为零时仍要写出一个零。
+                    let octal = kind == b'o' && f.alternate;
+                    if octal && zeros > 0 {
+                        prefix = "";
+                    }
+                    if value == 0 && f.precision == Some(0) && !octal {
                         Vec::new()
                     } else {
                         text.into_bytes()
@@ -286,37 +349,51 @@ pub(crate) unsafe fn body(fmt: *const c_char, mut args: VaList<'_>) -> Vec<u8> {
                     float(n.abs(), kind, f.precision.unwrap_or(6), f.alternate).into_bytes()
                 }
                 _ => {
-                    append(&mut out, b"[unsupported format]");
+                    out.put(b"[unsupported format]");
                     break;
                 }
             }
         };
+        let bytes = string.unwrap_or(&bytes);
         let remaining = f.width.saturating_sub(prefix.len() + bytes.len() + zeros);
         if !zero_pad && !f.left {
-            pad(&mut out, b' ', remaining)
+            out.pad(b' ', remaining)
         }
-        append(&mut out, prefix.as_bytes());
-        pad(&mut out, b'0', zeros + if zero_pad { remaining } else { 0 });
-        append(&mut out, &bytes);
+        out.put(prefix.as_bytes());
+        out.pad(b'0', zeros + if zero_pad { remaining } else { 0 });
+        out.put(bytes);
         if f.left {
-            pad(&mut out, b' ', remaining)
+            out.pad(b' ', remaining)
         }
     }
-    out
+    (out.data, out.total)
 }
 
 unsafe fn context(ctx: *mut c_void) -> Vec<u8> {
     let mut name = Vec::new();
-    // SAFETY: 对象及其类必须遵守 AVClass 布局，回调返回有效的静态或对象内字符串。
+    // SAFETY: 同步回调期间外部对象及其父对象均遵守 AVClass 布局。
     unsafe {
-        if let Some(c) = class(ctx) {
-            let item = c.item.map_or(c.name, |f| f(ctx));
+        let Some(c) = class(ctx) else { return name };
+        let mut emit = |obj: *mut c_void, cls: &super::LogClass| {
+            let item = cls.item.map_or(cls.name, |f| f(obj));
             if !item.is_null() {
                 append(&mut name, b"[");
                 append(&mut name, CStr::from_ptr(item).to_bytes());
-                append(&mut name, format!(" @ {ctx:p}] ").as_bytes());
+                append(&mut name, format!(" @ {obj:p}] ").as_bytes());
+            }
+        };
+        // 原版只显示直接父级，不能递归遍历可能成环的对象图。
+        if c.parent > 0 {
+            let parent = ctx
+                .cast::<u8>()
+                .add(c.parent as usize)
+                .cast::<*mut c_void>()
+                .read_unaligned();
+            if let Some(cls) = class(parent) {
+                emit(parent, cls);
             }
         }
+        emit(ctx, c);
     }
     name
 }
@@ -508,6 +585,10 @@ unsafe extern "C" fn av_log_once(
     }
 }
 
+// 调用方可能逐段接收日志，保留基准的分段、标点和换行。这两条消息只交给日志回调。
+const MISSING_FEATURE: &CStr = c" is not implemented. Update your FFmpeg version to the newest one from Git. If the problem still occurs, it means that your file has a feature which has not been implemented.\n";
+const REQUEST_SAMPLE: &CStr = c"If you want to help, upload a sample of this file to https://streams.videolan.org/upload/ and contact the ffmpeg-devel mailing list. (ffmpeg-devel@ffmpeg.org)\n";
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn avpriv_report_missing_feature(
     ctx: *mut c_void,
@@ -517,7 +598,7 @@ unsafe extern "C" fn avpriv_report_missing_feature(
     // SAFETY: 保留上层注册的日志回调和原可变参数类型。
     unsafe {
         av_vlog(ctx, 24, fmt, args);
-        av_log(ctx, 24, c" is not implemented in this build.\n".as_ptr())
+        av_log(ctx, 24, MISSING_FEATURE.as_ptr())
     }
 }
 #[unsafe(no_mangle)]
@@ -525,10 +606,7 @@ unsafe extern "C" fn avpriv_request_sample(ctx: *mut c_void, fmt: *const c_char,
     // SAFETY: 仅生成警告，不读取或上传用户媒体。
     unsafe {
         av_vlog(ctx, 24, fmt, args);
-        av_log(
-            ctx,
-            24,
-            c" is not implemented in this build. A sample is needed to investigate.\n".as_ptr(),
-        )
+        av_log(ctx, 24, MISSING_FEATURE.as_ptr());
+        av_log(ctx, 24, REQUEST_SAMPLE.as_ptr())
     }
 }

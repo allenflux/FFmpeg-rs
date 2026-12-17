@@ -15,7 +15,7 @@ cp "target/release/libffmpeg_rs.$suffix" target/dist/lib/
 cp COPYING.LGPLv2.1 NOTICE README.md target/dist/
 mkdir -p target/dist/rust target/dist/scripts
 cp scripts/abi_coverage.py scripts/check_elf_abi.py scripts/check_imports.sh target/dist/scripts/
-cp rust/MAP.md rust/VALIDATION.md rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
+cp rust/MAP.md rust/VALIDATION.md rust/ENDURANCE.md rust/unreferenced-client-symbols.txt rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
 for name in avcodec avformat avutil avdevice avfilter swscale swresample; do
     ln -sf "libffmpeg_rs.$suffix" "target/dist/lib/lib$name.$suffix"
 done

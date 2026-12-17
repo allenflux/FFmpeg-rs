@@ -17,3 +17,6 @@ NVIDIA 功能通过 rusty_nvenc、mini-cuda 与 mini-nvcodec 动态调用系统�
 CGA/VGA 字形来自 libavutil/xga_font_data.c，Blowfish 初始化常量来自
 libavutil/blowfish.c，Copyright (c) 2012 Samuel Pitoiset。
 新增组件包括 RustCrypto 系列和 RustFFT，依赖及版本见 Cargo.lock。
+像素描述表由 scripts/pixel_table.py 依据同一基准的 libavutil/pixdesc.c 生成，
+Copyright (c) 2009 Michael Niedermayer。
+日志兼容消息来自同一基准的 libavutil/log.c，Copyright (c) 2003 Michel Bardiaux。

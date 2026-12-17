@@ -137,25 +137,41 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
         Ok(())
     }
 }
-unsafe fn allocate(p: Params, n: i32, src: *const AvFrame) -> Fallible<OwnedFrame> {
+fn sample_bytes(p: Params, n: i32) -> Fallible<usize> {
     if n <= 0
-        || n as usize * 8 * p.ch_layout.nb_channels as usize > crate::limits::memory_bytes() / 4
+        || !(1..=8).contains(&p.ch_layout.nb_channels)
+        || av_get_bytes_per_sample(p.format) <= 0
     {
+        return Err(EINVAL);
+    }
+    let bytes = (n as usize)
+        .checked_mul(p.ch_layout.nb_channels as usize)
+        .and_then(|n| n.checked_mul(av_get_bytes_per_sample(p.format) as usize))
+        .ok_or(ENOMEM)?;
+    if bytes > crate::limits::memory_bytes() / 4 || bytes > i32::MAX as usize {
         return Err(ENOMEM);
     }
-    let owner = OwnedFrame(av_frame_alloc());
+    Ok(bytes)
+}
+unsafe fn allocate(p: Params, n: i32, src: *const AvFrame, queue: bool) -> Fallible<OwnedFrame> {
+    let bytes = sample_bytes(p, n)?;
     // SAFETY: 输出帧独占。复制调用方的附加属性后设置音频平面并按样本数量分配。
     unsafe {
-        let f = owner.0.as_mut().ok_or(ENOMEM)?;
+        let owner = if queue {
+            OwnedFrame::queued(bytes, src.as_ref().ok_or(EINVAL)?)?
+        } else {
+            // 出队时不再次占用队列额度，避免积压达到上限后反而无法继续读取。
+            OwnedFrame::new(Reservation::default())?
+        };
+        let f = owner.ptr.as_mut().ok_or(ENOMEM)?;
         checked(av_frame_copy_props(f, src))?;
         f.nb_samples = n;
         f.sample_rate = p.sample_rate;
         f.ch_layout = p.ch_layout;
-        f.time_base = p.tb;
         f.format = p.format;
-        checked(av_frame_get_buffer(f, 0))?
+        checked(av_frame_get_buffer(f, 0))?;
+        Ok(owner)
     }
-    Ok(owner)
 }
 unsafe fn amplify(f: &mut AvFrame, gain: f64) -> Fallible<()> {
     if gain == 1. {
@@ -200,24 +216,30 @@ pub(super) unsafe fn submit(g: &mut RawGraph, frame: *mut AvFrame, flags: i32) -
         {
             return Err(EINVAL);
         }
-        let n = input.nb_samples as usize;
-        let total = n + g
-            .queue
-            .iter()
-            .map(|f| (*f.0).nb_samples as usize)
-            .sum::<usize>();
-        if n * 8 * p.ch_layout.nb_channels as usize > crate::limits::memory_bytes() / 4 {
-            return Err(ENOMEM);
+        let bytes = sample_bytes(p, input.nb_samples)?;
+        let planes = if av_sample_fmt_is_planar(p.format) != 0 {
+            p.ch_layout.nb_channels as usize
+        } else {
+            1
+        };
+        if input.linesize[0] < 0 {
+            return Err(EINVAL);
         }
-        if total * 8 * p.ch_layout.nb_channels as usize > crate::limits::memory_bytes() / 4
-            || g.queue.len() >= 64
-            || (g.max_buffered_frames > 0 && g.queue.len() >= g.max_buffered_frames as usize)
-        {
+        for i in 0..planes {
+            budget::plane(
+                input,
+                *input.extended_data.add(i),
+                input.linesize[0],
+                bytes / planes,
+                1,
+            )?;
+        }
+        if g.queue.len() >= 64 {
             return Err(AGAIN);
         }
-        let output = allocate(p, input.nb_samples, frame)?;
+        let output = allocate(p, input.nb_samples, frame, true)?;
         checked(av_samples_copy(
-            (*output.0).extended_data,
+            (*output.ptr).extended_data,
             input.extended_data.cast(),
             0,
             0,
@@ -225,18 +247,48 @@ pub(super) unsafe fn submit(g: &mut RawGraph, frame: *mut AvFrame, flags: i32) -
             p.ch_layout.nb_channels,
             p.format,
         ))?;
+        (*output.ptr).duration = ticks(p, input.nb_samples);
         let mut current = g.source;
         while current != g.sink {
             current = (*(*current).outgoing[0]).dst;
             if (*(*current).filter).kind == "volume" {
-                amplify(&mut *output.0, (*current).gain)?
+                amplify(&mut *output.ptr, (*current).gain)?
             }
         }
         g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
         g.queue.push_back(output);
+        if flags & 4 != 0 || g.contexts.len() == 2 {
+            g.ready = g.queue.len();
+        }
         g.failed = 0;
-        if flags & 8 == 0 {
+        if flags & 8 == 0 && !input.buf[0].is_null() {
             av_frame_unref(frame)
+        }
+        Ok(())
+    }
+}
+fn ticks(p: Params, samples: i32) -> i64 {
+    let den = i128::from(p.sample_rate) * i128::from(p.tb.num);
+    ((i128::from(samples) * i128::from(p.tb.den) + den / 2) / den) as i64
+}
+
+unsafe fn deliver(
+    g: &mut RawGraph,
+    output: OwnedFrame,
+    frame: *mut AvFrame,
+    flags: i32,
+) -> Fallible<()> {
+    // SAFETY: 预览保留拼接结果，正式读取时转移同一帧的引用。
+    unsafe {
+        if flags & 1 != 0 {
+            let ptr = output.ptr;
+            g.audio_peek = Some(output);
+            if !frame.is_null() {
+                checked(av_frame_ref(frame, ptr))?;
+            }
+        } else {
+            av_frame_unref(frame);
+            av_frame_move_ref(frame, output.ptr);
         }
         Ok(())
     }
@@ -246,29 +298,41 @@ pub(super) unsafe fn read(
     frame: *mut AvFrame,
     n: i32,
     flags: i32,
-    pad: bool,
 ) -> Fallible<()> {
     // SAFETY: 队列中的帧均有相同协商格式。先拼成目标帧，成功后按实际使用的样本推进队列。
     unsafe {
-        if !g.audio || n < 0 || frame.is_null() {
+        if !g.audio || n < 0 || (frame.is_null() && flags & 1 == 0) {
             return Err(EINVAL);
+        }
+        if let Some(output) = g.audio_peek.take() {
+            return deliver(g, output, frame, flags);
+        }
+        let ready = if flags & 2 != 0 {
+            g.ready
+        } else {
+            g.queue.len()
+        };
+        if ready == 0 && !g.queue.is_empty() {
+            return Err(AGAIN);
         }
         let available = g
             .queue
             .iter()
-            .map(|f| (*f.0).nb_samples as i64)
+            .take(ready)
+            .map(|f| (*f.ptr).nb_samples as i64)
             .sum::<i64>()
             - i64::from(g.audio_offset);
         if available == 0 && g.eof {
             return Err(EOF);
         }
-        if available == 0 || (available < i64::from(n) && !g.eof) {
+        if available == 0 || (available < i64::from(n) && (!g.eof || ready < g.queue.len())) {
             if flags & 2 == 0 {
+                g.ready = ready;
                 g.failed = g.failed.saturating_add(1)
             }
             return Err(AGAIN);
         }
-        let first = g.queue.front().ok_or(AGAIN)?.0;
+        let first = g.queue.front().ok_or(AGAIN)?.ptr;
         let p = (*g.source).params;
         let n = if n == 0 {
             (*first).nb_samples - g.audio_offset
@@ -276,26 +340,23 @@ pub(super) unsafe fn read(
             n
         };
         let used = i64::from(n).min(available) as i32;
-        let size = if pad { n } else { used };
-        let output = allocate(p, size, first)?;
-        let f = &mut *output.0;
-        let ticks = |samples: i32| {
-            let den = i128::from(p.sample_rate) * i128::from(p.tb.num);
-            ((i128::from(samples) * i128::from(p.tb.den) + den / 2) / den) as i64
-        };
-        if f.pts != i64::MIN {
-            f.pts = f.pts.saturating_add(ticks(g.audio_offset))
+        if g.audio_offset == 0 && used == (*first).nb_samples {
+            let output = g.queue.pop_front().ok_or(AGAIN)?;
+            g.ready = g.ready.saturating_sub(1);
+            return deliver(g, output, frame, flags);
         }
-        f.duration = ticks(size);
+        // EOF 时只交付实际样本数。合并或切分均继承首个输入帧的时长。
+        let output = allocate(p, used, first, flags & 1 != 0)?;
+        let f = &mut *output.ptr;
         let mut offset = g.audio_offset;
         let mut copied = 0;
         let mut pop = 0;
         for next in &g.queue {
-            let len = (*next.0).nb_samples;
+            let len = (*next.ptr).nb_samples;
             let amount = (used - copied).min(len - offset);
             checked(av_samples_copy(
                 f.extended_data,
-                (*next.0).extended_data.cast(),
+                (*next.ptr).extended_data.cast(),
                 copied,
                 offset,
                 amount,
@@ -315,22 +376,21 @@ pub(super) unsafe fn read(
         if copied != used {
             return Err(EINVAL);
         }
-        if size > used {
-            checked(av_samples_set_silence(
-                f.extended_data,
-                used,
-                size - used,
-                p.ch_layout.nb_channels,
-                p.format,
-            ))?
+        g.queue.drain(..pop);
+        if offset != 0 {
+            let next = &mut *g.queue.front().ok_or(EINVAL)?.ptr;
+            let skipped = if pop == 0 {
+                offset - g.audio_offset
+            } else {
+                offset
+            };
+            if next.pts != i64::MIN {
+                next.pts = next.pts.saturating_add(ticks(p, skipped));
+            }
         }
-        if flags & 1 == 0 {
-            g.queue.drain(..pop);
-            g.audio_offset = offset
-        }
-        av_frame_unref(frame);
-        av_frame_move_ref(frame, output.0);
-        Ok(())
+        g.ready = g.ready.saturating_sub(pop).max(usize::from(offset != 0));
+        g.audio_offset = offset;
+        deliver(g, output, frame, flags)
     }
 }
 #[unsafe(no_mangle)]
@@ -343,7 +403,7 @@ unsafe extern "C" fn av_buffersink_get_samples(
         return EINVAL;
     }
     // SAFETY: 接收端和输出帧在本次调用期间独占。
-    status(|| unsafe { read(graph(ctx, false)?, frame, n, 0, false) })
+    status(|| unsafe { read(graph(ctx, false)?, frame, n, 0) })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_buffersink_set_frame_size(ctx: *mut Context, n: u32) {

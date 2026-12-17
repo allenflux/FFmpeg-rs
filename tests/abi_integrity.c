@@ -63,11 +63,20 @@ int main(void){
     AVCRC custom[257];assert(!av_crc_init(custom,0,16,0x1021,sizeof(custom)));
     assert(av_crc(custom,123,input,269)==av_crc(av_crc_get_table(AV_CRC_16_CCITT),123,input,269));
     AVLFG lfg;av_lfg_init(&lfg,12);for(int i=0;i<10;i++)printf("%08x ",av_lfg_get(&lfg));puts("");
+    for(int i=0;i<8;i++){
+        double pair[2];
+        av_bmg_get(&lfg,pair);
+        printf("%.8f %.8f\n",pair[0],pair[1]);
+    }
     assert(!av_lfg_init_from_data(&lfg,input,269));for(int i=0;i<10;i++)printf("%08x ",av_lfg_get(&lfg));puts("");
     for(int len=0;len<=269;len++){
         assert(av_base64_encode((char*)buf,sizeof(buf),input,len));
         assert(av_base64_decode(result,(char*)buf,sizeof(result))==len&&!memcmp(input,result,len));
     }
+    // 公共大小既供调用者自己分配，也必须与库分配的可写范围一致。
+    printf("contexts %d %d %d %d %d\n",av_aes_size,av_camellia_size,av_twofish_size,av_cast5_size,av_tea_size);
+    assert(av_aes_size==288 && av_camellia_size==280 && av_twofish_size==4276);
+    assert(av_cast5_size==140 && av_tea_size==68);
     for(int bits=128;bits<=256;bits+=64){
         BLOCK(aes,assert(!av_aes_init(c,key,bits,d)),av_aes_crypt,2);
         BLOCK(camellia,assert(!av_camellia_init(c,key,bits)),av_camellia_crypt,2);
@@ -80,7 +89,32 @@ int main(void){
     BLOCK(xtea,av_xtea_init(c,key),av_xtea_crypt,4);
     BLOCK(xtea,av_xtea_le_init(c,key),av_xtea_le_crypt,4);
     BLOCK(rc4,assert(!av_rc4_init(c,key,128,d)),av_rc4_crypt,32);
+    struct AVBlowfish *bl=av_blowfish_alloc();
+    assert(bl);
+    av_blowfish_init(bl,key,20);
+    uint32_t left=123, right=456;
+    av_blowfish_crypt_ecb(bl,&left,&right,0);
+    printf("ecb %08x %08x\n",left,right);
+    av_blowfish_crypt_ecb(bl,&left,&right,1);
+    assert(left==123 && right==456);
+    av_free(bl);
+    struct AVCAST5 *cast=av_cast5_alloc();
+    assert(cast && !av_cast5_init(cast,key,128));
+    av_cast5_crypt(cast,buf,input,4,0);
+    dump(buf,32);
+    av_cast5_crypt(cast,buf,buf,4,1);
+    assert(!memcmp(input,buf,32));
+    av_free(cast);
+    struct AVDES *des=av_des_alloc();
+    assert(des && !av_des_init(des,key,192,0));
+    av_des_mac(des,buf,input,4);
+    dump(buf,8);
+    av_free(des);
     struct AVAESCTR *a=av_aes_ctr_alloc();assert(a&&!av_aes_ctr_init(a,key));
+    av_aes_ctr_set_random_iv(a);
+    assert(!memcmp(av_aes_ctr_get_iv(a)+8,(uint8_t[8]){0},8));
+    av_aes_ctr_set_iv(a,key);
+    dump(av_aes_ctr_get_iv(a),16);
     av_aes_ctr_set_full_iv(a,key);av_aes_ctr_crypt(a,buf,input,3);av_aes_ctr_crypt(a,buf+3,input+3,42);
     dump(buf,45);dump(av_aes_ctr_get_iv(a),16);av_aes_ctr_increment_iv(a);dump(av_aes_ctr_get_iv(a),16);
     av_aes_ctr_free(a);
