@@ -1,0 +1,107 @@
+# FFmpeg-rs · 开发中
+
+**当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
+
+原版 Linux 构建的 7 个库共导出 1,140 个符号，含私有函数和数据。目前有 [469 个同名导出](rust/exports.txt)，[671 个缺失](rust/missing-exports.txt)。同名不能保证结构布局、可用参数和行为等价。**请勿覆盖系统动态库或将兼容库路径写入全局加载器配置。** 详见[测试和已知差异](rust/VALIDATION.md)与[迁移记录](rust/MAP.md)。
+
+媒体处理与兼容层使用 Rust 编写。Cargo 构建不需要原工程、C 版 FFmpeg、x264 或 OpenH264。原版头文件、C 示例和独立解码器只用于对照测试。Linux 静态 CLI 使用 Rust 目标自带的 musl 运行时，GNU 版和 macOS 版使用系统运行时。NVIDIA 功能还需要机器安装的驱动。
+
+## 快速试用
+
+使用 64 位 Linux 或 macOS，Rust 1.99 以上。本轮验证用 Rust 1.100。下面的命令从仓库根目录运行，输出写进项目的构建目录。
+
+```sh
+cargo build --release --locked -j2
+mkdir -p target/demo
+target/release/ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 tests/fixtures/av.mp4
+target/release/ffmpeg -y -ss 0.5 -i tests/fixtures/av.mp4 -t 1 -c:v libx264 -crf 23 -vf scale=80:-2 -c:a aac -movflags +faststart target/demo/clip.mp4
+target/release/ffmpeg -y -ss 0.5 -i tests/fixtures/av.mp4 -t 1 -c copy target/demo/copy.mp4
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -map 0:a:0 -c:a copy target/demo/audio.m4a
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -vn -ar 16000 -ac 1 -c:a pcm_s16le target/demo/audio.wav
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -filter_complex '[0:v]split[a][b];[b]hflip[m];[a][m]hstack=inputs=2[out]' -map '[out]' -an target/demo/mirror.mp4
+target/release/ffmpeg -y -i tests/fixtures/av.mp4 -c copy -hls_time 1 target/demo/play.m3u8
+```
+
+通过 `-formats`、`-encoders`、`-decoders`、`-filters`、`-protocols` 和 `-hwaccels` 可查询构建能力。各注册项的组合有约束。未知参数和未实现的路径可能返回非零退出码。
+
+| 功能 | 当前可试用范围 | 重要边界 |
+|---|---|---|
+| 视频 | H.264、HEVC 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 限 AVIF 静态图 |
+| 音频 | AAC-LC、MP3、PCM、FLAC、Opus、Vorbis，采样率与部分声道转换 | 各编码器的声道与采样率限制不同。尚有 WebM/Opus 兼容问题 |
+| 剪切与混流 | `-ss`、`-t`、`-to`、`-map`、双输入混流、`-shortest`、同参数本地 concat、多输出 | 复制受关键帧和音频包边界限制。精确裁剪建议重编码。多输出逐个重读本地文件并独立发布 |
+| 滤镜 | split、overlay 静态图水印、hstack、vstack、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、aresample 等 | 主视频一路，可加一张静态图，视频图输出一路。表达式、滤镜选项和 C 滤镜接口仅支持部分语法。没有完整的音频图、drawtext、字幕烧录和任意多路视频 |
+| 容器 | MP4/MOV、MKV/WebM、TS、FLV、AVI、WAV、Ogg、MP3、FLAC、裸 ADTS、图片、SRT/WebVTT 文本、null | FLV 限 H.264/AAC。AVI 音频限 pcm_s16le。HLS 与静态 DASH 为实验功能 |
+| 输入输出 | 本地文件、stdin、部分标准输出、HTTP(S) 下载、TS 点播列表、受限 UDP 输入和 UDP/TS、RTMP/FLV 输出 | 网络默认关闭。流输入有落盘上限，需要结束才能开始处理。未实现持续直播、RTSP、SRT 传输和通用 DASH 输入 |
+| 探测 | 时长、流、包、帧、区间、计数、章节、TS 节目和部分旋转/HDR 字段 | 支持 default、JSON、CSV 和 compact 的子集。长 TS 时长按首尾估算，时间戳不连续时可能不准 |
+
+普通文件先写同目录临时文件，成功写尾并同步后发布。默认拒绝覆盖，`-y` 允许替换。Linux 优先用无覆盖重命名，文件系统不支持时尝试硬链接。强杀进程可能留下临时文件。HLS、DASH 每次使用独立片段目录，更新清单后须按业务保留期清理失效目录。不要把上传者提供的参数或播放列表直接作为可信命令执行。
+
+## 服务器限额
+
+| 环境变量 | 默认值 | 含义 |
+|---|---:|---|
+| `FFMPEG_RS_CPU_CORES` | 2 | Linux CLI 亲和性最多使用允许集合中的 N 个逻辑核。已有 cgroup 配额更小时采用较小值 |
+| `FFMPEG_RS_MEMORY_MB` | 1024 | 单位 MiB，至少 32。限制内部预算。Linux CPU 模式同时收紧 RLIMIT_AS，包含映射文件和线程栈 |
+| `FFMPEG_RS_REQUIRE_CGROUP` | 0 | 设为 1 时，要求可见的 cgroup v2 层级对 cpu.max 和 memory.max 都设置不超过配置值的硬上限，否则 CLI 拒绝启动 |
+| `FFMPEG_RS_GPU` | 0 | x86_64 GNU CLI 设为 1 时强制核对整组上限，保留已有 RLIMIT_AS，允许 CUDA 预留虚拟地址。显存需单独监控 |
+| `FFMPEG_RS_NETWORK` | 0 | 只有受信来源才应启用网络，需自行设置出站访问控制。没有通用的 URL 安全过滤 |
+| `FFMPEG_RS_SPOOL_MB` | 256 | 标准输入、网络输入及 TS 列表的临时文件上限，1 到 65536 MiB，也受临时卷容量限制 |
+
+**并发部署时要限制整个工作进程组。** 动态库保留宿主的 CPU 亲和性与地址空间设置。库内的分配器、队列、索引与帧检查只覆盖部分内存，不能约束宿主及所有依赖。容器或 [systemd slice](deploy/ffmpeg.slice) 提供聚合上限。建议将解码器放在可重启的专用进程中，设置任务超时、并发上限与磁盘配额。资源耗尽时进程可能被内核终止。多个副本还需要共同的父组预算。可参考 [systemd 覆盖文件](deploy/service-override.conf)。
+
+[Compose](compose.yaml) 使用 2 核、1 GiB、零额外交换、64 个进程、只读根文件系统和禁网。临时卷为 64 MiB，写入 tmpfs 也占组内存。部署前根据服务器余量调整。
+
+```sh
+export MEDIA_UID="$(id -u)" MEDIA_GID="$(id -g)" MEDIA_DIR="$PWD/media"
+mkdir -p "$MEDIA_DIR"
+cp tests/fixtures/av.mp4 "$MEDIA_DIR/"
+docker compose build
+docker compose run --rm ffmpeg -i av.mp4 -t 1 -c:v libx264 -c:a aac out.mp4
+docker compose run --rm --entrypoint /opt/ffmpeg-rs/ffprobe ffmpeg -v error -show_entries format=duration -of default=nw=1:nk=1 out.mp4
+```
+
+### NVIDIA 实验路径
+
+仅支持 Linux x86_64 GNU 目标。运行时加载系统的 CUDA、NVENC、NVDEC 驱动。需要安装 NVIDIA 容器运行时并开放 compute、video 能力。静态 musl 包不支持加载驱动。显式指定硬件后，初始化失败会报错。只有 `-hwaccel auto` 允许尝试软件解码。
+
+```sh
+docker compose -f compose.yaml -f compose.gpu.yaml build
+docker compose -f compose.yaml -f compose.gpu.yaml run --rm ffmpeg -hwaccel cuda -hwaccel_device 0 -i av.mp4 -c:v h264_nvenc -preset p4 -b:v 2M -c:a copy gpu.mp4
+```
+
+NVDEC 仅处理逐行 8 位 H.264/HEVC，NVENC 支持 H.264/HEVC。视频在设备与主机之间传输，滤镜在 CPU 运行。C 接口可创建 CUDA 设备和 NV12 帧池、上传与下载。编解码接口仍使用主机 YUV420P 帧。帧池限制不代表能限制驱动和编解码会话的全部显存。**未在 NVIDIA 真机验收。** [实机验证脚本](tests/nvidia.sh) 会要求独立参考解码器并实际运行硬件往返测试。
+
+## 动态库和打包
+
+使用原版对应提交、64 位结构布局的已安装头文件。七个链接名称共用同一份 Rust 动态库。Linux 的兼容打包器会以原版主版本号创建文件别名和 ELF 符号版本。单一 SONAME 是 `libffmpeg_rs.so`。请在隔离环境中验证预链接程序。不同主版本、静态链接、运行时 dlsym、插件和直接操作公开结构的程序均需额外验证。不要跨实现分配或释放对象。
+
+```sh
+scripts/package.sh
+scripts/check_abi.sh /path/to/original/include
+scripts/check_examples.sh /path/to/FFmpeg /path/to/original/include
+scripts/check_imports.sh /path/to/client
+python3 scripts/abi_coverage.py
+```
+
+Linux 上可以额外传入原版库目录，按原版链接后，用 Rust 库运行同一批程序。
+
+```sh
+scripts/check_abi.sh /path/to/original/include /path/to/original/lib
+rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/linux_release.sh
+```
+
+本地归档写入 `target/dist/linux`。GNU 包包含命令和动态库，musl 包只含静态命令。完整符号检查 `python3 scripts/abi_coverage.py --require-complete` 在尚有缺口时返回非零。通过该检查仍需业务行为对照与负载验证。
+
+## 验证
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+cargo test --locked --release
+python3 tests/probe_compare.py --reference /path/to/original/ffprobe --candidate target/release/ffprobe --generator /path/to/reference/ffmpeg
+python3 tests/stability.py --reference-probe /path/to/original/ffprobe --generator /path/to/reference/ffmpeg
+python3 tests/containers.py --reference /path/to/reference/ffmpeg --probe /path/to/reference/ffprobe
+```
+
+具体通过项和未验证项见 [VALIDATION.md](rust/VALIDATION.md)。代码按 [LGPL 2.1 或更新版](COPYING.LGPLv2.1) 提供，依赖和来源见 [NOTICE](NOTICE) 与 Cargo.lock。

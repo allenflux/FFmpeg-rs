@@ -1,0 +1,447 @@
+//! 只接受有实现的参数。不能忽略未知选项，否则可能把用户要剪出的片段写成整部影片。
+use crate::media::Result;
+use rff_core::{Dictionary, MediaType};
+use rff_format::Stream;
+use std::{ffi::OsString, path::PathBuf};
+
+#[derive(Default)]
+pub(crate) struct Job {
+    pub input: PathBuf,
+    pub extra_input: Option<PathBuf>,
+    pub output: PathBuf,
+    pub input_fmt: Option<String>,
+    pub output_fmt: Option<String>,
+    pub video: Option<String>,
+    pub audio: Option<String>,
+    pub vopts: Dictionary,
+    pub aopts: Dictionary,
+    pub metadata: Dictionary,
+    pub video_filter: String,
+    pub complex: Option<crate::filtergraph::Graph>,
+    pub hwaccel: Option<String>,
+    pub hw_device: Option<String>,
+    pub rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub max_frames: Option<u64>,
+    pub fps: Option<(i32, i32)>,
+    pub start: f64,
+    pub input_seek: bool,
+    pub end: Option<f64>,
+    pub overwrite: bool,
+    pub faststart: bool,
+    pub quiet: bool,
+    pub maps: Vec<String>,
+    no_video: bool,
+    pub no_audio: bool,
+    pub no_subtitles: bool,
+    pub subtitle: Option<String>,
+    pub shortest: bool,
+    pub safe: Option<bool>,
+    pub progress: Option<u8>,
+    pub hls_time: Option<f64>,
+    pub seg_duration: Option<f64>,
+    pub map_metadata: Option<bool>,
+    pub map_chapters: Option<bool>,
+}
+
+fn seconds(text: &str) -> Result<f64> {
+    let mut result = 0.0;
+    let (number, scale) = if let Some(v) = text.strip_suffix("ms") {
+        (v, 0.001)
+    } else if let Some(v) = text.strip_suffix("us") {
+        (v, 0.000001)
+    } else {
+        (text.trim_end_matches('s'), 1.0)
+    };
+    for (i, part) in number.split(':').enumerate() {
+        let n = part.parse::<f64>()?;
+        if i >= 3 || !n.is_finite() || n < 0.0 || (i != 0 && n >= 60.0) {
+            return Err(format!("时间参数无效 {text}").into());
+        }
+        result = result * 60.0 + n;
+    }
+    if result * scale > i32::MAX as f64 {
+        return Err("时间过大".into());
+    }
+    Ok(result * scale)
+}
+
+fn frame_rate(s: &str) -> Result<(i32, i32)> {
+    let (a, b) = if let Some((n, d)) = s.split_once('/') {
+        (n.parse::<i32>()?, d.parse::<i32>()?)
+    } else {
+        let rate: f64 = s.parse()?;
+        ((rate * 100000.0).round() as i32, 100000)
+    };
+    if a <= 0 || b <= 0 || (a as f64 / b as f64) > 240.0 || a > 1 << 28 {
+        return Err("帧率必须大于 0 且不超过 240".into());
+    }
+    let gcd = crate::av_gcd(i64::from(a), i64::from(b)) as i32;
+    Ok((a / gcd, b / gcd))
+}
+
+impl Job {
+    pub fn for_input(path: &std::path::Path) -> Self {
+        Self {
+            input: path.to_owned(),
+            ..Default::default()
+        }
+    }
+    pub fn parse(args: &[OsString]) -> Result<Vec<Self>> {
+        let mut jobs = Vec::new();
+        let mut last_output = false;
+        let mut job = Job::default();
+        let mut it = args.iter();
+        let mut duration = None;
+        let mut never_overwrite = false;
+        while let Some(arg) = it.next() {
+            last_output = false;
+            let Some(key) = arg.to_str().filter(|v| v.starts_with('-') && *v != "-") else {
+                job.output = arg.into();
+                let next = Self {
+                    input: job.input.clone(),
+                    extra_input: job.extra_input.clone(),
+                    input_fmt: job.input_fmt.clone(),
+                    safe: job.safe,
+                    quiet: job.quiet,
+                    overwrite: job.overwrite,
+                    input_seek: job.input_seek,
+                    hwaccel: job.hwaccel.clone(),
+                    hw_device: job.hw_device.clone(),
+                    start: if job.input_seek { job.start } else { 0. },
+                    ..Self::default()
+                };
+                job.validate(duration.take(), never_overwrite)?;
+                if jobs.len() >= 16 {
+                    return Err("单任务输出不能超过 16 个".into());
+                }
+                jobs.push(job);
+                job = next;
+                last_output = true;
+                continue;
+            };
+            let mut next = || it.next().ok_or_else(|| format!("缺少 {key} 的值"));
+            let mut value = || next()?.to_str().ok_or_else(|| format!("无效的 {key} 参数"));
+            match key {
+                "-i" if job.input.as_os_str().is_empty() => job.input = next()?.into(),
+                "-i" if job.extra_input.is_none() => job.extra_input = Some(next()?.into()),
+                "-i" => return Err("当前最多支持两个输入".into()),
+                "-hide_banner" | "-nostdin" | "-nostats" | "-dn" => {}
+                "-sn" => job.no_subtitles = true,
+                "-c:s" | "-scodec" | "-codec:s" => job.subtitle = Some(value()?.into()),
+                "-safe" => {
+                    job.safe = Some(match value()? {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err("-safe 只接受 0 或 1".into()),
+                    })
+                }
+                "-shortest" => job.shortest = true,
+                "-progress" => {
+                    job.progress = Some(match value()? {
+                        "pipe:1" | "-" => 1,
+                        "pipe:2" => 2,
+                        _ => return Err("进度信息仅支持 pipe:1 或 pipe:2".into()),
+                    })
+                }
+                "-hls_time" | "-seg_duration" => {
+                    let d = seconds(value()?)?;
+                    if !(0.5..=86400.).contains(&d) {
+                        return Err("无效的分片时间".into());
+                    }
+                    if key == "-seg_duration" {
+                        job.seg_duration = Some(d)
+                    } else {
+                        job.hls_time = Some(d)
+                    }
+                }
+                "-map_metadata" | "-map_chapters" => {
+                    let enabled = match value()? {
+                        "0" => true,
+                        "-1" => false,
+                        _ => return Err("仅支持从输入 0 复制元数据或用 -1 禁用".into()),
+                    };
+                    if key == "-map_metadata" {
+                        job.map_metadata = Some(enabled)
+                    } else {
+                        job.map_chapters = Some(enabled)
+                    }
+                }
+                "-y" => job.overwrite = true,
+                "-n" => never_overwrite = true,
+                "-v" | "-loglevel" => {
+                    job.quiet =
+                        matches!(value()?, "quiet" | "error" | "fatal" | "panic" | "warning")
+                }
+                "-f" if job.input.as_os_str().is_empty() => job.input_fmt = Some(value()?.into()),
+                "-f" => job.output_fmt = Some(value()?.into()),
+                "-ss" => {
+                    job.input_seek = job.input.as_os_str().is_empty();
+                    job.start = seconds(value()?)?;
+                }
+                "-t" => duration = Some(seconds(value()?)?),
+                "-to" => job.end = Some(seconds(value()?)?),
+                "-map" => job.maps.push(value()?.into()),
+                "-vn" => job.no_video = true,
+                "-an" => job.no_audio = true,
+                "-c" | "-codec" => {
+                    let codec = value()?;
+                    if codec != "copy" {
+                        return Err("请用 -c:v 或 -c:a 指定编码器".into());
+                    }
+                    job.video = Some(codec.into());
+                    job.subtitle = Some(codec.into());
+                    job.audio = Some(codec.into());
+                }
+                "-c:v" | "-vcodec" | "-codec:v" | "-c:v:0" => job.video = Some(value()?.into()),
+                "-c:a" | "-acodec" | "-codec:a" | "-c:a:0" => job.audio = Some(value()?.into()),
+                "-b:v" | "-b:a" | "-ab" => {
+                    let opts = if key == "-b:v" {
+                        &mut job.vopts
+                    } else {
+                        &mut job.aopts
+                    };
+                    opts.set("b", value()?);
+                    if opts
+                        .get_bitrate("b")
+                        .is_none_or(|n| n <= 0 || n > i32::MAX as i64)
+                    {
+                        return Err("码率无效".into());
+                    }
+                }
+                "-profile:v" => job.vopts.set("profile", value()?),
+                "-crf" | "-qp" | "-g" | "-cq" | "-preset" => job.vopts.set(&key[1..], value()?),
+                "-r" | "-r:v" => job.fps = Some(frame_rate(value()?)?),
+                "-hwaccel" => job.hwaccel = Some(value()?.into()),
+                "-hwaccel_device" | "-gpu" => job.hw_device = Some(value()?.into()),
+                "-filter_complex" | "-lavfi" | "-filter_complex_script" | "-/filter_complex" => {
+                    if !job.video_filter.is_empty() {
+                        return Err("不能重复指定滤镜图或与 -vf 同用".into());
+                    }
+                    let spec = if matches!(key, "-filter_complex_script" | "-/filter_complex") {
+                        use std::io::Read;
+                        let path = PathBuf::from(next()?);
+                        if !path.is_file() {
+                            return Err("滤镜脚本必须是普通文件".into());
+                        }
+                        let mut spec = String::new();
+                        std::fs::File::open(path)?
+                            .take(65537)
+                            .read_to_string(&mut spec)?;
+                        spec
+                    } else {
+                        value()?.to_owned()
+                    };
+                    let mut graph = crate::filtergraph::Graph::parse(&spec, "0:v")?;
+                    if let Some(fps) = graph.take_frame_rate()? {
+                        job.fps = Some(frame_rate(&fps)?);
+                    }
+                    job.video_filter = spec;
+                    job.complex = Some(graph);
+                }
+                "-vf" | "-filter:v" => {
+                    if job.complex.is_some() {
+                        return Err("-vf 与 -filter_complex 不能同时使用".into());
+                    }
+                    let mut chain = Vec::new();
+                    for token in value()?.split(',') {
+                        if let Some(f) = token.trim().strip_prefix("fps=") {
+                            job.fps = Some(frame_rate(f.strip_prefix("fps=").unwrap_or(f))?);
+                        } else {
+                            chain.push(token);
+                        }
+                    }
+                    if chain.len() > 64 {
+                        return Err("滤镜链过长".into());
+                    }
+                    job.video_filter = chain.join(",");
+                }
+                "-s" | "-s:v" if job.complex.is_none() => {
+                    job.video_filter = format!("scale={}", value()?.replace('x', ":"))
+                }
+                "-pix_fmt" if value()? == "yuv420p" => {}
+                "-frames:v" | "-vframes" => job.max_frames = Some(value()?.parse()?),
+                "-ar" => job.rate = Some(value()?.parse()?),
+                "-ac" => job.channels = Some(value()?.parse()?),
+                "-af" | "-filter:a" => job.aopts.set("af", value()?),
+                "-movflags" if matches!(value()?, "+faststart" | "faststart") => {
+                    job.faststart = true
+                }
+                "-metadata" => {
+                    let (k, v) = value()?.split_once('=').ok_or("元数据必须写成 key=value")?;
+                    job.metadata.set(k, v);
+                }
+                // 编解码按流同步驱动，显式线程数也不能突破管理员设置的上限。
+                "-threads"
+                | "-threads:v"
+                | "-threads:a"
+                | "-filter_threads"
+                | "-filter_complex_threads"
+                | "-cpucount" => {
+                    let n: u32 = value()?.parse()?;
+                    if n > 0 {
+                        crate::limits::av_cpu_force_count(n.min(i32::MAX as u32) as i32);
+                    }
+                }
+                _ => return Err(format!("暂不支持该选项或取值 {key}").into()),
+            }
+        }
+        if !last_output {
+            return Err("请在输出选项后提供目标路径".into());
+        }
+        if jobs.len() > 1
+            && jobs.iter().any(|j| {
+                std::iter::once(&j.input)
+                    .chain(j.extra_input.iter())
+                    .any(|p| !p.is_file())
+            })
+        {
+            return Err("多输出当前要求可重复读取的本地文件".into());
+        }
+        Ok(jobs)
+    }
+    fn validate(&mut self, duration: Option<f64>, never_overwrite: bool) -> Result<()> {
+        let job = self;
+        if job.input.as_os_str().is_empty() || job.output.as_os_str().is_empty() {
+            return Err("用法：ffmpeg [-ss 时间] -i 输入文件 [选项] 输出文件".into());
+        }
+        if never_overwrite && job.overwrite {
+            return Err("-y 与 -n 不能同时出现".into());
+        }
+        if let Some(d) = duration {
+            job.end = Some(job.start + d);
+        }
+        if job.end.is_some_and(|end| end <= job.start) {
+            return Err("结束时间必须大于开始时间".into());
+        }
+        if job.rate.is_some_and(|n| !(1..=384000).contains(&n))
+            || job.channels.is_some_and(|n| !(1..=8).contains(&n))
+        {
+            return Err("采样率或声道数超出支持范围".into());
+        }
+        Ok(())
+    }
+
+    pub fn selected(&self, streams: &[Stream], audio_only: bool) -> Result<Vec<usize>> {
+        let mut chosen = vec![];
+        let indexes = |media| {
+            streams
+                .iter()
+                .enumerate()
+                .filter(move |(_, s)| s.media_type == media)
+                .map(|(i, _)| i)
+        };
+        let mut maps = self.maps.clone();
+        let mut graph_source = None;
+        if let Some(graph) = &self.complex {
+            if self.no_video || audio_only {
+                return Err("视频滤镜图缺少输出视频流".into());
+            }
+            let index = match graph.input.as_str() {
+                "0:v" => indexes(MediaType::Video).next(),
+                input if input.starts_with("0:v:") => {
+                    indexes(MediaType::Video).nth(input[4..].parse()?)
+                }
+                input => input
+                    .strip_prefix("0:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&i| {
+                        streams
+                            .get(i)
+                            .is_some_and(|s| s.media_type == MediaType::Video)
+                    }),
+            }
+            .ok_or("没有找到滤镜输入视频流")?;
+            graph_source = Some(index);
+            if let Some(label) = &graph.output {
+                let target = format!("[{label}]");
+                let mut mapped = false;
+                for entry in &mut maps {
+                    if entry == &target {
+                        *entry = format!("0:{index}");
+                        mapped = true;
+                    }
+                }
+                if !mapped {
+                    return Err(format!("滤镜输出 {target} 必须用 -map 连接").into());
+                }
+            } else {
+                chosen.push(index);
+            }
+        }
+        if maps.is_empty() {
+            if graph_source.is_none()
+                && !audio_only
+                && let Some(i) = indexes(MediaType::Video).max_by_key(|&i| {
+                    (
+                        u64::from(streams[i].width) * u64::from(streams[i].height),
+                        std::cmp::Reverse(i),
+                    )
+                })
+            {
+                chosen.push(i);
+            }
+            if let Some(i) = indexes(MediaType::Audio)
+                .max_by_key(|&i| (streams[i].channels, std::cmp::Reverse(i)))
+            {
+                chosen.push(i);
+            }
+        }
+        for spec in &maps {
+            let before = chosen.len();
+            let map = spec.trim_end_matches('?');
+            match map {
+                "0" => chosen.extend(0..streams.len()),
+                "0:v" => chosen.extend(indexes(MediaType::Video)),
+                "0:s" => chosen.extend(indexes(MediaType::Subtitle)),
+                "0:a" => chosen.extend(indexes(MediaType::Audio)),
+                _ => {
+                    let parts = map.strip_prefix("0:").ok_or("仅支持输入文件 0")?;
+                    let index = match parts.split_once(':') {
+                        Some(("v", i)) => indexes(MediaType::Video).nth(i.parse()?),
+                        Some(("s", i)) => indexes(MediaType::Subtitle).nth(i.parse()?),
+                        Some(("a", i)) => indexes(MediaType::Audio).nth(i.parse()?),
+                        None => Some(parts.parse::<usize>()?).filter(|&i| i < streams.len()),
+                        _ => return Err(format!("不支持的流选择 {spec}").into()),
+                    };
+                    chosen.extend(index);
+                }
+            }
+            if chosen.len() == before && !spec.ends_with('?') {
+                return Err(format!("找不到流 {spec}").into());
+            }
+        }
+        chosen.retain(|&i| match streams[i].media_type {
+            MediaType::Video => !self.no_video,
+            MediaType::Audio => !self.no_audio,
+            MediaType::Subtitle => !self.no_subtitles,
+            _ => false,
+        });
+        if graph_source.is_some()
+            && chosen
+                .iter()
+                .filter(|&&i| streams[i].media_type == MediaType::Video)
+                .count()
+                != 1
+        {
+            return Err("当前只支持一个滤镜视频输出".into());
+        }
+        if chosen.is_empty() {
+            return Err("没有选中可输出的音视频流".into());
+        }
+        Ok(chosen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn time_units() {
+        assert_eq!(seconds("01:02:03.25").unwrap(), 3723.25);
+        assert_eq!(seconds("250ms").unwrap(), 0.25);
+        for t in ["NaN", "-1", "inf", "00:60", "", "1:2:3:4"] {
+            assert!(seconds(t).is_err());
+        }
+    }
+}

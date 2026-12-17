@@ -1,0 +1,8 @@
+# 叠加到 compose.yaml，继承只读文件系统和同一组 CPU、内存与进程限制。
+services:
+  ffmpeg:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+    gpus: all

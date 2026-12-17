@@ -1,0 +1,258 @@
+use super::*;
+pub(super) struct OwnedFrame(*mut AvFrame);
+impl Drop for OwnedFrame {
+    fn drop(&mut self) {
+        // SAFETY: 队列中每个指针仅由一个守卫持有，已移动的帧壳也可单独释放。
+        unsafe { av_frame_free(&mut self.0) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const AGAIN: i32 = -35;
+#[cfg(not(target_os = "macos"))]
+const AGAIN: i32 = -11;
+
+unsafe fn graph<'a>(ctx: *mut Context, is_source: bool) -> Fallible<&'a mut RawGraph> {
+    // SAFETY: 单个图内调用串行，调用者不会同时持有图和节点的其他可变引用。
+    unsafe {
+        let g = ctx.as_ref().ok_or(EINVAL)?.graph.as_mut().ok_or(EINVAL)?;
+        if g.pipeline.is_none() || ctx != if is_source { g.source } else { g.sink } {
+            return Err(EINVAL);
+        }
+        Ok(g)
+    }
+}
+
+unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible<()> {
+    // SAFETY: 图和输入帧均在调用期间有效。先复制像素和属性，成功入队后才按标志转移所有权。
+    unsafe {
+        let g = graph(ctx, true)?;
+        if flags & !13 != 0 {
+            return Err(EINVAL);
+        }
+        let Some(input) = frame.as_ref() else {
+            g.eof = true;
+            return Ok(());
+        };
+        if g.eof {
+            return Err(EOF);
+        }
+        let src = (*ctx).params;
+        // 即使调用者要求跳过格式检查，也不能用错误的尺寸读取原始平面。
+        if (input.width, input.height, input.format) != (src.w, src.h, src.format) {
+            return Err(EINVAL);
+        }
+        let pipeline = g.pipeline.as_mut().ok_or(EINVAL)?;
+        let (w, h) = pipeline.size;
+        // 为对齐后的行、平面边界和元数据留余量，限制积压。队列满时不接管调用者的帧。
+        let bytes = (w as usize * 4 + 192) * h as usize + 1024;
+        let limit = (crate::limits::memory_bytes() / 4 / bytes).min(64);
+        if limit == 0 {
+            return Err(ENOMEM);
+        }
+        if g.queue.len() >= limit
+            || (g.max_buffered_frames != 0 && g.queue.len() >= g.max_buffered_frames as usize)
+        {
+            return Err(AGAIN);
+        }
+        g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
+        let Some(video) = pipeline.apply(input.to_video()?).map_err(|_| EINVAL)? else {
+            g.failed = 0;
+            if flags & 8 == 0 {
+                av_frame_unref(frame)
+            }
+            return Ok(());
+        };
+        let pts = video.pts.unwrap_or(i64::MIN);
+        let output = OwnedFrame(av_frame_alloc());
+        let f = output.0.as_mut().ok_or(ENOMEM)?;
+        let link = &*(*g.sink).incoming[0];
+        if link.format == 8 {
+            f.width = w as i32;
+            f.height = h as i32;
+            f.format = 8;
+            let ret = crate::avformat::decoder::av_frame_get_buffer(output.0, 0);
+            if ret < 0 {
+                return Err(ret);
+            }
+            let f = &mut *output.0;
+            let limited = if input.color_range != 0 {
+                input.color_range == 1
+            } else {
+                src.color_range != 2
+            };
+            for y in 0..h as usize {
+                let start = y * video.strides[0];
+                let row = &video.planes[0][start..start + w as usize];
+                // SAFETY: av_frame_get_buffer 已为每行分配至少 width 字节。
+                let dst = std::slice::from_raw_parts_mut(
+                    f.data[0].add(y * f.linesize[0] as usize),
+                    w as usize,
+                );
+                if limited {
+                    for (d, &s) in dst.iter_mut().zip(row) {
+                        *d = ((s.saturating_sub(16) as u32 * 255 + 109) / 219).min(255) as u8;
+                    }
+                } else {
+                    dst.copy_from_slice(row)
+                }
+            }
+        } else {
+            f.fill(video)?
+        }
+        let code = crate::avformat::decoder::av_frame_copy_props(output.0, frame);
+        if code < 0 {
+            return Err(code);
+        }
+        let f = &mut *output.0;
+        f.pts = pts;
+        f.best_effort_timestamp = pts;
+        f.time_base = link.tb;
+        if link.sar.num != 0 || f.sample_aspect_ratio.num == 0 {
+            f.sample_aspect_ratio = link.sar
+        }
+        if link.format == 8 {
+            f.color_range = 2
+        } else if f.color_range == 0 {
+            f.color_range = link.color_range
+        }
+        if f.colorspace == 2 {
+            f.colorspace = link.colorspace
+        }
+        g.queue.push_back(output);
+        g.failed = 0;
+        if flags & 8 == 0 {
+            av_frame_unref(frame)
+        }
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersrc_add_frame_flags(
+    ctx: *mut Context,
+    frame: *mut AvFrame,
+    flags: i32,
+) -> i32 {
+    // SAFETY: 调用者提供有效源端；非空帧的平面和引用在提交期间有效。
+    status(|| unsafe { submit(ctx, frame, flags) })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersrc_add_frame(ctx: *mut Context, frame: *mut AvFrame) -> i32 {
+    // SAFETY: 本入口允许在提交成功后释放原帧引用。
+    unsafe { av_buffersrc_add_frame_flags(ctx, frame, 0) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersrc_write_frame(ctx: *mut Context, frame: *const AvFrame) -> i32 {
+    // SAFETY: KEEP_REF 阻止释放或修改只读输入帧。转换仅用于复用统一的提交入口。
+    unsafe { av_buffersrc_add_frame_flags(ctx, frame.cast_mut(), 8) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersrc_close(ctx: *mut Context, _pts: i64, flags: u32) -> i32 {
+    // SAFETY: 源端在当前调用期间有效，空帧仅用于结束输入。
+    unsafe { av_buffersrc_add_frame_flags(ctx, null_mut(), flags as i32) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersrc_get_nb_failed_requests(ctx: *mut Context) -> u32 {
+    // SAFETY: 调用者保证源端在查询期间仍由图持有。
+    unsafe { graph(ctx, true).map_or(0, |g| g.failed) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersrc_get_status(ctx: *mut Context) -> i32 {
+    // SAFETY: 查询期间不允许另一个线程销毁或修改图。
+    unsafe { graph(ctx, true).map_or(EINVAL, |g| if g.eof { EOF } else { 0 }) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersink_get_frame_flags(
+    ctx: *mut Context,
+    frame: *mut AvFrame,
+    flags: i32,
+) -> i32 {
+    // SAFETY: 调用者独占输出帧。预览时增加引用，正常消费时从队列中移出原引用。
+    status(|| unsafe {
+        let g = graph(ctx, false)?;
+        if frame.is_null() || flags & !3 != 0 {
+            return Err(EINVAL);
+        }
+        let Some(front) = g.queue.front() else {
+            if g.eof {
+                return Err(EOF);
+            }
+            if flags & 2 == 0 {
+                g.failed = g.failed.saturating_add(1)
+            }
+            return Err(AGAIN);
+        };
+        if flags & 1 != 0 {
+            let result = av_frame_ref(frame, front.0);
+            if result < 0 {
+                return Err(result);
+            }
+        } else {
+            let owned = g.queue.pop_front().ok_or(AGAIN)?;
+            av_frame_unref(frame);
+            av_frame_move_ref(frame, owned.0);
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersink_get_frame(ctx: *mut Context, frame: *mut AvFrame) -> i32 {
+    // SAFETY: 使用默认的所有权转移模式，输出帧由调用者独占。
+    unsafe { av_buffersink_get_frame_flags(ctx, frame, 0) }
+}
+
+macro_rules! sink_getter {
+    ($name:ident,$field:ident,$ty:ty,$default:expr) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(ctx: *const Context) -> $ty {
+            // SAFETY: 读取当前仍然存活的接收端的唯一输入连线。
+            unsafe {
+                let Some(c) = ctx.as_ref() else {
+                    return $default;
+                };
+                c.incoming[0].as_ref().map_or($default, |link| link.$field)
+            }
+        }
+    };
+}
+sink_getter!(av_buffersink_get_w, w, i32, 0);
+sink_getter!(av_buffersink_get_h, h, i32, 0);
+sink_getter!(av_buffersink_get_type, media, i32, -1);
+sink_getter!(av_buffersink_get_format, format, i32, -1);
+sink_getter!(av_buffersink_get_time_base, tb, Ratio, ZERO);
+sink_getter!(av_buffersink_get_sample_aspect_ratio, sar, Ratio, ZERO);
+sink_getter!(av_buffersink_get_colorspace, colorspace, i32, 2);
+sink_getter!(av_buffersink_get_color_range, color_range, i32, 0);
+sink_getter!(av_buffersink_get_alpha_mode, alpha_mode, i32, 0);
+sink_getter!(av_buffersink_get_chroma_location, chroma_location, i32, 0);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av_buffersink_get_frame_rate(ctx: *const Context) -> Ratio {
+    // SAFETY: 图在查询期间持有源端和接收端，源端为空时返回未知帧率。
+    unsafe {
+        let Some(c) = ctx.as_ref() else { return ZERO };
+        (*c.graph).source.as_ref().map_or(ZERO, |s| s.params.fps)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avfilter_graph_request_oldest(graph: *mut RawGraph) -> i32 {
+    // SAFETY: 调用者提供独占的图，查询时可以更新请求失败次数。
+    let Some(g) = (unsafe { graph.as_mut() }) else {
+        return EINVAL;
+    };
+    if g.pipeline.is_none() {
+        return EINVAL;
+    }
+    if !g.queue.is_empty() {
+        return 0;
+    }
+    if g.eof {
+        return EOF;
+    }
+    g.failed = g.failed.saturating_add(1);
+    AGAIN
+}

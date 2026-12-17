@@ -1,0 +1,14 @@
+FFmpeg-rs 是独立的 Rust 兼容实现，未获 FFmpeg 项目背书。
+接口和部分算法依据 FFmpeg a969c0ca8ab42e99afa652baf1b724a241893a39。
+原始 FFmpeg 代码版权归 FFmpeg 项目及相关作者所有。
+libavutil/mem.c 的原始版权归 Fabrice Bellard 等作者所有。
+libavutil/mathematics.c 的原始版权归 Michael Niedermayer 等作者所有。
+项目采用 GNU LGPL 2.1 或更新版本，许可文本见 COPYING.LGPLv2.1。
+
+实现使用 RFF 系列媒体模块、Rusty H.264、Rusty H.265、Rusty AAC、Rusty MP3、
+Symphonia、serde_json 和 rustix 等 Rust 库。依赖版本见 Cargo.lock。
+测试样片由测试图和 440 Hz 正弦波合成，仅用于本项目离线回归。
+
+本版本还使用 Rusty AV1、VP9、Opus、FLAC、Rustls 等 Rust 组件。
+NVIDIA 功能通过 rusty_nvenc、mini-cuda 与 mini-nvcodec 动态调用系统显卡驱动。
+项目不分发 NVIDIA 驱动程序，依赖组件各自保留原有许可。

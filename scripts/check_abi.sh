@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 第一参数是原版安装头目录，第二参数可传原版动态库目录，验证预链接的客户端。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+include=${1:?请提供原版 make install 安装的 include 目录}
+lib=${LIBDIR:-"$PWD/target/dist/lib"}
+linkdir=${2:-$lib}
+flags=(-O1)
+case "$(uname -s)" in
+    Linux) suffix=so; flags+=("-Wl,-rpath-link,$linkdir") ;;
+    Darwin) suffix=dylib; test "$linkdir" = "$lib" || exit 2 ;;
+esac
+scripts/exports.sh "$lib/libffmpeg_rs.$suffix" > target/abi_exports.txt
+diff -u rust/exports.txt target/abi_exports.txt
+for source in tests/abi_*.c; do
+    test="target/$(basename "$source" .c)"
+    echo "$test"
+    "${CC:-cc}" -std=c11 -I"$include" "$source" -L"$linkdir" -Wl,-rpath,"$linkdir" "${flags[@]}" \
+        -lavdevice -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -o "$test"
+    if [[ "$suffix" == so && "$linkdir" != "$lib" && -z ${LOADER:-} ]]; then
+        # 如果某个别名缺失，不能让加载器无声回落到原版库。
+        LD_LIBRARY_PATH="$lib" ldd "$test" > "$test.ldd"
+        awk -v dir="$lib/" '/lib(av|sw).*\.so/ && index($3,dir)!=1 {print; exit 1}' "$test.ldd"
+    fi
+    if [[ -n ${LOADER:-} ]]; then
+        LD_BIND_NOW=1 "$LOADER" --library-path "$lib:$(dirname "$LOADER")" "$test" tests/fixtures/av.mp4
+    else
+        LD_BIND_NOW=1 LD_LIBRARY_PATH="$lib" "$test" tests/fixtures/av.mp4
+    fi
+done

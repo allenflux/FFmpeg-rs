@@ -1,0 +1,8 @@
+/target/
+/.idea/
+.DS_Store
+.env
+.env.*
+*.log
+*.part
+/media/

@@ -1,0 +1,446 @@
+//! 高级探测使用独立的顺序读包器，直接向输出端提交一条记录。
+//! 不把全部包、帧或 JSON 数组留在内存里，只有明确需要解码时才实例化解码器。
+use super::*;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Interval {
+    start: Option<f64>,
+    relative: bool,
+    end: Option<f64>,
+    duration: bool,
+    packets: Option<u64>,
+}
+
+fn seconds(text: &str) -> Result<f64, String> {
+    let invalid = || format!("无效的探测时间 {text}");
+    let (value, factor) = if let Some(v) = text.strip_suffix("ms") {
+        (v, 0.001)
+    } else if let Some(v) = text.strip_suffix("us") {
+        (v, 0.000001)
+    } else {
+        (text.strip_suffix('s').unwrap_or(text), 1.)
+    };
+    let neg = value.starts_with('-');
+    let mut result = 0.;
+    for (i, unit) in value.trim_start_matches('-').split(':').enumerate() {
+        let n = unit.parse::<f64>().map_err(|_| invalid())?;
+        if i >= 3 || !n.is_finite() || n < 0. || i > 0 && n >= 60. {
+            return Err(invalid());
+        }
+        result = result * 60. + n;
+    }
+    if result > i64::MAX as f64 / 1e6 {
+        return Err(invalid());
+    }
+    Ok(result * factor * if neg { -1. } else { 1. })
+}
+
+impl Interval {
+    pub(super) fn parse(text: &str) -> Result<Vec<Self>, String> {
+        let mut result = Vec::new();
+        for part in text.split(',') {
+            if part.is_empty() || result.len() >= 256 {
+                return Err("探测区间为空或数量超出限制".into());
+            }
+            let (start, end) = part.split_once('%').unwrap_or((part, ""));
+            let mut interval = Self::default();
+            if !start.is_empty() {
+                interval.relative = start.starts_with('+');
+                interval.start = Some(seconds(start.strip_prefix('+').unwrap_or(start))?);
+            }
+            if let Some(n) = end.strip_prefix("+#") {
+                interval.packets = Some(n.parse().map_err(|_| format!("无效的区间包数 {n}"))?);
+            } else if !end.is_empty() {
+                interval.duration = end.starts_with('+');
+                interval.end = Some(seconds(end.strip_prefix('+').unwrap_or(end))?);
+            }
+            result.push(interval);
+        }
+        Ok(result)
+    }
+}
+
+mod details;
+mod flv;
+mod frame;
+mod input;
+mod transport;
+mod vui;
+use frame::{Info, Reader};
+use input::Source;
+use rff_core::{CodecId, Error, MediaType, Packet};
+use rff_format::Stream;
+
+fn invalid(e: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    packets: u64,
+    frames: u64,
+}
+
+// JSON 的大数组保持打开，逐个事件序列化。普通文本、CSV 和 compact 复用与元数据相同的输出逻辑。
+struct Events<'a, W> {
+    opts: &'a Options,
+    out: &'a mut W,
+    array: Option<&'static str>,
+    first: bool,
+    serial: u64,
+    sequence: u64,
+    pending: BTreeMap<(u64, u64), (&'static str, Row)>,
+    window: usize,
+}
+
+impl<'a, W: Write> Events<'a, W> {
+    fn new(opts: &'a Options, out: &'a mut W) -> io::Result<Self> {
+        let array = if matches!(opts.output.style, Style::Json) {
+            match (opts.packet.enabled(), opts.frame.enabled()) {
+                (true, true) => Some("packets_and_frames"),
+                (true, false) => Some("packets"),
+                (false, true) => Some("frames"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(key) = array {
+            write!(out, "{{\"{key}\":[")?;
+        }
+        Ok(Self {
+            opts,
+            out,
+            array,
+            first: true,
+            serial: 0,
+            sequence: 0,
+            pending: BTreeMap::new(),
+            window: if opts.frame.enabled() {
+                (crate::limits::memory_bytes() / 131072).min(256)
+            } else {
+                0
+            },
+        })
+    }
+    // 不同解码器的内部重排深度不同，输出顺序按对应的解码时刻合并。
+    // 窗口最多包含 256 条已过滤字段的记录，不缓存压缩包或解码平面。
+    fn emit(&mut self, serial: u64, name: &'static str, row: Row) -> io::Result<()> {
+        if self.window == 0 {
+            return self.write_row(name, row);
+        }
+        self.sequence = self.sequence.saturating_add(1);
+        self.pending.insert((serial, self.sequence), (name, row));
+        self.drain(self.window)
+    }
+    fn drain(&mut self, keep: usize) -> io::Result<()> {
+        while self.pending.len() > keep {
+            if let Some((_, (name, row))) = self.pending.pop_first() {
+                self.write_row(name, row)?;
+            }
+        }
+        Ok(())
+    }
+    fn write_row(&mut self, name: &'static str, mut row: Row) -> io::Result<()> {
+        let Some(key) = self.array else {
+            return row.write(self.out, name, &self.opts.output);
+        };
+        if !self.first {
+            self.out.write_all(b",")?;
+        }
+        self.first = false;
+        if !self.opts.output.compact {
+            self.out.write_all(b"\n  ")?;
+        }
+        if key == "packets_and_frames" {
+            row.add("type", name);
+        }
+        serde_json::to_writer(&mut *self.out, &row.into_json())?;
+        Ok(())
+    }
+    fn finish(mut self, report: Report) -> io::Result<()> {
+        self.drain(0)?;
+        if self.array.is_none() {
+            return report.write(self.opts, self.out);
+        }
+        self.out.write_all(b"]")?;
+        for (key, value) in report.json(self.opts) {
+            write!(self.out, ",\"{key}\":")?;
+            serde_json::to_writer(&mut *self.out, &value)?;
+        }
+        self.out.write_all(b"}\n")
+    }
+}
+
+fn side(row: &mut Row, fields: &Fields, opts: &Options, mut value: Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.retain(|k, _| fields.contains(k));
+        if object.is_empty() && !matches!(opts.output.style, Style::Json) {
+            return;
+        }
+    }
+    if let Some((_, Value::Array(list))) =
+        row.0.iter_mut().find(|(name, _)| *name == "side_data_list")
+    {
+        list.push(value);
+    } else {
+        row.add("side_data_list", Value::Array(vec![value]));
+    }
+}
+
+fn scan(
+    source: &mut Source,
+    events: &mut Events<impl Write>,
+    counts: &mut [Counts],
+    interval: Interval,
+    last: &mut Option<f64>,
+) -> io::Result<()> {
+    let opts = events.opts;
+    let decode = opts.count_frames || opts.frame.enabled();
+    let selected = &source.selected;
+    if selected.is_empty() || interval.packets == Some(0) {
+        return Ok(());
+    }
+    let mut readers = (0..source.streams.len())
+        .map(|_| None)
+        .collect::<Vec<Option<Reader>>>();
+    if decode {
+        let mut available = crate::limits::memory_bytes();
+        for &i in selected {
+            let s = &source.streams[i];
+            if !matches!(s.media_type, MediaType::Video | MediaType::Audio) {
+                continue;
+            }
+            // 多轨探测共享解码预算，避免每条轨道都按整个进程的上限创建参考帧。
+            let cost = if s.media_type == MediaType::Video {
+                (s.width as usize)
+                    .saturating_mul(s.height as usize)
+                    .saturating_mul(64)
+                    .max(1 << 20)
+            } else {
+                1 << 20
+            };
+            available = available
+                .checked_sub(cost)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "多轨解码超过预算"))?;
+            readers[i] = Some(Reader::new(s)?);
+        }
+    }
+    let mut start = interval.start;
+    if interval.relative {
+        start =
+            Some(last.ok_or_else(|| invalid("首个区间不支持相对起始位置"))? + start.unwrap_or(0.));
+    }
+    let mut skip = source.locate(start)?;
+    let mut end = if interval.duration {
+        None
+    } else {
+        interval.end
+    };
+    let mut remaining = interval.packets.unwrap_or(u64::MAX);
+    while remaining != 0 {
+        let Some((packet, mut info)) = source.next()? else {
+            break;
+        };
+        let i = packet.stream_index;
+        let s = &source.streams[i];
+        if let Some(t) = info
+            .pts
+            .or(info.dts)
+            .map(|v| v as f64 * s.time_base.as_f64())
+        {
+            if skip.is_some_and(|start| t < start) {
+                continue;
+            }
+            skip = None;
+            if interval.duration && end.is_none() {
+                end = interval.end.map(|n| t + n);
+            }
+            if end.is_some_and(|end| t >= end) {
+                break;
+            }
+            *last = Some(t);
+        }
+        remaining -= 1;
+        events.serial = events.serial.saturating_add(1);
+        info.serial = events.serial;
+        if opts.count_packets || opts.packet.enabled() {
+            counts[i].packets = counts[i].packets.saturating_add(1);
+        }
+        if opts.packet.enabled() {
+            events.emit(info.serial, "packet", info.packet(s, opts))?;
+        }
+        if let Some(dec) = &mut readers[i] {
+            dec.submit(s, Some((&packet, info)), events, &mut counts[i])?;
+        }
+    }
+    events.serial = events.serial.saturating_add(1);
+    for (i, reader) in readers.iter_mut().enumerate() {
+        if let Some(dec) = reader {
+            dec.submit(&source.streams[i], None, events, &mut counts[i])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
+    // 管道和网络源已经由 source::open 执行了一次有界暂存。后续只复用同一个文件。
+    let file = crate::source::open(Path::new(&opts.input)).map_err(|e| {
+        match e.downcast::<io::Error>() {
+            Ok(e) => *e,
+            Err(e) => io::Error::other(e.to_string()),
+        }
+    })?;
+    let packets =
+        opts.packet.enabled() || opts.frame.enabled() || opts.count_frames || opts.count_packets;
+    let details = opts.chapter.enabled() || opts.program.enabled() || opts.program_stream.enabled();
+    let original = inspect(opts, file.try_clone()?);
+    let wants_colors = opts.stream.side.enabled()
+        || [
+            "color_range",
+            "color_space",
+            "color_transfer",
+            "color_primaries",
+            "sample_aspect_ratio",
+            "display_aspect_ratio",
+        ]
+        .iter()
+        .any(|key| opts.stream.entries.contains(key));
+    if !packets && !details && !wants_colors && original.is_ok() {
+        original?.write(opts, out)?;
+        return Ok(0);
+    }
+    if original
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::OutOfMemory)
+    {
+        return original.map(|_| 0);
+    }
+    let mut source = match Source::open(opts, file) {
+        Ok(s) => s,
+        Err(e) if packets || details || original.is_err() => {
+            return Err(original.err().unwrap_or(e));
+        }
+        Err(_) => {
+            original?.write(opts, out)?;
+            return Ok(0);
+        }
+    };
+    let mut report = original.unwrap_or_else(|_| details::fallback(&source, opts));
+    let mut counts = vec![Counts::default(); source.streams.len()];
+    details::metadata(&source, opts, &mut report)?;
+    let mut events = Events::new(opts, out)?;
+    let mut status = 0;
+    if packets {
+        let mut last = None;
+        let default = [Interval::default()];
+        let intervals = if opts.intervals.is_empty() {
+            &default[..]
+        } else {
+            &opts.intervals
+        };
+        for &interval in intervals {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan(&mut source, &mut events, &mut counts, interval, &mut last)
+            }))
+            .unwrap_or_else(|_| Err(invalid("解码器异常终止")));
+            if let Err(err) = result {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Err(err);
+                }
+                if !opts.quiet {
+                    let _ = writeln!(io::stderr(), "ffprobe: {err}");
+                }
+                if opts.error {
+                    let mut row = Row::default();
+                    row.add(
+                        "code",
+                        if err.kind() == io::ErrorKind::OutOfMemory {
+                            -12
+                        } else {
+                            -1094995529
+                        },
+                    );
+                    row.add("string", err.to_string());
+                    report.error = Some(row);
+                }
+                status = 1;
+                break;
+            }
+        }
+    }
+    for (&i, row) in source.selected.iter().zip(&mut report.streams) {
+        let stat = counts[i];
+        let section = &opts.stream.entries;
+        let mut pos = row
+            .0
+            .iter()
+            .position(|(key, _)| {
+                matches!(
+                    *key,
+                    "extradata_size" | "disposition" | "tags" | "side_data_list"
+                )
+            })
+            .unwrap_or(row.0.len());
+        for (key, n) in [
+            ("nb_read_frames", stat.frames),
+            ("nb_read_packets", stat.packets),
+        ] {
+            if section.contains(key) {
+                row.0.insert(
+                    pos,
+                    (
+                        key,
+                        if n == 0 {
+                            Value::Null
+                        } else {
+                            Value::String(n.to_string())
+                        },
+                    ),
+                );
+                pos += 1;
+            }
+        }
+    }
+    events.finish(report)?;
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn intervals_validate_units_and_limit_requests() {
+        let ranges = Interval::parse("01:02.5%+250ms,+2%+#5,90%").unwrap();
+        assert_eq!(ranges[0].start, Some(62.5));
+        assert_eq!(ranges[0].end, Some(0.25));
+        assert!(ranges[0].duration && ranges[1].relative);
+        assert_eq!(ranges[1].packets, Some(5));
+        assert_eq!(ranges[2].end, None);
+        for invalid in ["", "%+#-1", "NaN%", "1:60%+1", "%+inf", "1%,"] {
+            assert!(Interval::parse(invalid).is_err());
+        }
+    }
+    #[test]
+    fn bounded_events_keep_interleaved_json_valid() {
+        let mut opts = Options::default();
+        opts.entries("frame=pts:packet=pts").unwrap();
+        opts.output = Output::parse("json=compact=1").unwrap();
+        let mut out = Vec::new();
+        let mut events = Events::new(&opts, &mut out).unwrap();
+        for i in 0..2048 {
+            let mut row = Row::default();
+            row.add("pts", i);
+            events
+                .emit(i, if i % 2 == 0 { "packet" } else { "frame" }, row)
+                .unwrap();
+            assert!(events.pending.len() <= 256);
+        }
+        events.finish(Report::default()).unwrap();
+        let json: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            json["packets_and_frames"][2047],
+            json!({"pts":2047,"type":"frame"})
+        );
+    }
+}

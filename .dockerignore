@@ -1,0 +1,15 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!COPYING.LGPLv2.1
+!NOTICE
+!README.md
+!src/
+!src/**
+!rust/
+!rust/avutil/
+!rust/avutil/src/
+!rust/avutil/src/port.rs
+!scripts/
+!scripts/static_cli.sh

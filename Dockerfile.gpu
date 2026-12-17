@@ -1,0 +1,16 @@
+# Linux amd64 使用系统 NVIDIA 驱动，在部署时通过容器运行时注入。
+FROM rust:1.100-bookworm AS build
+WORKDIR /build
+COPY Cargo.toml Cargo.lock build.rs COPYING.LGPLv2.1 NOTICE README.md ./
+COPY src/ src/
+COPY rust/avutil/src/ rust/avutil/src/
+RUN test "$(uname -m)" = x86_64 && cargo build --locked --release --bins -j2
+
+FROM debian:bookworm-slim
+COPY --from=build /build/target/release/ffmpeg /build/target/release/ffprobe /build/NOTICE /build/COPYING.LGPLv2.1 /opt/ffmpeg-rs/
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+ENV PATH=/opt/ffmpeg-rs:$PATH FFMPEG_RS_REQUIRE_CGROUP=1 FFMPEG_RS_CPU_CORES=2 FFMPEG_RS_MEMORY_MB=1024 FFMPEG_RS_GPU=1 NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+WORKDIR /work
+USER 65532:65532
+ENTRYPOINT ["/opt/ffmpeg-rs/ffmpeg"]
+CMD ["-hwaccels"]

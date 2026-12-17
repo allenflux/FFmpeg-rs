@@ -1,0 +1,4 @@
+{"name":"duration","args":["-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1","in.mp4"]}
+{"name":"video","args":["-v","error","-select_streams","v:0","-show_entries","stream=width,height","-of","csv=p=0:s=x","in.mp4"]}
+{"name":"audio","args":["-v","error","-select_streams","a:0","-show_entries","stream=codec_name,sample_rate,channels","-of","csv=p=0","in.mp4"]}
+{"name":"streams","args":["-v","error","-show_entries","stream=index,codec_type,duration","-of","compact","in.mp4"]}

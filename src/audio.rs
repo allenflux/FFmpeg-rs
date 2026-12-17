@@ -1,0 +1,693 @@
+//! 按包转码音频，每次提交后立即取走可用的帧和包，避免攒下整条音轨。
+
+use rff_codec::{CodecParams, CodecRegistry, Decoder, Encoder};
+use rff_codec_aac::rusty_aac::{self, AacEncoder, AacEncoderConfig};
+use rff_codec_mp3::rusty_mp3::{encode::lametag::DECODER_DELAY, header::FrameHeader};
+use rff_core::{AudioFrame, CodecId, Dictionary, Error, Frame, Packet, Rational, SampleFormat};
+use rff_filter::AudioFilterChain;
+use rff_format::Stream;
+use rff_resample::Resampler;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+enum Output {
+    Aac(Box<AacEncoder>),
+    Other(Box<dyn Encoder>),
+}
+
+// MP3 解复用器会跳过 Xing/Info 帧。单独读取该帧中的 LAME 延迟和末尾补齐值，
+// 只移动文件位置跳过 ID3，不按文件里声明的元数据大小分配内存。
+pub(crate) fn gapless(mut file: impl Read + Seek) -> Option<(f64, f64)> {
+    let mut buf = [0u8; 4096];
+    file.read_exact(&mut buf[..10]).ok()?;
+    let offset = if &buf[..3] == b"ID3" {
+        let size = buf[6..10]
+            .iter()
+            .try_fold(0u64, |n, &v| (v < 128).then_some((n << 7) | u64::from(v)))?;
+        10 + size
+            + if buf[3] == 4 && buf[5] & 0x10 != 0 {
+                10
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut buf[..4]).ok()?;
+    let header = FrameHeader::parse(buf[..4].try_into().ok()?).ok()?;
+    let frame = buf.get_mut(..header.frame_size())?;
+    file.read_exact(frame.get_mut(4..)?).ok()?;
+    let start = 4 + 2 * usize::from(header.crc_protected) + header.side_info_len();
+    let tag = frame.get(start..)?;
+    if !matches!(tag.get(..4), Some(b"Xing" | b"Info")) {
+        return None;
+    }
+    let flags = u32::from_be_bytes(tag.get(4..8)?.try_into().ok()?);
+    if flags & 1 == 0 {
+        return None;
+    }
+    let frames = u32::from_be_bytes(tag.get(8..12)?.try_into().ok()?);
+    // 首字段为帧数，随后依标志位依次为文件长度、索引表和质量指标。
+    let extension = 12
+        + 4 * usize::from(flags & 2 != 0)
+        + 100 * usize::from(flags & 4 != 0)
+        + 4 * usize::from(flags & 8 != 0);
+    let lame = tag.get(extension..)?;
+    if !matches!(lame.get(..4), Some(b"LAME" | b"Lavc" | b"Lavf")) {
+        return None;
+    }
+    let [a, b, c] = *lame.get(21..24)? else {
+        return None;
+    };
+    let delay = (u64::from(a) << 4) | (u64::from(b) >> 4);
+    let padding = (u64::from(b & 15) << 8) | u64::from(c);
+    let total = u64::from(frames) * header.version.samples_per_frame() as u64;
+    if total <= delay + padding || padding < DECODER_DELAY as u64 {
+        return None;
+    }
+    let rate = f64::from(header.sample_rate);
+    Some((
+        (delay + DECODER_DELAY as u64) as f64 / rate,
+        (total - delay - padding) as f64 / rate,
+    ))
+}
+
+pub(crate) fn mp3_window(path: &Path, window: (f64, Option<f64>)) -> (f64, Option<f64>) {
+    let Some((skip, length)) = std::fs::File::open(path).ok().and_then(gapless) else {
+        return window;
+    };
+    (
+        skip + window.0,
+        Some(skip + length.min(window.1.unwrap_or(length))),
+    )
+}
+
+pub(crate) fn register(registry: &mut CodecRegistry) {
+    rff_codec_pcm::register(registry);
+    rff_codec_aac::register(registry);
+    rff_codec_mp3::register(registry);
+    rff_codec_flac::register(registry);
+    rff_codec_opus::register(registry);
+    rff_codec_vorbis::register(registry);
+}
+
+pub struct Audio {
+    decoder: Box<dyn Decoder>,
+    encoder: Output,
+    filters: AudioFilterChain,
+    resampler: Option<(u32, Resampler)>,
+    window: (f64, Option<f64>),
+    input_codec: CodecId,
+    in_time_base: Rational,
+    next_time: f64,
+    index: usize,
+    codec: CodecId,
+    rate: u32,
+    channels: u16,
+    format: SampleFormat,
+    // 喂给编码器的采样数和已输出的采样数并不总是一致，分别计数。
+    sent: i64,
+    written: i64,
+    drained: bool,
+    block_limit: usize,
+    packet_limit: usize,
+    pub done: bool,
+}
+
+fn output_rate(codec: CodecId, requested: u32) -> Result<u32, String> {
+    if !(1..=768_000).contains(&requested) {
+        return Err(format!("无效的采样率 {requested}"));
+    }
+    let rates: &[u32] = match codec {
+        CodecId::Mp3 => &[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000],
+        CodecId::Aac => &rff_codec_aac::SAMPLE_RATES,
+        CodecId::Pcm | CodecId::Flac | CodecId::Vorbis => return Ok(requested),
+        CodecId::Opus => &[48000],
+        _ => return Err(format!("暂不支持音频编码器 {codec:?}")),
+    };
+    Ok(rates
+        .iter()
+        .copied()
+        .min_by_key(|r| r.abs_diff(requested))
+        .unwrap_or(requested))
+}
+
+impl Audio {
+    pub fn new(
+        input: &Stream,
+        out_index: usize,
+        codec: CodecId,
+        options: &Dictionary,
+        rate: Option<u32>,
+        channels: Option<u16>,
+        window: (f64, Option<f64>),
+    ) -> Result<(Self, Stream), String> {
+        if !window.0.is_finite() || window.1.is_some_and(|t| !t.is_finite() || t < window.0) {
+            return Err("音频截取范围无效".into());
+        }
+        // 输入、解码平面、混音、滤波和编码同时占用空间，为其他轨道留出预算。
+        let block_limit = (crate::limits::memory_bytes() / 16).min(16 << 20);
+        if block_limit == 0 || input.extradata.len() > block_limit {
+            return Err("音频配置超过内存预算".into());
+        }
+        // MP3 解码器一次接收多帧时会排队保存解码结果，限制压缩数据的放大倍数。
+        let packet_limit = match input.codec_id {
+            CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => block_limit / 128,
+            _ => block_limit,
+        };
+        let filters =
+            AudioFilterChain::parse(options.get("af").unwrap_or("")).map_err(|e| e.to_string())?;
+        let rate = output_rate(
+            codec,
+            rate.or(filters.resample_target())
+                .unwrap_or(input.sample_rate),
+        )?;
+        let channels = channels.unwrap_or(input.channels);
+        let max_channels = match codec {
+            CodecId::Mp3 => 2,
+            CodecId::Aac => 6,
+            _ => 32,
+        };
+        if !(1..=max_channels).contains(&channels)
+            || !(1..=32).contains(&input.channels)
+            || !(1..=768_000).contains(&input.sample_rate)
+        {
+            return Err(format!(
+                "不支持的音频参数，输入 {} Hz / {} 声道，输出 {rate} Hz / {channels} 声道",
+                input.sample_rate, input.channels
+            ));
+        }
+        let format = match (codec, options.get("sample_fmt")) {
+            (CodecId::Pcm, Some("flt" | "f32" | "pcm_f32le")) => SampleFormat::F32,
+            (CodecId::Pcm, Some("s16" | "pcm_s16le") | None) => SampleFormat::S16,
+            (CodecId::Pcm, Some(other)) => return Err(format!("不支持的 PCM 格式 {other}")),
+            _ => SampleFormat::F32,
+        };
+
+        let mut registry = CodecRegistry::new();
+        register(&mut registry);
+        let mut decoder = registry
+            .find_decoder(input.codec_id)
+            .map_err(|e| e.to_string())?;
+        decoder
+            .configure(&CodecParams {
+                codec_id: input.codec_id,
+                sample_rate: input.sample_rate,
+                channels: input.channels,
+                sample_format: input.sample_format,
+                extradata: input.extradata.clone(),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut stream = Stream::new(out_index, codec);
+        stream.time_base = Rational::new(1, rate as i32);
+        stream.channels = channels;
+        stream.sample_rate = rate;
+        stream.sample_format = Some(format);
+        stream.language.clone_from(&input.language);
+        stream.disposition = input.disposition;
+        let encoder = if codec == CodecId::Aac {
+            let mut config = AacEncoderConfig::default();
+            if options.get("b").is_some() {
+                config.bitrate_bps = options
+                    .get_bitrate("b")
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or("无效的 AAC 码率")?;
+            }
+            stream.extradata = rff_format::aac::audio_specific_config(rate, channels);
+            // 通用 AAC 适配器默认积累整段 PCM，直接开启底层编码器的流式模式。
+            let mut enc = AacEncoder::new(config);
+            enc.set_streaming(true);
+            Output::Aac(Box::new(enc))
+        } else {
+            // MPEG-1 CBR 的比特池模式会暂存整段，服务端必须先关闭。
+            if codec == CodecId::Mp3
+                && rate >= 32_000
+                && std::env::var("MP3_RESERVOIR").as_deref() != Ok("0")
+            {
+                return Err("流式 MP3 编码需要 MP3_RESERVOIR=0".into());
+            }
+            let mut enc = registry.find_encoder(codec).map_err(|e| e.to_string())?;
+            enc.configure(options).map_err(|e| e.to_string())?;
+            Output::Other(enc)
+        };
+        Ok((
+            Self {
+                decoder,
+                encoder,
+                filters,
+                resampler: None,
+                window,
+                input_codec: input.codec_id,
+                in_time_base: input.time_base,
+                next_time: 0.0,
+                index: out_index,
+                codec,
+                rate,
+                channels,
+                format,
+                sent: 0,
+                written: 0,
+                drained: false,
+                block_limit,
+                packet_limit,
+                done: false,
+            },
+            stream,
+        ))
+    }
+
+    pub fn process(&mut self, packet: Option<&Packet>) -> Result<Vec<Packet>, String> {
+        if self.drained {
+            return if packet.is_none() {
+                Ok(Vec::new())
+            } else {
+                Err("音轨已经结束".into())
+            };
+        }
+        if let Some(packet) = packet {
+            if self.done {
+                return Ok(Vec::new());
+            }
+            if packet.data.len() > self.packet_limit {
+                return Err("音频包超过内存预算".into());
+            }
+            self.decoder
+                .send_packet(packet)
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.decoder.flush();
+        }
+        let mut packets = Vec::new();
+        let mut available = self.block_limit;
+        while !self.done {
+            match self.decoder.receive_frame() {
+                Ok(Frame::Audio(mut frame)) => {
+                    // MP4 的末包时长可以短于 AAC 固定帧长，丢掉编码器补齐的静音。
+                    if self.input_codec == CodecId::Aac
+                        && let Some(packet) = packet
+                        && self.in_time_base == Rational::new(1, frame.sample_rate as i32)
+                        && let Ok(n) = usize::try_from(packet.duration)
+                        && n != 0
+                        && n < frame.samples
+                        && let Some(plane) = frame.planes.first_mut()
+                    {
+                        frame.samples = n;
+                        let stride = frame.format.bytes_per_sample() * frame.channels as usize;
+                        plane.truncate(n.saturating_mul(stride));
+                    }
+                    self.convert(frame, &mut packets, &mut available)?;
+                }
+                Ok(_) => return Err("音频解码器返回了非音频帧".into()),
+                Err(Error::Eof | Error::Again) => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if packet.is_none() {
+            // 先排空滤波器尾部，再结束编码器，避免丢掉最后几十个采样。
+            if let Some((_, mut rs)) = self.resampler.take() {
+                self.encode(&rs.finish(), &mut packets, &mut available)?;
+            }
+            match &mut self.encoder {
+                Output::Aac(enc) => enc.finish(),
+                Output::Other(enc) => enc.flush(),
+            }
+            self.drain(&mut packets, &mut available)?;
+            self.drained = true;
+            self.done = true;
+        }
+        Ok(packets)
+    }
+
+    fn convert(
+        &mut self,
+        frame: AudioFrame,
+        packets: &mut Vec<Packet>,
+        available: &mut usize,
+    ) -> Result<(), String> {
+        let rate = frame.sample_rate;
+        let ch = frame.channels as usize;
+        if rate == 0 || ch == 0 || !matches!(frame.format, SampleFormat::S16 | SampleFormat::F32) {
+            return Err("不支持的音频帧格式".into());
+        }
+        let stride = ch * frame.format.bytes_per_sample();
+        if frame
+            .planes
+            .first()
+            .is_none_or(|p| frame.samples > p.len() / stride || p.len() > self.block_limit)
+        {
+            return Err("音频采样不完整或超过内存预算".into());
+        }
+        // 缺失时间戳时按输入采样数推进，即使整帧被截掉也必须更新时钟。
+        let t = frame
+            .pts
+            .map(|p| p as f64 * self.in_time_base.as_f64())
+            .filter(|t| t.is_finite())
+            .unwrap_or(self.next_time);
+        self.next_time = t + frame.samples as f64 / rate as f64;
+        self.done = self.window.1.is_some_and(|end| self.next_time >= end);
+        let Some(frame) =
+            rff_filter::trim_audio_frame(frame, Some(t), Some(self.window.0), self.window.1)
+                .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let Some(mut frame) = self
+            .filters
+            .apply(frame, Some((t - self.window.0).max(0.0)))
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+
+        if self.resampler.as_ref().is_some_and(|(r, _)| *r != rate) {
+            return Err("音频输入在重采样过程中改变了采样率".into());
+        }
+        // 无需转换的 PCM 和 MP3 编码直接使用原采样，避免整帧往返浮点数组。
+        if rate == self.rate
+            && frame.channels == self.channels
+            && (frame.format == self.format || self.codec == CodecId::Mp3)
+            && let Output::Other(enc) = &mut self.encoder
+        {
+            let count = frame.samples as i64;
+            frame.pts = Some(self.sent);
+            enc.send_frame(&Frame::Audio(frame))
+                .map_err(|e| e.to_string())?;
+            self.sent += count;
+            return self.drain(packets, available);
+        }
+        // 限制异常采样率比值，避免一个小包展开成超大缓冲区。
+        let larger = rate.max(self.rate);
+        let smaller = rate.min(self.rate);
+        let expected = (frame.samples as u64 * larger as u64).div_ceil(rate as u64);
+        if larger > smaller.saturating_mul(64)
+            || expected * 4 * u64::from(self.channels) > self.block_limit as u64
+        {
+            return Err("音频重采样超出允许的比例或内存预算".into());
+        }
+        let mut samples = Vec::with_capacity(frame.samples * self.channels as usize);
+        let read = |b: &[u8]| match frame.format {
+            SampleFormat::S16 => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0,
+            _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        };
+        let bytes = frame.format.bytes_per_sample();
+        for group in frame.planes[0][..frame.samples * stride].chunks_exact(stride) {
+            match (frame.channels, self.channels) {
+                (1, 2) => samples.extend([read(group); 2]),
+                (2, 1) => samples.push((read(group) + read(&group[bytes..])) * 0.5),
+                (a, b) if a == b => samples.extend(group.chunks_exact(bytes).map(read)),
+                (a, b) => return Err(format!("暂不支持从 {a} 声道混音到 {b} 声道")),
+            }
+        }
+        if rate != self.rate {
+            let (_, rs) = self
+                .resampler
+                .get_or_insert_with(|| (rate, Resampler::new(rate, self.rate, self.channels)));
+            samples = rs.process(&samples);
+        }
+        self.encode(&samples, packets, available)
+    }
+
+    fn encode(
+        &mut self,
+        samples: &[f32],
+        packets: &mut Vec<Packet>,
+        available: &mut usize,
+    ) -> Result<(), String> {
+        let count = samples.len() / self.channels as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        match &mut self.encoder {
+            Output::Aac(enc) => enc
+                .push_pcm(samples, self.channels, self.rate)
+                .map_err(|e| e.to_string())?,
+            Output::Other(enc) => {
+                let mut plane = Vec::with_capacity(samples.len() * self.format.bytes_per_sample());
+                for &s in samples {
+                    if self.format == SampleFormat::S16 {
+                        plane.extend_from_slice(&((s * 32768.0).round() as i16).to_le_bytes());
+                    } else {
+                        plane.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+                enc.send_frame(&Frame::Audio(AudioFrame {
+                    sample_rate: self.rate,
+                    channels: self.channels,
+                    format: self.format,
+                    samples: count,
+                    planes: vec![plane],
+                    pts: Some(self.sent),
+                }))
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        self.sent += count as i64;
+        self.drain(packets, available)
+    }
+
+    fn drain(&mut self, packets: &mut Vec<Packet>, available: &mut usize) -> Result<(), String> {
+        loop {
+            let mut packet = match &mut self.encoder {
+                Output::Aac(enc) => match enc.next_packet() {
+                    Ok(unit) => {
+                        // AAC-LC 预热帧使用负时间戳，MP4 据此将首个有效采样定位到零。
+                        let mut p = Packet::from_data(self.index, unit.data);
+                        let pts = unit.pts - i64::from(enc.priming_samples());
+                        p.pts = Some(pts);
+                        p.duration = i64::from(unit.duration).min(self.sent - pts);
+                        p
+                    }
+                    Err(rusty_aac::Error::Eof | rusty_aac::Error::Again) => break,
+                    Err(e) => return Err(e.to_string()),
+                },
+                Output::Other(enc) => match enc.receive_packet() {
+                    Ok(p) => p,
+                    Err(Error::Eof | Error::Again) => break,
+                    Err(e) => return Err(e.to_string()),
+                },
+            };
+            *available = available
+                .checked_sub(packet.data.len() + size_of::<Packet>())
+                .ok_or("单批音频输出超过内存预算")?;
+            packet.stream_index = self.index;
+            packet.time_base = Rational::new(1, self.rate as i32);
+            packet.flags.keyframe = true;
+            if self.codec == CodecId::Pcm {
+                packet.duration = self.sent - self.written;
+            } else if self.codec == CodecId::Opus {
+                // 该编码器每包 20 ms。末包填充只用于编码，容器时长保留有效采样数。
+                let start = packet.pts.unwrap_or(self.written);
+                packet.duration = (self.sent - start).clamp(0, i64::from(self.rate / 50));
+            } else if self.codec == CodecId::Mp3 {
+                // Xing / Info 是首尾更新的索引包，不占音频播放时长。
+                let offset = match (self.rate >= 32_000, self.channels == 2) {
+                    (true, true) => 36,
+                    (false, false) => 13,
+                    _ => 21,
+                };
+                let tag = matches!(packet.data.get(offset..offset + 4), Some(b"Xing" | b"Info"));
+                packet.duration = if tag {
+                    0
+                } else if self.rate >= 32_000 {
+                    1152
+                } else {
+                    576
+                };
+            }
+            let pts = packet.pts.unwrap_or(self.written);
+            packet.pts = Some(pts);
+            packet.dts = Some(pts);
+            self.written = pts + packet.duration;
+            packets.push(packet);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(rate: u32, channels: u16) -> Stream {
+        let mut input = Stream::new(0, CodecId::Pcm);
+        input.sample_format = Some(SampleFormat::S16);
+        input.sample_rate = rate;
+        input.channels = channels;
+        input.time_base = Rational::new(1, rate as i32);
+        input
+    }
+
+    fn packet(samples: impl IntoIterator<Item = i16>) -> Packet {
+        Packet::from_data(0, samples.into_iter().flat_map(i16::to_le_bytes).collect())
+    }
+
+    #[test]
+    fn trim_mix_and_reset_timestamps_across_packets() {
+        let (mut audio, stream) = Audio::new(
+            &pcm(8000, 2),
+            3,
+            CodecId::Pcm,
+            &Dictionary::new(),
+            None,
+            Some(1),
+            (2.0 / 8000.0, Some(5.0 / 8000.0)),
+        )
+        .unwrap();
+        assert_eq!(stream.sample_format, Some(SampleFormat::S16));
+        assert_eq!(stream.channels, 1);
+        let a = audio.process(Some(&packet([0, 0, 1, 1, 6, 10]))).unwrap();
+        let b = audio
+            .process(Some(&packet([20, 30, 50, 60, 2, 3])))
+            .unwrap();
+        assert_eq!(a[0].data, packet([8]).data);
+        assert_eq!(b[0].data, packet([25, 55]).data);
+        assert_eq!(
+            (a[0].pts, a[0].stream_index, a[0].duration),
+            (Some(0), 3, 1)
+        );
+        assert_eq!(
+            (b[0].pts, b[0].stream_index, b[0].duration),
+            (Some(1), 3, 2)
+        );
+        assert!(audio.done);
+        assert!(audio.process(None).unwrap().is_empty());
+        assert!(audio.process(None).unwrap().is_empty());
+        assert!(audio.process(Some(&packet([0, 0]))).is_err());
+    }
+
+    #[test]
+    fn resampling_preserves_exact_duration_with_tail() {
+        let mut opts = Dictionary::new();
+        opts.set("af", "volume=0.5,aresample=24000");
+        let (mut audio, out) = Audio::new(
+            &pcm(48000, 1),
+            0,
+            CodecId::Pcm,
+            &opts,
+            None,
+            Some(2),
+            (0.0, None),
+        )
+        .unwrap();
+        assert_eq!(out.sample_rate, 24000);
+        let mut packets = audio.process(Some(&packet([8000; 480]))).unwrap();
+        let tail = audio.process(None).unwrap();
+        assert!(!tail.is_empty());
+        packets.extend(tail);
+        assert_eq!(packets.iter().map(|p| p.data.len()).sum::<usize>(), 240 * 4);
+        assert_eq!(packets.iter().map(|p| p.duration).sum::<i64>(), 240);
+        assert_eq!(&packets[0].data[400..404], &packet([4000, 4000]).data);
+    }
+
+    #[test]
+    fn aac_streams_before_drain_and_roundtrips() {
+        let mut options = Dictionary::new();
+        options.set("b", "96k");
+        let (mut enc, stream) = Audio::new(
+            &pcm(48000, 1),
+            0,
+            CodecId::Aac,
+            &options,
+            None,
+            None,
+            (0.0, None),
+        )
+        .unwrap();
+        let tone = packet((0..4800).map(|n| ((n as f32 * 0.1).sin() * 10000.0) as i16));
+        let mut encoded = enc.process(Some(&tone)).unwrap();
+        assert!(!encoded.is_empty());
+        encoded.extend(enc.process(None).unwrap());
+        assert_eq!(encoded[0].pts, Some(-1024));
+        assert_eq!(encoded[1].pts, Some(0));
+        let last = encoded.last().unwrap();
+        assert_eq!(last.pts.unwrap() + last.duration, 4800);
+        let (mut dec, _) = Audio::new(
+            &stream,
+            0,
+            CodecId::Pcm,
+            &Dictionary::new(),
+            None,
+            None,
+            (0.0, None),
+        )
+        .unwrap();
+        let mut decoded = Vec::new();
+        for p in &encoded {
+            decoded.extend(dec.process(Some(p)).unwrap());
+        }
+        decoded.extend(dec.process(None).unwrap());
+        assert_eq!(decoded.iter().map(|p| p.duration).sum::<i64>(), 4800);
+        assert!(decoded.iter().any(|p| p.data.iter().any(|&b| b != 0)));
+    }
+
+    #[test]
+    fn mp3_streams_without_holding_the_clip() {
+        let mut opts = Dictionary::new();
+        opts.set("b", "128k");
+        let (mut enc, stream) = Audio::new(
+            &pcm(24000, 1),
+            0,
+            CodecId::Mp3,
+            &opts,
+            None,
+            None,
+            (0.0, None),
+        )
+        .unwrap();
+        let mut encoded = enc.process(Some(&packet([1000; 4096]))).unwrap();
+        assert!(!encoded.is_empty());
+        encoded.extend(enc.process(None).unwrap());
+        assert_eq!(encoded[0].duration, 0);
+        assert_eq!(encoded[1].pts, Some(0));
+        assert_eq!(encoded[1].duration, 576);
+        assert_eq!(encoded.last().unwrap().duration, 0);
+        let header = FrameHeader::parse(encoded[1].data[..4].try_into().unwrap()).unwrap();
+        assert_eq!(header.bitrate_kbps, 128);
+
+        // 模拟 MP3 封装器将最后一个索引包覆盖至首帧，并在文件开头写入 ID3。
+        let mut prefix = b"ID3\x04\0\0\0\0\0\x03abc".to_vec();
+        assert_eq!(gapless(std::io::Cursor::new(&prefix)), None);
+        prefix.extend_from_slice(&encoded.last().unwrap().data);
+        let (skip, length) = gapless(std::io::Cursor::new(prefix)).unwrap();
+        assert_eq!((length * 24000.0).round() as usize, 4096);
+        let (mut dec, _) = Audio::new(
+            &stream,
+            0,
+            CodecId::Pcm,
+            &Dictionary::new(),
+            None,
+            None,
+            (skip, Some(skip + length)),
+        )
+        .unwrap();
+        let mut decoded = Vec::new();
+        for p in &encoded[1..encoded.len() - 1] {
+            decoded.extend(dec.process(Some(p)).unwrap());
+        }
+        decoded.extend(dec.process(None).unwrap());
+        assert_eq!(decoded.iter().map(|p| p.duration).sum::<i64>(), 4096);
+    }
+
+    #[test]
+    fn rejects_bad_rates_and_oversized_packets() {
+        let opts = Dictionary::new();
+        assert!(Audio::new(&pcm(0, 1), 0, CodecId::Pcm, &opts, None, None, (0.0, None)).is_err());
+        let (mut audio, _) = Audio::new(
+            &pcm(48000, 1),
+            0,
+            CodecId::Pcm,
+            &opts,
+            Some(1),
+            None,
+            (0.0, None),
+        )
+        .unwrap();
+        assert!(audio.process(Some(&packet([1; 100]))).is_err());
+        audio.packet_limit = 3;
+        assert!(audio.process(Some(&packet([1, 2]))).is_err());
+    }
+}

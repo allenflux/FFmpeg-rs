@@ -1,0 +1,80 @@
+[package]
+name = "ffmpeg-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+default-run = "ffmpeg"
+license = "LGPL-2.1-or-later"
+
+[lib]
+name = "ffmpeg_rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "ffmpeg"
+path = "src/main.rs"
+
+[[bin]]
+name = "ffprobe"
+path = "src/bin/ffprobe.rs"
+
+[dependencies]
+symphonia = { version = "=0.6.1", features = ["all"] }
+serde_json = "1"
+rff-codec = "=0.9.9"
+rff-codec-aac = "=1.1.37"
+rff-codec-mp3 = "=1.1.19"
+rff-codec-pcm = "=0.9.9"
+rff-codec-h264 = { version = "=0.3.33", default-features = false }
+rusty_h264-decoder = { version = "=0.17.4", default-features = false, features = ["std"] }
+rusty_h264-encoder = { version = "=0.17.4", default-features = false, features = ["std"] }
+rusty_h264-common = { version = "=0.17.4", default-features = false, features = ["std"] }
+rff-codec-hevc = "=0.2.34"
+rusty_h265 = "=0.8.0"
+rff-codec-rawvideo = "=0.9.9"
+rff-filter = "=0.9.9"
+rff-resample = "=0.9.9"
+rff-format = "=0.9.9"
+rff-format-mp4 = "=0.9.9"
+rff-format-mkv = "=0.9.9"
+rff-format-ts = "=0.9.9"
+rff-format-wav = "=0.9.9"
+rff-format-y4m = "=0.9.9"
+rff-format-mp3 = "=0.9.9"
+rff-codec-jpeg = { version = "=0.9.9", default-features = false }
+rff-codec-png = { version = "=0.9.9", default-features = false }
+rff-codec-flac = { version = "=0.9.9", default-features = false }
+rff-codec-opus = { version = "=0.3.33", default-features = false }
+rff-codec-vorbis = { version = "=0.9.9", default-features = false }
+rff-codec-vp9 = { version = "=0.9.9", default-features = false }
+rff-codec-gif = { version = "=0.9.9", default-features = false }
+rff-codec-webp = { version = "=0.2.37", default-features = false }
+rff-codec-avif = { version = "=0.9.9", default-features = false }
+rff-format-avi = "=0.9.9"
+rff-format-flv = "=0.9.9"
+rff-format-ogg = "=0.9.9"
+rff-format-flac = "=0.9.9"
+rff-format-aiff = "=0.9.9"
+rff-format-caf = "=0.9.9"
+rff-format-jpeg = "=0.9.9"
+rff-format-mjpeg = "=0.9.9"
+rff-format-png = "=0.9.9"
+rff-format-webp = "=0.2.37"
+rff-format-gif = "=0.9.9"
+rff-format-ivf = "=0.9.9"
+rff-format-avif = "=0.9.9"
+rff-format-srt = "=0.9.9"
+rff-format-webvtt = "=0.9.9"
+rff-format-ass = "=0.9.9"
+rff-format-hls = "=0.9.9"
+rff-io = "=0.9.9"
+rff-core = "=0.9.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process", "thread", "fs"] }
+
+# 静态 musl 包不能动态装入显卡驱动。GNU x86_64 构建在运行时探测驱动。
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]
+rusty_nvenc = "=0.6.0"
+mini-nvcodec = "=0.1.0"
+mini-cuda = "0.1"

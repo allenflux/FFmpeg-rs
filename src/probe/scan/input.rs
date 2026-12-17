@@ -1,0 +1,557 @@
+//! MP4 使用采样表做随机定位并校验包尺寸，其他可流式读取的容器按需顺序读包。
+//! 逐包处理后只保留索引游标、一个 WAV 数据块和少量解码重排序信息。
+use super::*;
+use crate::index::Cursor;
+use rff_format::Demuxer;
+use std::io::{BufReader, SeekFrom};
+
+pub(super) struct Source {
+    pub size: u64,
+    pub flv: Option<flv::Metadata>,
+    pub programs: Vec<transport::Program>,
+    pub pids: Vec<u16>,
+    adts: Option<transport::Adts>,
+    ts: Option<transport::Timeline>,
+    trim: Option<(f64, f64)>,
+    pub fmt: &'static str,
+    pub streams: Vec<Stream>,
+    pub selected: Vec<usize>,
+    pub demux: Box<dyn Demuxer>,
+    cursor: Option<Cursor>,
+    // Matroska 索引记录的是 PTS，含 B 帧的素材需按容器块位置交错读取。
+    blocks: BTreeSet<(u64, usize)>,
+    video_order: Vec<Vec<i64>>,
+    y4m_pos: Option<u64>,
+    position: Vec<u64>,
+    wav: Option<Wave>,
+    mp3_offset: Option<u64>,
+}
+struct Wave {
+    pos: u64,
+    stride: usize,
+    block: usize,
+    pending: Option<(Packet, usize)>,
+}
+
+impl Wave {
+    fn probe(file: &mut File) -> io::Result<Option<(u64, usize)>> {
+        let len = file.metadata()?.len();
+        let mut offset = 12u64;
+        let mut stride = 0usize;
+        for _ in 0..4096 {
+            if offset.saturating_add(8) > len {
+                break;
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            let mut head = [0; 8];
+            file.read_exact(&mut head)?;
+            let size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+            offset += 8;
+            match &head[..4] {
+                b"fmt " if size >= 16 => {
+                    let mut data = [0; 16];
+                    file.read_exact(&mut data)?;
+                    stride = u16::from_le_bytes([data[12], data[13]]) as usize;
+                }
+                b"data" if stride > 0 => return Ok(Some((offset, stride))),
+                _ => {}
+            }
+            offset = offset.saturating_add(size + (size & 1));
+        }
+        Ok(None)
+    }
+
+    fn next(&mut self, demux: &mut dyn Demuxer) -> rff_core::Result<(Packet, Option<u64>, usize)> {
+        if self.pending.is_none() {
+            self.pending = Some((demux.read_packet()?, 0));
+        }
+        let Some((src, offset)) = &mut self.pending else {
+            return Err(Error::Eof);
+        };
+        let frames = usize::try_from(src.duration)
+            .ok()
+            .filter(|&n| n > 0 && n <= src.data.len() && src.data.len() % n == 0)
+            .ok_or_else(|| Error::invalid("WAV 包大小无效"))?;
+        let n = self.block.min(frames - *offset);
+        let step = src.data.len() / frames;
+        let data = src.data[*offset * step..(*offset + n) * step].to_vec();
+        let mut pkt = Packet::from_data(0, data);
+        pkt.pts = src.pts.map(|v| v.saturating_add(*offset as i64));
+        pkt.dts = pkt.pts;
+        pkt.duration = n as i64;
+        let size = n * self.stride;
+        let pos = self.pos;
+        self.pos = self.pos.saturating_add(size as u64);
+        *offset += n;
+        if *offset == frames {
+            self.pending = None;
+        }
+        Ok((pkt, Some(pos), size))
+    }
+}
+
+fn mp3_start(data: &[u8]) -> Option<u64> {
+    let mut offset = 0usize;
+    if data.starts_with(b"ID3") {
+        offset = 10
+            + data
+                .get(6..10)?
+                .iter()
+                .fold(0usize, |n, b| n * 128 + usize::from(*b & 127));
+    }
+    let frame = data.get(offset..)?;
+    let first = frame.get(..4)?.try_into().ok()?;
+    let header = rff_codec_mp3::rusty_mp3::header::FrameHeader::parse(first).ok()?;
+    let tag = 4 + 2 * usize::from(header.crc_protected) + header.side_info_len();
+    if matches!(frame.get(tag..tag + 4), Some(b"Xing" | b"Info")) {
+        offset += header.frame_size();
+    }
+    Some(offset as u64)
+}
+
+impl Source {
+    pub fn open(opts: &Options, mut file: File) -> io::Result<Self> {
+        let path = Path::new(&opts.input);
+        file.rewind()?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid("逐包探测需要可读取的普通文件"));
+        }
+        let mut head = [0; 8192];
+        let n = file.read(&mut head)?;
+        let reg = crate::media::formats();
+        let fmt = reg
+            .probe(&head[..n])
+            .or_else(|| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(|e| reg.by_extension(&e.to_ascii_lowercase()))
+            })
+            .ok_or_else(|| invalid("无法识别逐包探测的容器"))?
+            .name;
+        if matches!(fmt, "mp4" | "mov") {
+            crate::avformat::check_mp4_budget(&mut file)?;
+        } else if !matches!(
+            fmt,
+            "matroska" | "webm" | "mp3" | "wav" | "yuv4mpegpipe" | "flv"
+        ) && metadata.len() > (crate::limits::memory_bytes() / 8) as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "容器超出安全缓冲预算",
+            ));
+        }
+        let flv = if fmt == "flv" {
+            Some(flv::Metadata::read(&mut file, metadata.len())?)
+        } else {
+            None
+        };
+        let wave = if fmt == "wav" {
+            Wave::probe(&mut file)?
+        } else {
+            None
+        };
+        let (programs, pids) = if fmt == "mpegts" {
+            transport::programs(&mut file)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let ts = if fmt == "mpegts"
+            && (opts.packet.enabled()
+                || opts.frame.enabled()
+                || opts.count_packets
+                || opts.count_frames)
+        {
+            Some(transport::Timeline::read(&mut file)?)
+        } else {
+            None
+        };
+        let trim = if fmt == "mp3" {
+            file.rewind()?;
+            crate::audio::gapless(&mut file)
+        } else {
+            None
+        };
+        let mp3_offset = if fmt == "mp3" {
+            mp3_start(&head[..n])
+        } else {
+            None
+        };
+        file.rewind()?;
+        let mut demux = reg
+            .open_demuxer_seekable(fmt, Box::new(BufReader::new(file)))
+            .map_err(invalid)?;
+        let mut streams = demux.read_header().map_err(invalid)?;
+        let mut y4m_pos = None;
+        if fmt == "yuv4mpegpipe"
+            && let Some(eol) = head[..n].iter().position(|&b| b == 10)
+        {
+            let text = String::from_utf8_lossy(&head[..eol]);
+            if let Some(stream) = streams.first_mut()
+                && let Some((a, b)) = text
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix('A')?.split_once(':'))
+                && let (Ok(x), Ok(y)) = (a.parse(), b.parse())
+            {
+                stream.pixel_aspect = Some((x, y));
+            }
+            if head.get(eol + 1..eol + 7) == Some(b"FRAME\n") {
+                y4m_pos = Some((eol + 7) as u64);
+            }
+        }
+        for s in &mut streams {
+            if let Some(metadata) = &flv {
+                metadata.enrich(s);
+            }
+            vui::enrich(s, if fmt == "mpegts" { &head[..n] } else { &[] });
+        }
+        if fmt == "avi" {
+            avi_lengths(&head[..n], &mut streams)
+        }
+        let video_order = vec![Vec::new(); streams.len()];
+        if streams.is_empty()
+            || streams.len() > 1024
+            || streams.len() > crate::limits::memory_bytes() / 65536
+        {
+            return Err(invalid("探测轨道数超出预算"));
+        }
+        let mut ordinal = 0;
+        let mut selected = Vec::new();
+        let mut discarded = Vec::new();
+        for (i, stream) in streams.iter().enumerate() {
+            if stream.index != i
+                || stream.time_base.num <= 0
+                || stream.time_base.den <= 0
+                || stream.extradata.len() > crate::limits::memory_bytes() / 16
+            {
+                return Err(invalid("轨道索引或时间基无效"));
+            }
+            let keep = opts
+                .select
+                .matches(&stream.media_type.to_string(), &mut ordinal);
+            if keep {
+                selected.push(i);
+            }
+            discarded.push(!keep);
+        }
+        demux.set_discard(&discarded);
+        let wav = wave.map(|(pos, stride)| {
+            // FFmpeg 按每秒约十包向下取 2 的幂。RFF 每包最多 4096 帧。
+            let samples = (streams[0].sample_rate / 10).clamp(1, 4096);
+            Wave {
+                pos,
+                stride,
+                block: 1usize << samples.ilog2(),
+                pending: None,
+            }
+        });
+        let position = vec![0; streams.len()];
+        Ok(Self {
+            size: metadata.len(),
+            flv,
+            programs,
+            pids,
+            adts: None,
+            ts,
+            trim,
+            fmt,
+            streams,
+            selected,
+            demux,
+            cursor: None,
+            blocks: BTreeSet::new(),
+            video_order,
+            y4m_pos,
+            position,
+            wav,
+            mp3_offset,
+        })
+    }
+
+    pub fn locate(&mut self, start: Option<f64>) -> io::Result<Option<f64>> {
+        if start.is_none() && self.cursor.is_some() {
+            return Ok(None);
+        }
+        let has_chapters = !self.demux.chapters().is_empty();
+        let Some(index) = self.demux.sample_index() else {
+            return Ok(start);
+        };
+        let mut anchor = start;
+        if let Some(start) = start
+            && let Some(&primary) = self
+                .selected
+                .iter()
+                .find(|&&i| self.streams[i].media_type == MediaType::Video)
+        {
+            let tb = self.streams[primary].time_base.as_f64();
+            let tick = (start / tb).round() as i64;
+            let sample = index.sync_at_or_before(primary, tick).unwrap_or(0);
+            if let Some(info) = index.sample_info(primary, sample) {
+                // 其余音轨要从视频关键帧的解码时刻开始，避免 B 帧使音轨少取一段。
+                anchor = Some(info.dts as f64 * tb);
+            }
+        }
+        let mut tracks = Vec::new();
+        self.blocks.clear();
+        for order in &mut self.video_order {
+            order.clear();
+        }
+        for &i in &self.selected {
+            let stream = &self.streams[i];
+            let tb = stream.time_base;
+            let ts = if stream.media_type == MediaType::Video {
+                start
+            } else {
+                anchor
+            };
+            self.position[i] = ts
+                .and_then(|t| index.sync_at_or_before(i, (t / tb.as_f64()).round() as i64))
+                .unwrap_or(0);
+            if stream.codec_tag == Some(*b"text") && has_chapters {
+                continue;
+            }
+            if matches!(self.fmt, "matroska" | "webm") {
+                if let Some(sample) = index.sample_info(i, self.position[i]) {
+                    self.blocks.insert((sample.offset, i));
+                }
+            } else {
+                tracks.push((i, self.position[i], tb.num, tb.den));
+            }
+        }
+        self.cursor = Some(Cursor::new(index, tracks).map_err(invalid)?);
+        Ok(None)
+    }
+
+    pub fn next(&mut self) -> io::Result<Option<(Packet, Info)>> {
+        let limit = crate::limits::memory_bytes() / 16;
+        loop {
+            let read = if let Some(adts) = &mut self.adts {
+                let i = adts.packet.stream_index;
+                let packet = adts.next(self.streams[i].time_base).map_err(invalid)?;
+                if adts.offset == adts.packet.data.len() {
+                    self.adts = None;
+                }
+                let size = packet.data.len();
+                let pos = self.ts.as_mut().and_then(|t| t.adts_pos.take());
+                Ok((packet, pos, size))
+            } else if let Some((offset, i)) = self.blocks.pop_first() {
+                let index = self
+                    .demux
+                    .sample_index()
+                    .ok_or_else(|| invalid("Matroska 索引不可用"))?;
+                let n = self.position[i];
+                let entry = index
+                    .sample_info(i, n)
+                    .ok_or_else(|| invalid("缺少 Matroska 包索引"))?;
+                if entry.size as usize > limit {
+                    return Err(invalid("Matroska 包超出预算"));
+                }
+                let mut packet = index.read_sample(i, n).map_err(invalid)?;
+                self.position[i] = n.saturating_add(1);
+                if let Some(next) = index.sample_info(i, self.position[i]) {
+                    self.blocks.insert((next.offset, i));
+                }
+                if self.streams[i].media_type == MediaType::Video
+                    && packet.dts.is_none()
+                    && let Some(pts) = packet.pts
+                {
+                    let order = &mut self.video_order[i];
+                    let reordered = (1..=12)
+                        .filter_map(|x| index.sample_info(i, n.saturating_add(x)))
+                        .any(|next| next.pts < pts);
+                    if n == 0 && reordered
+                        || !order.is_empty()
+                        || n == 0
+                            && (1..=12).any(|x| {
+                                index
+                                    .sample_info(i, x)
+                                    .zip(index.sample_info(i, x + 1))
+                                    .is_some_and(|(a, b)| a.pts > b.pts)
+                            })
+                    {
+                        order.push(pts);
+                        order.sort_unstable();
+                        if order.len() > 2 {
+                            packet.dts = Some(order.remove(0));
+                        }
+                    } else {
+                        packet.dts = Some(pts);
+                    }
+                }
+                // 标准单字节轨道号的 SimpleBlock 头为轨道号、两字节时间和标志位。
+                Ok((packet, offset.checked_sub(4), entry.size as usize))
+            } else if let Some(cursor) = &mut self.cursor {
+                let index = self
+                    .demux
+                    .sample_index()
+                    .ok_or_else(|| invalid("容器索引不可用"))?;
+                cursor.read(index).and_then(|packet| {
+                    let i = packet.stream_index;
+                    let pos = self
+                        .position
+                        .get_mut(i)
+                        .ok_or_else(|| Error::invalid("包索引无效"))?;
+                    let item = index
+                        .sample_info(i, *pos)
+                        .ok_or_else(|| Error::invalid("缺少包描述"))?;
+                    *pos = pos.saturating_add(1);
+                    Ok((packet, Some(item.offset), item.size as usize))
+                })
+            } else if let Some(ts) = &mut self.ts {
+                ts.next(self.demux.as_mut(), &self.streams).map(|packet| {
+                    let size = packet.data.len();
+                    let pos = ts.position(packet.stream_index, self.pids.get(packet.stream_index));
+                    (packet, pos, size)
+                })
+            } else if let Some(wave) = &mut self.wav {
+                wave.next(self.demux.as_mut())
+            } else {
+                self.demux.read_packet().map(|pkt| {
+                    let n = pkt.data.len();
+                    let pos = self.mp3_offset;
+                    self.mp3_offset = pos.and_then(|p| p.checked_add(n as u64));
+                    (pkt, pos, n)
+                })
+            };
+            let (mut packet, mut offset, size) = match read {
+                Ok(v) => v,
+                Err(Error::Eof) => return Ok(None),
+                Err(e) => return Err(invalid(e)),
+            };
+            if packet.data.len() > limit || size > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "探测包超过内存预算",
+                ));
+            }
+            let i = packet.stream_index;
+            let stream = self
+                .streams
+                .get(i)
+                .ok_or_else(|| invalid("解复用器返回非法包索引"))?;
+            if self.selected.binary_search(&i).is_err() {
+                continue;
+            }
+            if self.fmt == "mpegts"
+                && stream.codec_id == CodecId::Aac
+                && packet.duration == 0
+                && packet.data.first() == Some(&0xff)
+            {
+                if let Some(ts) = &mut self.ts {
+                    ts.adts_pos = offset;
+                }
+                self.adts = Some(transport::Adts {
+                    packet,
+                    offset: 0,
+                    samples: 0,
+                });
+                continue;
+            }
+            if self.fmt == "yuv4mpegpipe" {
+                packet.duration = 1;
+                offset = self.y4m_pos;
+                self.y4m_pos = offset.and_then(|p| p.checked_add(size as u64 + 6));
+            }
+            if matches!(self.fmt, "matroska" | "webm")
+                && stream.codec_id == CodecId::Aac
+                && stream.sample_rate > 0
+                && packet.duration == 0
+            {
+                packet.duration =
+                    (1024. / stream.sample_rate as f64 / stream.time_base.as_f64()) as i64;
+            }
+            if stream.codec_id == CodecId::Mp3 && packet.duration == 0 {
+                packet.duration = if stream.sample_rate >= 32000 {
+                    1152
+                } else {
+                    576
+                };
+            }
+            if stream.media_type == MediaType::Audio || stream.codec_id == CodecId::RawVideo {
+                packet.dts = packet.dts.or(packet.pts);
+                packet.flags.keyframe = true;
+            }
+            if self.fmt == "flv" && stream.codec_id == CodecId::H264 {
+                if packet
+                    .pts
+                    .zip(packet.dts)
+                    .is_some_and(|(p, d)| p - d >= 0x800000)
+                {
+                    packet.pts = packet.pts.map(|p| p - 0x1000000);
+                }
+                if let Some(cfg) = rff_format::avc::parse_avcc(&stream.extradata) {
+                    let mut data = Vec::new();
+                    if packet.flags.keyframe {
+                        data.extend_from_slice(&cfg.headers_annexb);
+                    }
+                    rff_format::avc::avcc_to_annexb(&packet.data, cfg.nal_len, &mut data);
+                    packet.data = data;
+                }
+            }
+            packet.time_base = stream.time_base;
+            let mut info = Info::new(&packet, stream, offset, size);
+            info.stream_id = self.ts.as_ref().and_then(|ts| ts.ids.get(&i).copied());
+            if matches!(self.fmt, "mp4" | "mov")
+                && stream.codec_id == CodecId::Aac
+                && stream.time_base.den == stream.sample_rate as i32
+                && stream.time_base.num == 1
+                && (1..1024).contains(&info.duration)
+                && stream.nb_frames == Some(self.position[i])
+            {
+                info.padding = (1024 - info.duration) as u64;
+            }
+            if let Some((skip, length)) = self.trim
+                && let Some(ts) = packet.pts
+            {
+                let rate = f64::from(stream.sample_rate);
+                let start = (skip * rate).round() as i64;
+                let end = ((skip + length) * rate).round() as i64;
+                info.skip = start.saturating_sub(ts).clamp(0, packet.duration.max(0)) as u64;
+                info.padding = ts
+                    .saturating_add(packet.duration)
+                    .saturating_sub(end)
+                    .clamp(0, packet.duration.max(0)) as u64;
+            }
+            return Ok(Some((packet, info)));
+        }
+    }
+}
+
+// AVI 时间基由 dwScale/dwRate 指定，dwLength 已按该时间基计数。
+// 只看前置 hdrl/strl 的流头，不在压缩数据里搜索标签。
+fn avi_lengths(mut data: &[u8], streams: &mut [Stream]) {
+    fn children(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+        std::iter::from_fn(move || {
+            let tag = data.get(..4)?;
+            let n = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+            let rest = &data[8..];
+            let part = &rest[..rest.len().min(n)];
+            data = rest.get(n + n % 2..).unwrap_or_default();
+            Some((tag, part))
+        })
+    }
+    if !data.starts_with(b"RIFF") || data.get(8..12) != Some(b"AVI ") {
+        return;
+    }
+    data = &data[12..];
+    let Some((_, list)) = children(data).find(|(tag, d)| *tag == b"LIST" && d.starts_with(b"hdrl"))
+    else {
+        return;
+    };
+    for ((_, track), s) in children(&list[4..])
+        .filter(|(tag, d)| *tag == b"LIST" && d.starts_with(b"strl"))
+        .zip(streams)
+    {
+        if let Some((_, h)) =
+            children(&track[4..]).find(|(tag, d)| *tag == b"strh" && d.len() >= 36)
+        {
+            let n = u32::from_le_bytes([h[32], h[33], h[34], h[35]]);
+            if n != 0 && n != u32::MAX {
+                s.duration = Some(n.into());
+                if s.media_type == MediaType::Video {
+                    s.nb_frames = Some(n.into())
+                }
+            }
+        }
+    }
+}

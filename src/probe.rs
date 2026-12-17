@@ -1,0 +1,1196 @@
+//! 纯 Rust 的 ffprobe 命令入口。普通查询只读容器描述，只有请求帧信息或帧计数时才解码。
+
+mod mp4;
+mod scan;
+mod transport;
+
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::path::Path;
+use symphonia::core::{
+    codecs::{CodecParameters, audio, video},
+    common::Limit,
+    formats::{Track, TrackFlags, probe::Hint},
+    io::{MediaSource, MediaSourceStream},
+    meta::{MetadataOptions, RawValue, StandardTag},
+    units::TimeBase,
+};
+
+#[derive(Default)]
+struct Fields {
+    all: bool,
+    names: BTreeSet<String>,
+}
+
+impl Fields {
+    fn add(&mut self, fields: Option<&str>) {
+        if let Some(fields) = fields {
+            self.names.extend(
+                fields
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+        } else {
+            self.all = true;
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.all || self.names.contains(key)
+    }
+
+    fn enabled(&self) -> bool {
+        self.all || !self.names.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct Section {
+    entries: Fields,
+    tags: Fields,
+    disposition: Fields,
+    side: Fields,
+}
+
+impl Section {
+    fn enabled(&self) -> bool {
+        self.entries.enabled()
+            || self.tags.enabled()
+            || self.disposition.enabled()
+            || self.side.enabled()
+    }
+
+    fn show_all(&mut self) {
+        self.entries.all = true;
+        self.tags.all = true;
+        self.disposition.all = true;
+        self.side.all = true;
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    kind: Option<&'static str>,
+    index: Option<usize>,
+}
+
+impl Selection {
+    fn parse(s: &str) -> Result<Self, String> {
+        let (kind, index) = s.split_once(':').map_or((s, None), |(k, i)| (k, Some(i)));
+        let (kind, index) = match kind {
+            "a" => (Some("audio"), index),
+            "v" | "V" => (Some("video"), index),
+            "s" => (Some("subtitle"), index),
+            "d" => (Some("data"), index),
+            _ => (None, Some(s)),
+        };
+        let index = index
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| format!("无效的流选择器 {s}"))?;
+        Ok(Self { kind, index })
+    }
+
+    // v:0 是第一个视频流，0 是整个文件中序号为零的流。
+    fn matches(&self, kind: &str, ordinal: &mut usize) -> bool {
+        if self.kind.is_some_and(|requested| kind != requested) {
+            return false;
+        }
+        let selected = self.index.is_none_or(|index| index == *ordinal);
+        *ordinal += 1;
+        selected
+    }
+}
+
+#[derive(Default)]
+enum Style {
+    #[default]
+    Default,
+    Json,
+    Csv,
+    Compact,
+}
+
+#[derive(Default)]
+struct Output {
+    style: Style,
+    no_keys: bool,
+    no_wrappers: bool,
+    compact: bool,
+    separator: char,
+}
+
+fn boolean(value: &str) -> Result<bool, String> {
+    match value {
+        "0" | "false" | "no" => Ok(false),
+        "1" | "true" | "yes" => Ok(true),
+        _ => Err(format!("无效的布尔值 {value}")),
+    }
+}
+
+impl Output {
+    fn parse(spec: &str) -> Result<Self, String> {
+        let (name, options) = spec.split_once('=').unwrap_or((spec, ""));
+        let mut out = Self::default();
+        out.style = match name {
+            "default" => Style::Default,
+            "json" => Style::Json,
+            "csv" => {
+                out.separator = ',';
+                out.no_keys = true;
+                Style::Csv
+            }
+            "compact" => {
+                out.separator = '|';
+                Style::Compact
+            }
+            _ => return Err(format!("不支持的输出格式 {name}")),
+        };
+        for option in options.split(':').filter(|s| !s.is_empty()) {
+            let (key, value) = option
+                .split_once('=')
+                .ok_or_else(|| format!("无效的输出选项 {option}"))?;
+            match (&out.style, key) {
+                (Style::Default, "nw" | "noprint_wrappers") => out.no_wrappers = boolean(value)?,
+                (Style::Default | Style::Csv | Style::Compact, "nokey" | "nk") => {
+                    out.no_keys = boolean(value)?
+                }
+                (Style::Csv | Style::Compact, "print_section" | "p") => {
+                    out.no_wrappers = !boolean(value)?
+                }
+                (Style::Csv | Style::Compact, "item_sep" | "s") if value.len() == 1 => {
+                    out.separator = value.as_bytes()[0] as char
+                }
+                (Style::Json, "compact" | "c") => out.compact = boolean(value)?,
+                _ => return Err(format!("不支持的输出选项 {option}")),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    input: OsString,
+    format: Section,
+    stream: Section,
+    packet: Section,
+    frame: Section,
+    chapter: Section,
+    program: Section,
+    program_stream: Section,
+    count_packets: bool,
+    count_frames: bool,
+    intervals: Vec<scan::Interval>,
+    select: Selection,
+    output: Output,
+    error: bool,
+    quiet: bool,
+}
+
+impl Options {
+    fn entries(&mut self, entries: &str) -> Result<(), String> {
+        for section in entries.split(':') {
+            let (name, fields) = section
+                .split_once('=')
+                .map_or((section, None), |(n, f)| (n, Some(f)));
+            match name {
+                "stream" if fields.is_none() => self.stream.show_all(),
+                "format" if fields.is_none() => self.format.show_all(),
+                "packet" if fields.is_none() => self.packet.show_all(),
+                "frame" if fields.is_none() => self.frame.show_all(),
+                "chapter" if fields.is_none() => self.chapter.show_all(),
+                "program" if fields.is_none() => self.program.show_all(),
+                "program_stream" if fields.is_none() => self.program_stream.show_all(),
+                "packet" => self.packet.entries.add(fields),
+                "frame" => self.frame.entries.add(fields),
+                "chapter" => self.chapter.entries.add(fields),
+                "program" => self.program.entries.add(fields),
+                "program_stream" => self.program_stream.entries.add(fields),
+                "chapter_tags" => self.chapter.tags.add(fields),
+                "program_tags" => self.program.tags.add(fields),
+                "packet_tags" => self.packet.tags.add(fields),
+                "frame_tags" => self.frame.tags.add(fields),
+                "stream_side_data" => self.stream.side.add(fields),
+                "packet_side_data" => self.packet.side.add(fields),
+                "frame_side_data" => self.frame.side.add(fields),
+                "stream" => self.stream.entries.add(fields),
+                "format" => self.format.entries.add(fields),
+                "stream_tags" => self.stream.tags.add(fields),
+                "format_tags" => self.format.tags.add(fields),
+                "stream_disposition" => self.stream.disposition.add(fields),
+                "error" => self.error = true,
+                _ => return Err(format!("不支持的输出段 {name}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn parse(args: &[OsString]) -> Result<Self, String> {
+        let mut opts = Self::default();
+        let mut requested = BTreeSet::new();
+        let mut iter = args.iter();
+        let mut positional = false;
+        while let Some(arg) = iter.next() {
+            let name = arg.to_string_lossy();
+            if !positional && name == "--" {
+                positional = true;
+                continue;
+            }
+            let mut next = || iter.next().ok_or_else(|| format!("选项 {name} 缺少参数"));
+            if positional || !name.starts_with('-') || name == "-" || name == "-i" {
+                if !opts.input.is_empty() {
+                    return Err("只能指定一个输入文件".into());
+                }
+                opts.input = if !positional && name == "-i" {
+                    next()?.clone()
+                } else {
+                    arg.clone()
+                };
+                continue;
+            }
+            match name.as_ref() {
+                "-hide_banner" => {}
+                "-loglevel" | "-v" => {
+                    opts.quiet = matches!(next()?.to_string_lossy().as_ref(), "quiet" | "-8")
+                }
+                "-show_streams" | "-show_format" | "-show_packets" | "-show_frames"
+                | "-show_chapters" | "-show_programs" => {
+                    requested.insert(name.into_owned());
+                }
+                "-count_packets" => opts.count_packets = true,
+                "-count_frames" => opts.count_frames = true,
+                "-read_intervals" => {
+                    opts.intervals = scan::Interval::parse(&next()?.to_string_lossy())?
+                }
+                "-show_error" => opts.error = true,
+                "-show_entries" => opts.entries(&next()?.to_string_lossy())?,
+                "-select_streams" => opts.select = Selection::parse(&next()?.to_string_lossy())?,
+                "-of" | "-print_format" | "-output_format" => {
+                    opts.output = Output::parse(&next()?.to_string_lossy())?
+                }
+                _ => return Err(format!("不支持的 ffprobe 选项 {name}")),
+            }
+        }
+        if opts.input.is_empty() {
+            return Err("未指定输入文件".into());
+        }
+        // -show_entries 对指定段的字段选择优先于 -show_*，且与两者的前后顺序无关。
+        for (flag, section) in [
+            ("-show_streams", &mut opts.stream),
+            ("-show_format", &mut opts.format),
+            ("-show_packets", &mut opts.packet),
+            ("-show_frames", &mut opts.frame),
+            ("-show_chapters", &mut opts.chapter),
+            ("-show_programs", &mut opts.program),
+        ] {
+            if requested.contains(flag) && !section.enabled() {
+                section.show_all();
+            }
+        }
+        if opts.program.entries.all && !opts.program_stream.enabled() {
+            opts.program_stream.show_all();
+        }
+        Ok(opts)
+    }
+}
+
+// 默认文本、紧凑文本和 CSV 都按 ffprobe 的字段顺序输出，不能用排序后的对象代替。
+#[derive(Default)]
+struct Row(Vec<(&'static str, Value)>);
+
+impl Row {
+    fn add(&mut self, key: &'static str, value: impl Into<Value>) {
+        self.0.push((key, value.into()));
+    }
+
+    fn finish(
+        &mut self,
+        section: &Section,
+        tags: Map<String, Value>,
+        disposition: Map<String, Value>,
+    ) {
+        self.0.retain(|(key, _)| section.entries.contains(key));
+        if !disposition.is_empty() {
+            self.add("disposition", disposition);
+        }
+        if !tags.is_empty() {
+            self.add("tags", tags);
+        }
+    }
+
+    fn into_json(self) -> Value {
+        Value::Object(
+            self.0
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.into(), v))
+                .collect(),
+        )
+    }
+
+    fn write(&self, out: &mut impl Write, name: &str, fmt: &Output) -> io::Result<()> {
+        let plain = matches!(fmt.style, Style::Default);
+        if !fmt.no_wrappers {
+            if plain {
+                writeln!(out, "[{}]", name.to_ascii_uppercase())?;
+            } else {
+                write!(out, "{name}")?;
+            }
+        }
+        let mut first = fmt.no_wrappers;
+        let mut emit = |prefix: &str, key: &str, value: &Value| -> io::Result<()> {
+            if !plain && !first {
+                write!(out, "{}", fmt.separator)?;
+            }
+            first = false;
+            if !fmt.no_keys {
+                write!(out, "{prefix}{key}=")?;
+            }
+            let text = match value {
+                Value::String(s) => s.clone(),
+                Value::Null => "N/A".into(),
+                _ => value.to_string(),
+            };
+            match fmt.style {
+                Style::Csv if text.contains([fmt.separator, '"', '\r', '\n']) => {
+                    write!(out, "\"{}\"", text.replace('"', "\"\""))
+                }
+                Style::Compact => write!(
+                    out,
+                    "{}",
+                    text.replace('\\', "\\\\")
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r")
+                        .replace(fmt.separator, &format!("\\{}", fmt.separator))
+                ),
+                Style::Default => writeln!(out, "{text}"),
+                _ => write!(out, "{text}"),
+            }
+        };
+        for (key, value) in &self.0 {
+            if let Value::Object(nested) = value {
+                let prefix = match (*key, plain) {
+                    ("tags", true) => "TAG:",
+                    ("tags", false) => "tag:",
+                    (_, true) => "DISPOSITION:",
+                    (_, false) => "disposition:",
+                };
+                for (k, v) in nested {
+                    emit(prefix, k, v)?;
+                }
+            } else {
+                emit("", key, value)?;
+            }
+        }
+        if !plain {
+            writeln!(out)?;
+        } else if !fmt.no_wrappers {
+            writeln!(out, "[/{}]", name.to_ascii_uppercase())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    streams: Vec<Row>,
+    programs: Vec<Row>,
+    chapters: Vec<Row>,
+    format: Option<Row>,
+    error: Option<Row>,
+}
+
+impl Report {
+    fn json(self, opts: &Options) -> Map<String, Value> {
+        let mut root = Map::new();
+        let ok = self.format.is_some();
+        for (name, enabled, rows) in [
+            (
+                "programs",
+                opts.program.enabled() || opts.program_stream.enabled(),
+                self.programs,
+            ),
+            ("streams", opts.stream.enabled(), self.streams),
+            ("chapters", opts.chapter.enabled(), self.chapters),
+        ] {
+            if ok && enabled {
+                root.insert(
+                    name.into(),
+                    Value::Array(rows.into_iter().map(Row::into_json).collect()),
+                );
+            }
+        }
+        if let Some(row) = self.format.filter(|_| opts.format.enabled()) {
+            root.insert("format".into(), row.into_json());
+        }
+        if let Some(row) = self.error {
+            root.insert("error".into(), row.into_json());
+        }
+        root
+    }
+
+    fn write(self, opts: &Options, out: &mut impl Write) -> io::Result<()> {
+        let fmt = &opts.output;
+        if matches!(fmt.style, Style::Json) {
+            let root = self.json(opts);
+            if fmt.compact {
+                serde_json::to_writer(&mut *out, &root)?;
+            } else {
+                serde_json::to_writer_pretty(&mut *out, &root)?;
+            }
+            return writeln!(out);
+        }
+        for row in self.programs {
+            row.write(out, "program", fmt)?;
+        }
+        for row in self.streams.into_iter().filter(|_| opts.stream.enabled()) {
+            row.write(out, "stream", fmt)?;
+        }
+        for row in self.chapters {
+            row.write(out, "chapter", fmt)?;
+        }
+        if let Some(row) = self.format.filter(|_| opts.format.enabled()) {
+            row.write(out, "format", fmt)?;
+        }
+        if let Some(row) = self.error {
+            row.write(out, "error", fmt)?;
+        }
+        Ok(())
+    }
+}
+
+fn codec_names(codec: Option<&CodecParameters>) -> (&'static str, &'static str, &'static str) {
+    use audio::well_known::*;
+    use video::well_known::*;
+    match codec {
+        Some(CodecParameters::Audio(a)) => {
+            let (short, long) = match a.codec {
+                CODEC_ID_PCM_U8 => ("pcm_u8", "PCM unsigned 8-bit"),
+                CODEC_ID_PCM_S16LE => ("pcm_s16le", "PCM signed 16-bit little-endian"),
+                CODEC_ID_PCM_S16BE => ("pcm_s16be", "PCM signed 16-bit big-endian"),
+                CODEC_ID_PCM_S24LE => ("pcm_s24le", "PCM signed 24-bit little-endian"),
+                CODEC_ID_PCM_S24BE => ("pcm_s24be", "PCM signed 24-bit big-endian"),
+                CODEC_ID_PCM_S32LE => ("pcm_s32le", "PCM signed 32-bit little-endian"),
+                CODEC_ID_PCM_F32LE => ("pcm_f32le", "PCM 32-bit floating point little-endian"),
+                CODEC_ID_PCM_F64LE => ("pcm_f64le", "PCM 64-bit floating point little-endian"),
+                CODEC_ID_PCM_MULAW => ("pcm_mulaw", "PCM mu-law"),
+                CODEC_ID_PCM_ALAW => ("pcm_alaw", "PCM A-law"),
+                CODEC_ID_MP3 => ("mp3", "MP3 (MPEG audio layer 3)"),
+                CODEC_ID_MP2 => ("mp2", "MP2 (MPEG audio layer 2)"),
+                CODEC_ID_FLAC => ("flac", "FLAC (Free Lossless Audio Codec)"),
+                CODEC_ID_AAC => ("aac", "AAC (Advanced Audio Coding)"),
+                CODEC_ID_ALAC => ("alac", "ALAC (Apple Lossless Audio Codec)"),
+                CODEC_ID_OPUS => ("opus", "Opus (Opus Interactive Audio Codec)"),
+                CODEC_ID_VORBIS => ("vorbis", "Vorbis"),
+                CODEC_ID_AC3 => ("ac3", "ATSC A/52A (AC-3)"),
+                CODEC_ID_EAC3 => ("eac3", "ATSC A/52B (AC-3, E-AC-3)"),
+                _ => ("unknown", "unknown"),
+            };
+            ("audio", short, long)
+        }
+        Some(CodecParameters::Video(v)) => {
+            let (short, long) = match v.codec {
+                CODEC_ID_H264 => ("h264", "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"),
+                CODEC_ID_HEVC => ("hevc", "H.265 / HEVC (High Efficiency Video Coding)"),
+                CODEC_ID_AV1 => ("av1", "Alliance for Open Media AV1"),
+                CODEC_ID_VP9 => ("vp9", "Google VP9"),
+                CODEC_ID_VP8 => ("vp8", "On2 VP8"),
+                CODEC_ID_MPEG4 => ("mpeg4", "MPEG-4 part 2"),
+                CODEC_ID_MPEG2 => ("mpeg2video", "MPEG-2 video"),
+                CODEC_ID_MJPEG => ("mjpeg", "Motion JPEG"),
+                _ => ("unknown", "unknown"),
+            };
+            ("video", short, long)
+        }
+        Some(CodecParameters::Subtitle(_)) => ("subtitle", "unknown", "unknown"),
+        _ => ("unknown", "unknown", "unknown"),
+    }
+}
+
+fn disposition(track: &Track, mp4: Option<&mp4::Track>, fields: &Fields) -> Map<String, Value> {
+    let mut values = Map::new();
+    for (name, flag) in [
+        ("default", TrackFlags::DEFAULT),
+        ("forced", TrackFlags::FORCED),
+        ("original", TrackFlags::ORIGINAL_LANGUAGE),
+        ("comment", TrackFlags::COMMENTARY),
+        ("hearing_impaired", TrackFlags::HEARING_IMPAIRED),
+        ("visual_impaired", TrackFlags::VISUALLY_IMPAIRED),
+        ("descriptions", TrackFlags::TEXT_DESCRIPTIONS),
+    ] {
+        if fields.contains(name) {
+            let enabled =
+                track.flags.contains(flag) || name == "default" && mp4.is_some_and(|t| t.enabled);
+            values.insert(name.into(), Value::from(u8::from(enabled)));
+        }
+    }
+    values
+}
+
+fn frame_rate(count: u32, base: TimeBase, duration: u64) -> Option<String> {
+    let a = u128::from(count) * u128::from(base.denom.get());
+    let b = u128::from(duration) * u128::from(base.numer.get());
+    if a == 0 || b == 0 {
+        return None;
+    }
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    Some(format!("{}/{}", a / x, b / x))
+}
+
+fn rate(bytes: u64, seconds: f64) -> Option<String> {
+    (seconds > 0.0).then(|| ((bytes as f64 * 8.0 / seconds) as u64).to_string())
+}
+
+fn audio_fields(
+    row: &mut Row,
+    codec: &str,
+    audio: &audio::AudioCodecParameters,
+    wav: bool,
+    delay: u64,
+) -> Option<String> {
+    let channels = audio.channels.as_ref().map(|c| c.count());
+    let bits = audio.bits_per_sample.unwrap_or(0);
+    let sample_fmt = match codec {
+        "pcm_u8" => "u8",
+        "pcm_f32le" => "flt",
+        "pcm_f64le" => "dbl",
+        "aac" | "mp3" | "vorbis" => "fltp",
+        "opus" | "ac3" | "eac3" => "fltp",
+        "alac" if bits > 16 => "s32p",
+        "alac" => "s16p",
+        _ if bits > 16 => "s32",
+        _ if bits > 0 => "s16",
+        _ => "unknown",
+    };
+    row.add("sample_fmt", sample_fmt);
+    row.add("sample_rate", audio.sample_rate.map(|r| r.to_string()));
+    row.add("channels", channels);
+    let layout = match (wav, channels) {
+        (false, Some(1)) => Some("mono"),
+        (false, Some(2)) => Some("stereo"),
+        (false, Some(6)) => Some("5.1"),
+        (false, Some(8)) => Some("7.1"),
+        _ => None,
+    };
+    row.add("channel_layout", layout);
+    let pcm = codec.starts_with("pcm_");
+    row.add("bits_per_sample", if pcm { bits } else { 0 });
+    row.add("initial_padding", delay);
+    row.add(
+        "seek_preroll",
+        match codec {
+            "aac" => 1024,
+            "mp3" => 9120,
+            _ => 0,
+        },
+    );
+    if !pcm || bits == 0 {
+        return None;
+    }
+    let bps = u128::from(audio.sample_rate?) * u128::from(bits) * channels? as u128;
+    Some(bps.to_string())
+}
+
+// 单独保存演示时钟，保证容器时长和单流时长使用相同的舍入规则。
+struct Clock {
+    base: Option<TimeBase>,
+    start: Option<i64>,
+    ticks: Option<u64>,
+}
+
+impl Clock {
+    fn read(track: &Track, mp4: Option<&mp4::Track>, format: &str) -> Self {
+        let mut base = track.time_base;
+        let mut ticks = track.duration.map(|d| d.get());
+        let mut start = (format != "wave").then_some(track.start_ts.get());
+        if let (Some(tb), Some(entry)) = (base, mp4) {
+            if entry.fragment_ticks > 0 {
+                ticks = Some(entry.fragment_ticks);
+                start = i64::try_from(entry.fragment_start.unwrap_or(0)).ok();
+            } else if let Some(length) = entry.duration {
+                // 轨道时基常比电影时基精细。先将编辑列表时长换算到轨道时基，
+                // 再与真实样本时长取较小值，避免非整毫秒帧率出现舍入偏差。
+                let limit =
+                    (length * f64::from(tb.denom.get()) / f64::from(tb.numer.get())).round() as u64;
+                ticks = Some(ticks.map_or(limit, |n| n.min(limit)));
+            }
+        }
+        if format == "mp3"
+            && let Some(tb) = base
+        {
+            // MP3 的统一时基能精确表示 MPEG 音频的所有标准采样率。
+            let scale = 14_112_000u64 * u64::from(tb.numer.get()) / u64::from(tb.denom.get());
+            start = i64::try_from(u64::from(track.delay.unwrap_or(0)).saturating_mul(scale)).ok();
+            ticks = ticks.and_then(|n| n.checked_mul(scale));
+            base = TimeBase::try_from_recip(14_112_000);
+        }
+        Self { base, start, ticks }
+    }
+
+    fn duration(&self) -> Option<f64> {
+        let base = self.base?;
+        Some(self.ticks? as f64 * f64::from(base.numer.get()) / f64::from(base.denom.get()))
+    }
+
+    fn start_seconds(&self) -> Option<f64> {
+        let base = self.base?;
+        Some(self.start? as f64 * f64::from(base.numer.get()) / f64::from(base.denom.get()))
+    }
+}
+
+fn stream_row(
+    index: usize,
+    track: &Track,
+    mp4: Option<&mp4::Track>,
+    format: &str,
+    section: &Section,
+    first_packet: Option<(i64, u64)>,
+) -> Row {
+    let (kind, name, long) =
+        if mp4.is_some_and(|t| t.codec == Some(*b"text")) && track.codec_params.is_none() {
+            ("data", "bin_data", "binary data")
+        } else {
+            codec_names(track.codec_params.as_ref())
+        };
+    let mut row = Row::default();
+    row.add("index", index);
+    row.add("codec_name", name);
+    row.add("codec_long_name", long);
+    let profile = match track.codec_params.as_ref() {
+        Some(CodecParameters::Video(video)) => video.profile.map(|p| p.get()),
+        Some(CodecParameters::Audio(audio)) => audio.profile.map(|p| p.get()),
+        _ => None,
+    };
+    let profile_name = match (name, profile) {
+        ("h264", Some(66)) => Some("Baseline"),
+        ("h264", Some(77)) | ("hevc", Some(1)) => Some("Main"),
+        ("h264", Some(100)) => Some("High"),
+        ("h264", Some(110)) => Some("High 10"),
+        ("hevc", Some(2)) => Some("Main 10"),
+        ("aac", Some(1)) => Some("LC"),
+        _ => None,
+    };
+    row.add("profile", profile_name);
+    if let Some(CodecParameters::Video(video)) = &track.codec_params {
+        row.add("level", video.level);
+    }
+    row.add("codec_type", kind);
+    let tag = mp4.and_then(|t| t.codec).unwrap_or_else(|| {
+        let code: u32 = match (format, name) {
+            ("wave", "pcm_f32le" | "pcm_f64le") => 3,
+            ("wave", "pcm_alaw") => 6,
+            ("wave", "pcm_mulaw") => 7,
+            ("wave", n) if n.starts_with("pcm_") => 1,
+            _ => 0,
+        };
+        code.to_le_bytes()
+    });
+    row.add(
+        "codec_tag_string",
+        tag.iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    (b as char).to_string()
+                } else {
+                    format!("[{b}]")
+                }
+            })
+            .collect::<String>(),
+    );
+    row.add("codec_tag", format!("0x{:04x}", u32::from_le_bytes(tag)));
+    let mut bit_rate = None;
+    let mut extra_size = None;
+    match track.codec_params.as_ref() {
+        Some(CodecParameters::Video(video)) => {
+            let config = video.extra_data.first().and_then(|extra| {
+                extra_size = Some(extra.data.len());
+                match name {
+                    "h264" => rff_format::avc::parse_avcc(&extra.data),
+                    "hevc" => rff_format::hvc::parse_hvcc(&extra.data),
+                    _ => None,
+                }
+            });
+            row.add("width", video.width);
+            row.add("height", video.height);
+            if let Some(config) = config {
+                row.add("pix_fmt", transport::pixels(name, &config.headers_annexb));
+                if name == "h264" {
+                    row.add("is_avc", "true");
+                    row.add("nal_length_size", config.nal_len.to_string());
+                }
+            }
+        }
+        Some(CodecParameters::Audio(audio)) => {
+            let delay = mp4
+                .and_then(|m| m.priming)
+                .unwrap_or_else(|| u64::from(track.delay.unwrap_or(0)));
+            bit_rate = audio_fields(&mut row, name, audio, format == "wave", delay);
+            extra_size = audio.extra_data.as_ref().map(|x| x.len());
+        }
+        _ => {}
+    }
+    row.add("id", mp4.map(|_| format!("0x{:x}", track.id)));
+    let mut clock = Clock::read(track, mp4, format);
+    if let Some((pts, _)) = first_packet {
+        clock.start = Some(pts);
+    }
+    let base = clock.base;
+    let ticks = clock.ticks;
+    let seconds = clock.duration();
+    if let (Some(bytes), Some(tb), Some(duration)) =
+        (mp4.and_then(|t| t.bytes), base, track.duration)
+    {
+        bit_rate = tb
+            .calc_duration(duration)
+            .and_then(|d| rate(bytes, d.as_secs_f64()));
+    }
+    let count = mp4.and_then(|t| t.count);
+    let fps = if kind == "video" {
+        count
+            .or_else(|| mp4.map(|entry| entry.fragment_frames))
+            .zip(base)
+            .zip(ticks)
+            .and_then(|((n, tb), d)| frame_rate(n, tb, d))
+            .or_else(|| first_packet.and_then(|(_, dur)| frame_rate(1, base?, dur)))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| "0/0".into());
+    row.add("r_frame_rate", fps.as_str());
+    row.add("avg_frame_rate", fps);
+    row.add(
+        "time_base",
+        base.map(|tb| format!("{}/{}", tb.numer, tb.denom)),
+    );
+    row.add("start_pts", clock.start);
+    row.add(
+        "start_time",
+        clock.start_seconds().map(|s| format!("{s:.6}")),
+    );
+    row.add("duration_ts", ticks);
+    row.add("duration", seconds.map(|s| format!("{s:.6}")));
+    row.add("bit_rate", bit_rate);
+    row.add("nb_frames", count.map(|n| n.to_string()));
+    if let Some(size) = extra_size.filter(|&n| n > 0) {
+        row.add("extradata_size", size);
+    }
+    let mut tags = Map::new();
+    if section.tags.contains("language") && (track.language.is_some() || mp4.is_some()) {
+        tags.insert(
+            "language".into(),
+            json!(track.language.as_deref().unwrap_or("und")),
+        );
+    }
+    if section.tags.contains("handler_name")
+        && let Some(handler) = mp4.and_then(|t| t.handler.as_ref())
+    {
+        tags.insert("handler_name".into(), json!(handler));
+    }
+    row.finish(section, tags, disposition(track, mp4, &section.disposition));
+    row
+}
+
+// 探测只限制实际读取的总字节数。seek 跳过媒体载荷不计费，也不恢复预算，
+// 避免伪造标签长度或重复跳转使探测任务无限制读入数据。
+struct ProbeSource {
+    inner: Box<dyn MediaSource>,
+    remaining: usize,
+}
+
+impl Read for ProbeSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = buf.len().min(self.remaining);
+        if count == 0 && !buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "超出探测读取预算",
+            ));
+        }
+        let n = self.inner.read(&mut buf[..count])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+impl Seek for ProbeSource {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl MediaSource for ProbeSource {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
+    }
+}
+
+fn inspect(opts: &Options, mut file: File) -> io::Result<Report> {
+    let mut index = mp4::Index::default();
+    let len = file.metadata()?.len();
+    let mut head = [0u8; 377];
+    let n = len.min(head.len() as u64) as usize;
+    file.rewind()?;
+    file.read_exact(&mut head[..n])?;
+    file.rewind()?;
+    let registry = crate::media::formats();
+    if let Some(fmt) = registry.probe(&head[..n]) {
+        match fmt.name {
+            "mpegts" | "yuv4mpegpipe" => {
+                return transport::inspect(&mut file, len, opts, &registry, fmt);
+            }
+            "mp4" | "mov" => {
+                crate::avformat::check_mp4_budget(&mut file)?;
+                index = mp4::Index::read(&mut file, len)?;
+                file.rewind()?;
+            }
+            _ => {}
+        }
+    }
+    let piped = matches!(opts.input.to_str(), Some("-" | "pipe:0" | "pipe:"));
+    inspect_source(opts, Box::new(file), (!piped).then_some(len), index)
+}
+
+fn inspect_source(
+    opts: &Options,
+    source: Box<dyn MediaSource>,
+    size: Option<u64>,
+    index: mp4::Index,
+) -> io::Result<Report> {
+    let path = Path::new(&opts.input);
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+    // 探测不展示封面，给标签、轨道输出和容器索引留出独立预算。
+    let budget = (crate::limits::memory_bytes() / 16).min(16 << 20);
+    let metadata = MetadataOptions::default()
+        .limit_tag_bytes(Limit::Maximum(budget / 4))
+        .limit_visual_bytes(Limit::Maximum(0));
+    let source = ProbeSource {
+        inner: source,
+        remaining: (crate::limits::memory_bytes() / 8).min(128 << 20),
+    };
+    let stream = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut reader = symphonia::default::get_probe()
+        .probe(&hint, stream, Default::default(), metadata)
+        .map_err(|err| {
+            if let symphonia::core::errors::Error::IoError(err) = err
+                && err.kind() == io::ErrorKind::OutOfMemory
+            {
+                return err;
+            }
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid data found when processing input",
+            )
+        })?;
+    if reader.tracks().len() > budget / 8192 {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "流数量超出探测内存预算",
+        ));
+    }
+    let mut report = Report::default();
+    let format = reader.format_info().short_name;
+    if opts.stream.enabled() {
+        // MKV 的流头不含起始时间戳，按需读取各轨第一个压缩包，无需解码。
+        let mut first = BTreeMap::new();
+        if format == "matroska"
+            && ["start_pts", "start_time", "avg_frame_rate", "r_frame_rate"]
+                .iter()
+                .any(|k| opts.stream.entries.contains(k))
+        {
+            let mut left = budget.min(4 << 20);
+            for _ in 0..64 {
+                let Ok(Some(pkt)) = reader.next_packet() else {
+                    break;
+                };
+                first
+                    .entry(pkt.track_id)
+                    .or_insert((pkt.pts.get(), pkt.dur.get()));
+                left = left.saturating_sub(pkt.data.len());
+                if first.len() == reader.tracks().len() || left == 0 {
+                    break;
+                }
+            }
+        }
+        let mut ordinal = 0;
+        for (i, track) in reader.tracks().iter().enumerate() {
+            let (kind, _, _) = codec_names(track.codec_params.as_ref());
+            if opts.select.matches(kind, &mut ordinal) {
+                report.streams.push(stream_row(
+                    i,
+                    track,
+                    index.tracks.get(&track.id),
+                    format,
+                    &opts.stream,
+                    first.get(&track.id).copied(),
+                ));
+            }
+        }
+    }
+    let (name, long) = match format {
+        "wave" => ("wav", "WAV / WAVE (Waveform Audio)"),
+        "isomp4" => ("mov,mp4,m4a,3gp,3g2,mj2", "QuickTime / MOV"),
+        "matroska" => ("matroska,webm", "Matroska / WebM"),
+        "flac" => ("flac", "raw FLAC"),
+        "mp3" => ("mp3", "MP2/3 (MPEG audio layer 2/3)"),
+        _ => (format, reader.format_info().long_name),
+    };
+    let info = reader.media_info();
+    let duration = info
+        .duration
+        .zip(info.time_base)
+        .and_then(|(d, tb)| tb.calc_duration(d))
+        .map(|d| d.as_secs_f64());
+    let start = info
+        .time_base
+        .filter(|_| format != "wave")
+        .and_then(|tb| tb.calc_time(info.start_ts));
+    let mut start = start.map(|s| s.as_secs_f64());
+    let mut duration = duration;
+    if format == "isomp4" || format == "mp3" {
+        let clocks = reader
+            .tracks()
+            .iter()
+            .map(|t| Clock::read(t, index.tracks.get(&t.id), format));
+        start = clocks
+            .clone()
+            .filter_map(|t| t.start_seconds())
+            .reduce(f64::min)
+            .or(start);
+        duration = clocks
+            .filter_map(|t| t.duration())
+            .filter(|d| *d > 0.0)
+            .reduce(f64::max)
+            .or(duration);
+    }
+    let mut row = Row::default();
+    row.add(
+        "filename",
+        if opts.input == "-" {
+            "pipe:".into()
+        } else {
+            path.to_string_lossy().into_owned()
+        },
+    );
+    row.add("nb_streams", reader.tracks().len());
+    row.add("nb_programs", 0);
+    row.add("nb_stream_groups", 0);
+    row.add("format_name", name);
+    row.add("format_long_name", long);
+    row.add("start_time", start.map(|s| format!("{s:.6}")));
+    row.add("duration", duration.map(|s| format!("{s:.6}")));
+    row.add("size", size.map(|s| s.to_string()));
+    row.add(
+        "bit_rate",
+        size.zip(duration)
+            .and_then(|(bytes, secs)| rate(bytes, secs)),
+    );
+    let mut tags = Map::new();
+    for (k, v) in index.tags {
+        if opts.format.tags.contains(&k) {
+            tags.insert(k, Value::String(v));
+        }
+    }
+    if opts.format.tags.enabled()
+        && let Some(metadata) = reader.metadata().skip_to_latest()
+    {
+        let mut remaining = budget / 4;
+        for tag in &metadata.media.tags {
+            let key = match &tag.std {
+                Some(StandardTag::Encoder(_)) => "encoder",
+                Some(StandardTag::TrackTitle(_)) => "title",
+                Some(StandardTag::Artist(_)) => "artist",
+                Some(StandardTag::Album(_)) => "album",
+                Some(StandardTag::Genre(_)) => "genre",
+                Some(StandardTag::Comment(_)) => "comment",
+                _ => &tag.raw.key,
+            };
+            if let RawValue::String(value) = &tag.raw.value
+                && opts.format.tags.contains(key)
+                && let Some(rest) = remaining.checked_sub(key.len() + value.len() + 64)
+            {
+                tags.insert(key.to_string(), Value::String(value.as_ref().clone()));
+                remaining = rest;
+            }
+        }
+    }
+    row.finish(&opts.format, tags, Map::new());
+    report.format = Some(row);
+    Ok(report)
+}
+
+pub fn run(args: &[OsString]) -> i32 {
+    if args
+        .iter()
+        .take_while(|v| *v != "-i")
+        .any(|v| v.to_str().is_some_and(crate::media::listing))
+    {
+        return 0;
+    }
+    let opts = match Options::parse(args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "ffprobe: {err}");
+            return 1;
+        }
+    };
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan::process(&opts, &mut out)
+    }))
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "容器或解码器异常终止",
+        ))
+    });
+    let (report, status) = match result {
+        Ok(status) => return if out.flush().is_err() { 1 } else { status },
+        Err(err) => {
+            let mut report = Report::default();
+            let message = err.to_string();
+            let text = message.split(" (os error ").next().unwrap_or(&message);
+            if !opts.quiet {
+                let _ = writeln!(io::stderr(), "{}: {text}", opts.input.to_string_lossy());
+            }
+            if opts.error {
+                // 与 AVERROR(ENOMEM)、AVERROR_INVALIDDATA 的取值保持一致。
+                let code = match err.kind() {
+                    io::ErrorKind::OutOfMemory => -12,
+                    _ => err
+                        .raw_os_error()
+                        .map(i32::saturating_neg)
+                        .unwrap_or(-1_094_995_529),
+                };
+                let mut row = Row::default();
+                row.add("code", code);
+                row.add("string", text);
+                report.error = Some(row);
+            }
+            (report, 1)
+        }
+    };
+    if report
+        .write(&opts, &mut out)
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        1
+    } else {
+        status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn options(args: &str) -> Result<Options, String> {
+        Options::parse(
+            &args
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn wave(opts: &Options) -> String {
+        // 一个 8 kHz 单声道、16 位、恰好 1 秒的 PCM 文件。
+        let mut data = b"RIFF".to_vec();
+        data.extend(16036u32.to_le_bytes());
+        data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        data.extend(8000u32.to_le_bytes());
+        data.extend(16000u32.to_le_bytes());
+        data.extend(b"\x02\0\x10\0data");
+        data.extend(16000u32.to_le_bytes());
+        data.resize(16044, 0);
+        let src = Box::new(Cursor::new(data));
+        let mut out = Vec::new();
+        inspect_source(opts, src, Some(16044), mp4::Index::default())
+            .unwrap()
+            .write(opts, &mut out)
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn seeking_does_not_reset_probe_budget() {
+        let mut source = ProbeSource {
+            inner: Box::new(Cursor::new([0; 32])),
+            remaining: 8,
+        };
+        source.read_exact(&mut [0; 8]).unwrap();
+        source.rewind().unwrap();
+        let err = source.read_exact(&mut [0; 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn duration_only() {
+        let opts = options("-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 audio.wav").unwrap();
+        assert_eq!(wave(&opts), "1.000000\n");
+    }
+
+    #[test]
+    fn json_types_and_filter() {
+        let opts = options("-show_entries stream=codec_name,sample_rate,channels:format=size -select_streams a:0 -print_format json -i x.wav").unwrap();
+        let data: Value = serde_json::from_str(&wave(&opts)).unwrap();
+        assert_eq!(
+            data,
+            json!({"format":{"size":"16044"}, "streams":[{"codec_name":"pcm_s16le","sample_rate":"8000","channels":1}]})
+        );
+        let opts = options("-show_streams -select_streams v:0 -of json x.wav").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&wave(&opts)).unwrap(),
+            json!({"streams":[]})
+        );
+    }
+
+    #[test]
+    fn csv_preserves_native_field_order() {
+        let opts =
+            options("-show_entries stream=channels,sample_rate -of csv=p=0:s=x x.wav").unwrap();
+        assert_eq!(wave(&opts), "8000x1\n");
+        let opts = options("-show_entries format=filename -of csv=p=0 a,b.wav").unwrap();
+        assert_eq!(wave(&opts), "\"a,b.wav\"\n");
+    }
+
+    #[test]
+    fn bad_arguments_return_errors() {
+        for args in [
+            "",
+            "-v",
+            "-show_entries unknown=x x.wav",
+            "-select_streams v:x x.wav",
+            "-of bogus x.wav",
+            "x.wav y.wav",
+        ] {
+            assert!(options(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn mp4_scan_checks_nested_sizes() {
+        let mut bytes =
+            Cursor::new(b"\0\0\0\x10ftypisom\0\0\0\0\0\0\0\x10moov\xff\xff\xff\xfftrak");
+        assert!(mp4::Index::read(&mut bytes, 32).is_err());
+        let tb = TimeBase::try_from_recip(30_000).unwrap();
+        assert_eq!(frame_rate(30, tb, 30_030).as_deref(), Some("30000/1001"));
+        assert_eq!(frame_rate(30, tb, 0), None);
+    }
+}

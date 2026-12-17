@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//! 只有带 NVIDIA 后端的构建才公布硬件编解码器。显式选卡失败不能悄悄退回软件编码。
+use super::*;
+use crate::dict::{Dict, av_dict_get, av_dict_set};
+
+const fn codec(name: &'static CStr, wrapper: &'static CStr, id: i32) -> Codec {
+    Codec {
+        name: name.as_ptr(),
+        long_name: name.as_ptr(),
+        media_type: 0,
+        id,
+        capabilities: 32 | (1 << 18),
+        max_lowres: 0,
+        priv_class: ptr::null(),
+        profiles: ptr::null(),
+        wrapper_name: wrapper.as_ptr(),
+    }
+}
+static CODECS: [Codec; 4] = [
+    codec(c"h264_nvenc", c"nvenc", H264),
+    codec(c"hevc_nvenc", c"nvenc", HEVC),
+    codec(c"h264_cuvid", c"cuvid", H264),
+    codec(c"hevc_cuvid", c"cuvid", HEVC),
+];
+
+pub(super) fn find(name: &CStr, encode: bool) -> *const c_void {
+    if !cfg!(nvidia) {
+        return ptr::null();
+    }
+    let range = if encode { 0..2 } else { 2..4 };
+    for c in &CODECS[range] {
+        // SAFETY: 每个名称都来自本文件的静态 C 字符串。
+        if unsafe { CStr::from_ptr(c.name) } == name {
+            return ptr::from_ref(c).cast();
+        }
+    }
+    ptr::null()
+}
+
+pub(super) fn entries() -> impl Iterator<Item = *const c_void> {
+    CODECS
+        .iter()
+        .take(if cfg!(nvidia) { 4 } else { 0 })
+        .map(|c| ptr::from_ref(c).cast())
+}
+
+pub(super) fn identify(p: *const c_void) -> Option<(bool, i32)> {
+    entries()
+        .position(|c| c == p)
+        .map(|i| (i < 2, CODECS[i].id))
+}
+
+pub(super) unsafe fn options(
+    c: &CodecContext,
+    opts: *mut *mut Dict,
+    encode: bool,
+) -> Result<(i32, rff_core::Dictionary, Vec<&'static CStr>), i32> {
+    let mut device = 0;
+    if !c.hw_device_ctx.is_null() {
+        // SAFETY: 上下文持有设备引用，仅读取本项目创建设备的序号。
+        device = unsafe { crate::gpu::device_index(c.hw_device_ctx) }.ok_or(ENOSYS)?;
+    }
+    let mut out = rff_core::Dictionary::new();
+    let mut consumed = Vec::new();
+    if encode {
+        if c.gop_size > 0 {
+            out.set("g", c.gop_size.to_string());
+        }
+        if c.bit_rate > 0 {
+            out.set("b", c.bit_rate.to_string());
+        }
+    }
+    // SAFETY: 读取配置期间没有其他调用者修改字典。
+    if let Some(&dict) = unsafe { opts.as_ref() } {
+        for key in [c"gpu", c"preset", c"b", c"g", c"qp", c"cq", c"crf"] {
+            if !encode && key != c"gpu" {
+                continue;
+            }
+            // SAFETY: 静态键，查询返回的值在移除配置前有效。
+            let Some(item) = (unsafe { av_dict_get(dict, key.as_ptr(), ptr::null(), 0).as_ref() })
+            else {
+                continue;
+            };
+            // SAFETY: 读取字典持有的以零结尾的值。
+            let text = unsafe { CStr::from_ptr(item.value) }
+                .to_str()
+                .map_err(|_| EINVAL)?;
+            if key == c"gpu" {
+                let id = text.parse::<i32>().map_err(|_| EINVAL)?;
+                if id < 0 || (!c.hw_device_ctx.is_null() && id != device) {
+                    return Err(EINVAL);
+                }
+                device = id;
+            } else {
+                out.set(key.to_str().map_err(|_| EINVAL)?, text);
+            }
+            consumed.push(key);
+        }
+    }
+    Ok((device, out, consumed))
+}
+
+pub(super) unsafe fn consume(opts: *mut *mut Dict, keys: Vec<&'static CStr>) {
+    for key in keys {
+        // SAFETY: 配置已生效，每个键只从调用方独占的原始字典中删除一次。
+        unsafe { av_dict_set(opts, key.as_ptr(), ptr::null(), 0) };
+    }
+}
+
+pub(crate) fn check_hevc(data: &[u8]) -> Result<(), i32> {
+    if data.len() > crate::limits::memory_bytes() / 16 {
+        return Err(ENOMEM);
+    }
+    if !(data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])) {
+        return Err(INVALID);
+    }
+    if data
+        .windows(3)
+        .filter(|w| *w == [0, 0, 1])
+        .nth(4096)
+        .is_some()
+    {
+        return Err(ENOMEM);
+    }
+    let nals = avc::split_annexb(data);
+    if nals.is_empty() {
+        return Err(INVALID);
+    }
+    let mut start = false;
+    for nal in nals {
+        if nal.len() < 2 || nal[0] & 128 != 0 || nal[1] & 7 == 0 {
+            return Err(INVALID);
+        }
+        let kind = (nal[0] >> 1) & 63;
+        if kind == 33 {
+            if nal.len() > 65535 {
+                return Err(INVALID);
+            }
+            // 按编码尺寸和 CTB 网格控制预算，不能仅信任裁剪后的可见区域。
+            let rbsp = rusty_h265::nal::unescape(&nal[2..]);
+            let s = catch_unwind(|| rusty_h265::ps::parse_sps(&rbsp.data))
+                .map_err(|_| INVALID)?
+                .map_err(|_| INVALID)?;
+            if s.chroma_format_idc != 1
+                || !matches!(s.bit_depth_luma, 8 | 10)
+                || s.bit_depth_luma != s.bit_depth_chroma
+            {
+                return Err(ENOSYS);
+            }
+            let [left, right, top, bottom] = s.conf_win.map(u64::from);
+            if (left + right) * 2 >= u64::from(s.width)
+                || (top + bottom) * 2 >= u64::from(s.height)
+                || s.ordering.iter().any(|o| {
+                    o.max_dec_pic_buffering_minus1 >= 16
+                        || o.max_num_reorder_pics > o.max_dec_pic_buffering_minus1
+                })
+            {
+                return Err(INVALID);
+            }
+            check_size(
+                s.pic_width_in_ctbs.checked_mul(s.ctb_size).ok_or(ENOMEM)?,
+                s.pic_height_in_ctbs.checked_mul(s.ctb_size).ok_or(ENOMEM)?,
+            )?;
+        } else if kind < 32 && nal.get(2).is_some_and(|b| b & 128 != 0) {
+            if start {
+                return Err(ENOSYS);
+            }
+            start = true;
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct Config {
+    pix_fmt: i32,
+    methods: i32,
+    device_type: i32,
+}
+
+// 当前 NVENC 和 NVDEC 的 C 收发接口只接受主机 YUV420P 帧，内部转换 NV12。
+// 允许指定 CUDA 设备上下文或由后端选卡，尚不能给编解码器传入 CUDA 帧池。
+#[unsafe(no_mangle)]
+extern "C" fn avcodec_get_hw_config(codec: *const c_void, index: i32) -> *const Config {
+    static CUDA: Config = Config {
+        pix_fmt: 0,
+        methods: 1 | 4,
+        device_type: 2,
+    };
+    if index == 0 && identify(codec).is_some() {
+        &CUDA
+    } else {
+        ptr::null()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_registered_hardware_has_device_config() {
+        assert!(avcodec_get_hw_config(avcodec_find_decoder(H264), 0).is_null());
+        for device in entries() {
+            assert!(!avcodec_get_hw_config(device, 0).is_null());
+            assert!(avcodec_get_hw_config(device, 1).is_null());
+        }
+    }
+}

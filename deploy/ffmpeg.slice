@@ -1,0 +1,11 @@
+[Unit]
+Description=FFmpeg Rust media workers
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+CPUQuota=200%
+MemoryHigh=896M
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=128

@@ -1,0 +1,2 @@
+{"name":"extract-aac","args":["-hide_banner","-v","error","-i","in.mp4","-map","0:a:0","-c:a","copy","-f","adts","out.aac"]}
+{"name":"trim-aac","args":["-v","error","-i","in.mp4","-ss","0.5","-t","1","-vn","-c:a","copy","-f","adts","cut.aac"]}
