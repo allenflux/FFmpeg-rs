@@ -7,6 +7,8 @@ use std::{ffi::OsString, path::PathBuf};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RawInput {
     pub size: Option<(u32, u32)>,
+    pub layout: Option<crate::convert::pixels::Format>,
+    pub pgmyuv: bool,
     pub fps: Option<(i32, i32)>,
     pub format: Option<rff_core::PixelFormat>,
     pub rate: Option<u32>,
@@ -22,6 +24,7 @@ pub(crate) struct Job {
     pub raw: RawInput,
     pub output_fmt: Option<String>,
     pub bitexact: bool,
+    pub pixel_opts: bool,
     copy_ts: bool,
     pub hash: Option<String>,
     pub format_version: Option<u8>,
@@ -66,7 +69,7 @@ pub(crate) struct Job {
     pub map_chapters: Option<bool>,
 }
 
-fn seconds(text: &str) -> Result<f64> {
+pub(crate) fn seconds(text: &str) -> Result<f64> {
     let mut result = 0.0;
     let (number, scale) = if let Some(v) = text.strip_suffix("ms") {
         (v, 0.001)
@@ -88,7 +91,7 @@ fn seconds(text: &str) -> Result<f64> {
     Ok(result * scale)
 }
 
-fn frame_rate(s: &str) -> Result<(i32, i32)> {
+pub(crate) fn frame_rate(s: &str) -> Result<(i32, i32)> {
     let rate = crate::eval::video_rate(s).map_err(|_| "无效的帧率")?;
     let (a, b) = (rate.num, rate.den);
     if a <= 0 || b <= 0 || (a as f64 / b as f64) > 240.0 || a > 1 << 28 {
@@ -150,6 +153,15 @@ impl Job {
                 "-hide_banner" | "-nostdin" | "-nostats" | "-dn" => {}
                 "-copyts" => job.copy_ts = true,
                 "-bitexact" => job.bitexact = true,
+                "-flags" | "-fflags" if matches!(value()?, "+bitexact" | "bitexact") => {
+                    job.bitexact = true
+                }
+                // 裸图像编解码不做离散余弦变换，其他编码路径仍需各自验证。
+                "-idct" if value()? == "simple" => job.pixel_opts = true,
+                "-dct" if value()? == "fastint" => job.pixel_opts = true,
+                "-color_range" if matches!(value()?, "mpeg" | "tv" | "limited") => {
+                    job.pixel_opts = true
+                }
                 "-hash" => job.hash = Some(value()?.into()),
                 "-format_version" => {
                     let v = value()?.parse::<u8>()?;
@@ -218,6 +230,8 @@ impl Job {
                 "-ss" => {
                     job.input_seek = job.input.as_os_str().is_empty();
                     job.output_seek = !job.input_seek;
+                    job.aopts
+                        .set("input_seek", if job.input_seek { "1" } else { "0" });
                     job.start = seconds(value()?)?;
                 }
                 "-t" => duration = Some(seconds(value()?)?),
@@ -234,7 +248,14 @@ impl Job {
                     job.subtitle = Some(codec.into());
                     job.audio = Some(codec.into());
                 }
-                "-c:v" | "-vcodec" | "-codec:v" | "-c:v:0" => job.video = Some(value()?.into()),
+                "-c:v" | "-vcodec" | "-codec:v" | "-c:v:0" => {
+                    let codec = value()?;
+                    if job.input.as_os_str().is_empty() && codec == "pgmyuv" {
+                        job.raw.pgmyuv = true;
+                    } else {
+                        job.video = Some(codec.into());
+                    }
+                }
                 "-c:a" | "-acodec" | "-codec:a" | "-c:a:0" => job.audio = Some(value()?.into()),
                 "-b:v" | "-b:a" | "-ab" => {
                     let opts = if key == "-b:v" {
@@ -276,6 +297,11 @@ impl Job {
                     } else {
                         value()?.to_owned()
                     };
+                    if job.input.as_os_str().is_empty() && crate::media::pixels::signal(&spec) {
+                        job.input = spec.into();
+                        job.input_fmt = Some("lavfi".into());
+                        continue;
+                    }
                     let spec = if job.extra_input.is_some()
                         && matches!(
                             spec.split(['=', ',', '[']).next(),
@@ -310,14 +336,17 @@ impl Job {
                     job.video_filter = chain.join(",");
                 }
                 "-s" | "-s:v" | "-video_size" if job.input.as_os_str().is_empty() => {
-                    let (w, h) = crate::avformat::video_size(value()?).ok_or("无效的裸视频尺寸")?;
+                    let (w, h) = crate::avformat::video_size(value()?)
+                        .ok_or(crate::media::CliFailure(-22, "无效的裸视频尺寸"))?;
                     job.raw.size = Some((w as u32, h as u32));
                 }
                 "-pix_fmt" | "-pixel_format" if job.input.as_os_str().is_empty() => {
-                    job.raw.format = Some(
-                        rff_core::PixelFormat::from_name(value()?)
-                            .ok_or("不支持的裸视频像素格式")?,
-                    );
+                    let name = value()?;
+                    job.raw.format = rff_core::PixelFormat::from_name(name);
+                    job.raw.layout = crate::convert::pixels::Format::parse(name).ok();
+                    if job.raw.format.is_none() && job.raw.layout.is_none() {
+                        return Err(crate::media::CliFailure(-22, "不支持的裸视频像素格式").into());
+                    }
                 }
                 "-bsf:v" if job.input.as_os_str().is_empty() => {
                     job.video_trim = Some(crate::video::vp9::Trim::parse(value()?)?);
@@ -344,7 +373,9 @@ impl Job {
                             | "yuv440p12le"
                             | "yuv444p12le"
                     ) {
-                        return Err(format!("不支持的输出像素格式 {fmt}").into());
+                        crate::convert::pixels::Format::parse(fmt)
+                            .map_err(|_| crate::media::CliFailure(-22, "无效的输出像素格式"))?;
+                        job.pixel_opts = true;
                     }
                     job.output_pixel_format = Some(fmt.to_owned());
                 }
@@ -358,6 +389,14 @@ impl Job {
                 }
                 "-ar" => job.rate = Some(value()?.parse()?),
                 "-ac" => job.channels = Some(value()?.parse()?),
+                "-guess_layout_max" | "-guess_layout_max:a" => {
+                    let v = value()?;
+                    v.parse::<i32>()
+                        .ok()
+                        .filter(|n| *n >= 0)
+                        .ok_or("无效的最大推断声道数")?;
+                    job.aopts.set("guess_layout_max", v)
+                }
                 "-af" | "-filter:a" => job.aopts.set("af", value()?),
                 "-movflags" if matches!(value()?, "+faststart" | "faststart") => {
                     job.faststart = true
@@ -405,7 +444,7 @@ impl Job {
         {
             return Err("输入采样率或声道参数需要指定裸 PCM 格式".into());
         }
-        if (job.raw.size.is_some() || job.raw.format.is_some() || job.raw.fps.is_some())
+        if (job.raw.size.is_some() || job.raw.format.is_some() || job.raw.layout.is_some())
             && job.input_fmt.as_deref() != Some("rawvideo")
         {
             return Err("裸视频参数需要在输入侧指定 -f rawvideo".into());

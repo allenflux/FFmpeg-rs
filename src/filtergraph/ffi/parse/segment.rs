@@ -123,6 +123,32 @@ pub(in crate::filtergraph::ffi) fn keys(kind: &str) -> &'static [&'static str] {
             "start_sample",
             "end_sample",
         ],
+        "afade" => &[
+            "type",
+            "start_sample",
+            "nb_samples",
+            "start_time",
+            "duration",
+            "curve",
+            "silence",
+            "unity",
+        ],
+        "asetrate" => &["sample_rate"],
+        "aselect" => &["expr", "outputs"],
+        "apad" => &[
+            "packet_size",
+            "pad_len",
+            "whole_len",
+            "pad_dur",
+            "whole_dur",
+        ],
+        "pan" => &["args"],
+        "crystalizer" => &["i", "c"],
+        "extrastereo" => &["m", "c"],
+        "dcshift" => &["shift", "limitergain"],
+        "earwax" => &[],
+        "adelay" => &["delays", "all"],
+        "aecho" => &["in_gain", "out_gain", "delays", "decays"],
         "asetnsamples" => &["nb_out_samples", "pad"],
         "aresample" => &["sample_rate"],
         "aformat" => &["sample_fmts", "sample_rates", "channel_layouts"],
@@ -160,7 +186,9 @@ impl Pending {
         }
         if !args.is_empty() {
             for (i, part) in args.split(':').enumerate() {
-                let (key, value) = if let Some(pair) = part.split_once('=') {
+                let (key, value) = if kind == "pan" {
+                    ("args", part.strip_prefix("args=").unwrap_or(part))
+                } else if let Some(pair) = part.split_once('=') {
                     pair
                 } else {
                     (*keys(kind).get(i).ok_or(EINVAL)?, part)

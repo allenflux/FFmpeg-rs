@@ -1,4 +1,4 @@
-//! VP9 原始输出保留码流的色度采样和位深。RFF 包装器把 4:4:0 和 4:4:4 都
+//! VP9、H.264 和 HEVC 原始输出保留码流的色度采样和位深。RFF 包装器把 4:4:0 和 4:4:4 都
 //! 标作 Yuv444；底层已裁到可见区域，因此需按实际色度行数区分并检查长度。
 use super::*;
 use rff_core::VideoFrame;
@@ -19,11 +19,15 @@ impl Raw {
         let requested = job.output_pixel_format.as_deref();
         if raw
             && codec == CodecId::RawVideo
-            && stream.codec_id == CodecId::Vp9
             && job.complex.is_none()
             && matches!(job.video_filter.as_str(), "" | "null" | "scale")
             && job.fps.is_none()
-            && requested != Some("yuv420p")
+            && (stream.codec_id == CodecId::Vp9 && requested != Some("yuv420p")
+                || stream.codec_string.as_deref() == Some("Annex B")
+                    && (requested.is_none()
+                        || stream
+                            .pixel_format
+                            .is_some_and(|fmt| Some(fmt.name()) == requested)))
         {
             return Ok(Some(Self {
                 requested: job.output_pixel_format.clone(),
@@ -32,7 +36,9 @@ impl Raw {
             }));
         }
         if requested.is_some_and(|s| s != "yuv420p") {
-            return Err("该输出像素格式仅适用于保持 VP9 原始像素的裸视频或校验输出".into());
+            return Err(
+                "该输出像素格式仅适用于保持 VP9、H.264 或 HEVC 原始像素的裸视频或校验输出".into(),
+            );
         }
         Ok(None)
     }
@@ -49,7 +55,7 @@ impl Raw {
             || frame.planes.len() != 3
             || frame.strides.len() != 3
         {
-            return Err("VP9 输出帧尺寸或平面数变化".into());
+            return Err("输出帧尺寸或平面数变化".into());
         }
         let (w, h) = (w as usize, h as usize);
         let bytes = frame.format.bytes_per_sample();
@@ -75,19 +81,21 @@ impl Raw {
                     (w, h, frame.format.name())
                 }
             }
-            _ => return Err("不支持的 VP9 输出格式".into()),
+            _ => return Err("不支持的裸视频输出格式".into()),
         };
         if self.requested.as_deref().is_some_and(|s| s != name)
             || self.first.is_some_and(|s| s != name)
         {
-            return Err(format!("VP9 原始像素格式 {name} 与请求或前一帧不符").into());
+            return Err(format!("原始像素格式 {name} 与请求或前一帧不符").into());
         }
         self.first = Some(name);
-        let mut data = Vec::with_capacity((w * h + 2 * cw * ch) * bytes);
+        let mut data = Vec::new();
+        data.try_reserve_exact((w * h + 2 * cw * ch) * bytes)
+            .map_err(|_| "裸视频帧内存分配失败")?;
         for (i, (width, height)) in [(w, h), (cw, ch), (cw, ch)].into_iter().enumerate() {
             if frame.strides[i] != width * bytes || frame.planes[i].len() != width * height * bytes
             {
-                return Err("VP9 解码帧平面长度不匹配".into());
+                return Err("解码帧平面长度不匹配".into());
             }
             data.extend_from_slice(&frame.planes[i]);
         }

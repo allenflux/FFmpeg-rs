@@ -16,7 +16,7 @@ mod frame_side;
 mod hardware;
 pub(crate) mod metadata;
 pub(crate) use frame::{av_frame_copy_props, av_frame_get_buffer, av_frame_move_ref, av_frame_ref};
-pub(crate) use hardware::check_hevc;
+pub(crate) use hardware::{check_hevc, check_hevc_sequence};
 mod hdr;
 mod headers;
 pub(in crate::avformat) mod iamf;
@@ -36,6 +36,26 @@ use std::collections::VecDeque;
 
 const H264: i32 = 27;
 const HEVC: i32 = 172;
+
+// 已校验的裸码流访问单元与公开 API 共用同一套 SPS/VUI 解析规则。
+pub(crate) fn avc_sequence(data: &[u8], stream: &mut Stream) -> Option<(i32, i32)> {
+    let mut p = Parameters::empty();
+    headers::avc_info(data, &mut p)?;
+    let sar = p.sample_aspect_ratio;
+    if sar.num > 0 && sar.den > 0 {
+        stream.pixel_aspect = Some((sar.num as u32, sar.den as u32));
+    }
+    stream.color_range = match p.color_range {
+        1 => rff_core::ColorRange::Limited,
+        2 => rff_core::ColorRange::Full,
+        _ => rff_core::ColorRange::Unspecified,
+    };
+    stream.color.primaries = p.color_primaries as u16;
+    stream.color.transfer = p.color_trc as u16;
+    stream.color.matrix = p.color_space as u16;
+    let rate = p.framerate;
+    (rate.num > 0 && rate.den > 0).then_some((rate.num, rate.den))
+}
 
 // 只读流描述里的原始配置，不为探测首帧提前分配解码器的参考图像。
 pub(super) fn stream_info(p: &mut Parameters, data: &[u8]) {
@@ -595,7 +615,7 @@ fn check_sps(nal: &[u8]) -> Result<(), i32> {
     parse_sps(nal).map(|_| ())
 }
 
-fn parse_sps(nal: &[u8]) -> Result<rusty_h264_decoder::Sps, i32> {
+pub(crate) fn parse_sps(nal: &[u8]) -> Result<rusty_h264_decoder::Sps, i32> {
     if !(2..=65535).contains(&nal.len()) {
         return Err(INVALID);
     }
@@ -616,7 +636,14 @@ fn parse_sps(nal: &[u8]) -> Result<rusty_h264_decoder::Sps, i32> {
             rusty_h264_decoder::DecodeError::Unsupported(_) => ENOSYS,
             _ => INVALID,
         })?;
-    if sps.max_num_ref_frames > 16 || sps.seq_parameter_set_id > 31 {
+    if sps.max_num_ref_frames > 16
+        || sps.seq_parameter_set_id > 31
+        || (u64::from(sps.frame_crop_left) + u64::from(sps.frame_crop_right)) * 2
+            >= sps.coded_width() as u64
+        || (u64::from(sps.frame_crop_top) + u64::from(sps.frame_crop_bottom))
+            * sps.crop_unit_y() as u64
+            >= sps.coded_height() as u64
+    {
         return Err(INVALID);
     }
     check_size(

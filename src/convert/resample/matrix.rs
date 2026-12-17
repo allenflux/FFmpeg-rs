@@ -1,119 +1,427 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! 常用原生声道布局的混音表。只写实际输入输出行列，不触碰调用者在行末保留的空间。
+//! 用声道编号选择下混路径，矩阵的行列始终按调用者指定的物理顺序排列。
+//! 既支持滤镜内的小矩阵，也支持 swr_build_matrix2 的 64 个自定义槽位。
+//! 混音规则依据 FFmpeg libswresample/rematrix.c，原作者 Michael Niedermayer。
 use super::*;
+use crate::convert::layout::{av_channel_layout_channel_from_index, av_channel_layout_check};
 use std::f64::consts::{FRAC_1_SQRT_2 as Q, SQRT_2};
 pub(super) type Matrix = [[f64; 8]; 8];
-fn positions(mut mask: u64) -> [u32; 8] {
-    let mut ids = [0; 8];
-    for id in &mut ids {
-        if mask == 0 {
-            break;
-        }
-        *id = mask.trailing_zeros();
-        mask &= mask - 1
-    }
-    ids
+
+type Pair = [usize; 2];
+const FRONT: Pair = [0, 1];
+const CENTER: usize = 2;
+const LFE: usize = 3;
+const BACK: Pair = [4, 5];
+const FRONT_MID: Pair = [6, 7];
+const BACK_CENTER: usize = 8;
+const SIDE: Pair = [9, 10];
+const TOP_CENTER: usize = 11;
+const TOP_FRONT: Pair = [12, 14];
+const TOP_FRONT_CENTER: usize = 13;
+const TOP_BACK: Pair = [15, 17];
+const TOP_BACK_CENTER: usize = 16;
+const DOWNMIX: Pair = [29, 30];
+const LFE2: usize = 35;
+const TOP_SIDE: Pair = [36, 37];
+const BOTTOM_CENTER: usize = 38;
+const BOTTOM_FRONT: Pair = [39, 40];
+const UNUSED: i32 = 0x200;
+
+struct Channels {
+    slots: [Option<usize>; 64],
+    mask: u64,
+    count: usize,
 }
-pub(super) fn build(a: Format, b: Format, levels: [f64; 5], mode: i32) -> Result<Matrix, i32> {
-    let [center, surround, lfe, peak, volume] = levels;
-    if peak <= 0. || levels.iter().any(|v| !v.is_finite()) || !(0..=2).contains(&mode) {
-        return Err(EINVAL);
+impl Channels {
+    fn new(count: usize, mut id: impl FnMut(usize) -> i32) -> Result<Self, i32> {
+        if !(1..=64).contains(&count) {
+            return Err(EINVAL);
+        }
+        let mut slots = [None; 64];
+        let mut mask = 0u64;
+        let mut used = 0;
+        let mut last = 0;
+        for i in 0..count {
+            let ch = id(i);
+            if ch == UNUSED {
+                continue;
+            }
+            let ch = usize::try_from(ch).ok().filter(|v| *v < 64).ok_or(EINVAL)?;
+            slots[ch].get_or_insert(i);
+            mask |= 1u64 << ch;
+            last = i;
+            used += 1;
+        }
+        // 只有一个有效声道时按中置处理，未使用的声道仍占原来的位置。
+        if used == 1 {
+            slots.fill(None);
+            slots[CENTER] = Some(last);
+            mask = 1 << CENTER;
+        }
+        Ok(Self { slots, mask, count })
     }
-    let (src, dst) = (a.mask, b.mask);
-    let mut m = [[0.; 8]; 8];
-    if src != dst {
-        for mask in [src, dst] {
-            if mask & 7 == 0
-                || mask & !0x73f != 0
-                || [3, 48, 1536]
-                    .iter()
-                    .any(|&pair| (mask & pair).count_ones() == 1)
-            {
+    fn native(format: Format) -> Result<Self, i32> {
+        let mut mask = format.mask;
+        Self::new(format.channels, |_| {
+            let id = mask.trailing_zeros();
+            mask &= mask.wrapping_sub(1);
+            id as i32
+        })
+    }
+    unsafe fn from_layout(layout: *const ChannelLayout) -> Result<Self, i32> {
+        // SAFETY: 调用者保证布局和自定义映射可读，先核对声道数和映射合法性。
+        unsafe {
+            let l = layout.as_ref().ok_or(EINVAL)?;
+            if !(1..=64).contains(&l.nb_channels) || av_channel_layout_check(l) == 0 {
                 return Err(EINVAL);
+            }
+            if l.nb_channels == 1 {
+                return Self::new(1, |_| CENTER as i32);
+            }
+            if !matches!(l.order, 1 | 2) {
+                return Err(EINVAL);
+            }
+            Self::new(l.nb_channels as usize, |i| {
+                av_channel_layout_channel_from_index(l, i as u32)
+            })
+        }
+    }
+    fn clean_downmix(&mut self, other: &Self) {
+        let mask = (1 << DOWNMIX[0]) | (1 << DOWNMIX[1]);
+        if self.mask == mask && other.mask & mask == 0 {
+            self.mask = 3;
+            for (i, j) in FRONT.into_iter().zip(DOWNMIX) {
+                self.slots[i] = self.slots[j].take();
             }
         }
     }
-    let inputs = positions(src);
-    let outputs = positions(dst);
-    let stereo = dst & 3 == 3;
-    for (r, &to) in outputs[..b.channels].iter().enumerate() {
-        for (j, &from) in inputs[..a.channels].iter().enumerate() {
-            let present = dst & (1 << from) != 0;
-            m[r][j] = if src == dst {
-                f64::from(r == j)
-            } else if present {
-                if from == 2 && to == 2 && !stereo && src & 3 == 3 {
-                    center * SQRT_2
+    fn has(&self, id: usize) -> bool {
+        self.slots[id].is_some()
+    }
+    fn pair(&self, p: Pair) -> bool {
+        self.has(p[0])
+    }
+    fn symmetric(&self) -> bool {
+        self.mask & 7 != 0
+            && [
+                FRONT,
+                BACK,
+                FRONT_MID,
+                SIDE,
+                TOP_FRONT,
+                TOP_BACK,
+                TOP_SIDE,
+                BOTTOM_FRONT,
+            ]
+            .into_iter()
+            .all(|[l, r]| self.has(l) == self.has(r))
+    }
+}
+
+struct Mixer<const N: usize> {
+    src: Channels,
+    dst: Channels,
+    coeff: [[f64; N]; N],
+    center: f64,
+    surround: f64,
+    mode: i32,
+}
+impl<const N: usize> Mixer<N> {
+    fn set(&mut self, from: usize, to: usize, gain: f64) {
+        if let (Some(i), Some(o)) = (self.src.slots[from], self.dst.slots[to]) {
+            self.coeff[o][i] = gain;
+        }
+    }
+    fn split(&mut self, from: usize, to: Pair, gain: f64) {
+        for id in to {
+            self.set(from, id, gain)
+        }
+    }
+    fn merge(&mut self, from: Pair, to: usize, gain: f64) {
+        for id in from {
+            self.set(id, to, gain)
+        }
+    }
+    fn route(&mut self, from: Pair, to: Pair, gain: f64) {
+        for (a, b) in from.into_iter().zip(to) {
+            self.set(a, b, gain)
+        }
+    }
+    fn missing(&self, id: usize) -> bool {
+        self.src.has(id) && !self.dst.has(id)
+    }
+    fn missing_pair(&self, pair: Pair) -> bool {
+        self.missing(pair[0])
+    }
+
+    // 水平层按后置、侧置、中置的可用性选择去向。杜比模式保留反相声道。
+    fn horizontal(&mut self, lfe: f64) {
+        if self.missing(CENTER) {
+            self.split(
+                CENTER,
+                FRONT,
+                if self.src.pair(FRONT) { self.center } else { Q },
+            );
+        }
+        if self.missing_pair(FRONT) {
+            self.merge(FRONT, CENTER, Q);
+            self.set(CENTER, CENTER, self.center * SQRT_2);
+        }
+        if self.missing(BACK_CENTER) {
+            if self.dst.pair(BACK) {
+                self.split(BACK_CENTER, BACK, Q)
+            } else if self.dst.pair(SIDE) {
+                self.split(BACK_CENTER, SIDE, Q)
+            } else if self.dst.pair(FRONT) {
+                if matches!(self.mode, 1 | 2) {
+                    let gain = if self.missing_pair(BACK) || self.missing_pair(SIDE) {
+                        self.surround * Q
+                    } else {
+                        self.surround
+                    };
+                    self.set(BACK_CENTER, FRONT[0], -gain);
+                    self.set(BACK_CENTER, FRONT[1], gain);
                 } else {
-                    f64::from(to == from)
+                    self.split(BACK_CENTER, FRONT, self.surround * Q)
                 }
             } else {
-                match (from, to) {
-                    (0 | 1, 2) => Q,
-                    (2, 0 | 1) => {
-                        if src & 3 != 0 {
-                            center
-                        } else {
-                            Q
-                        }
+                self.set(BACK_CENTER, CENTER, self.surround * Q)
+            }
+        }
+        for (from, to) in [(BACK, SIDE), (SIDE, BACK)] {
+            if !self.missing_pair(from) {
+                continue;
+            }
+            if self.dst.has(BACK_CENTER) && (from == BACK || !self.dst.pair(BACK)) {
+                self.merge(from, BACK_CENTER, Q)
+            } else if self.dst.pair(to) {
+                self.route(from, to, if self.src.pair(to) { Q } else { 1. })
+            } else if self.dst.pair(FRONT) {
+                if matches!(self.mode, 1 | 2) {
+                    let same = if self.mode == 2 { 1.5f64.sqrt() } else { Q };
+                    for (i, channel) in from.into_iter().enumerate() {
+                        self.set(
+                            channel,
+                            FRONT[0],
+                            -self.surround * if i == 0 { same } else { Q },
+                        );
+                        self.set(
+                            channel,
+                            FRONT[1],
+                            self.surround * if i == 1 { same } else { Q },
+                        );
                     }
-                    (3, 2) => lfe,
-                    (3, 0 | 1) if dst & 4 == 0 => lfe * Q,
-                    (4 | 5, 9 | 10) if from + 5 == to => {
-                        if src & 1536 != 0 {
-                            Q
-                        } else {
-                            1.
-                        }
-                    }
-                    (9 | 10, 4 | 5) if from == to + 5 => {
-                        if src & 48 != 0 {
-                            Q
-                        } else {
-                            1.
-                        }
-                    }
-                    (4 | 5 | 9 | 10, 8) if dst & 1584 == 0 => Q,
-                    (4 | 5 | 9 | 10, 2) if !stereo && dst & 1840 == 0 => surround * Q,
-                    (4 | 5 | 9 | 10, 0 | 1) if dst & 1840 == 0 => {
-                        let same = to == u32::from(matches!(from, 5 | 10));
-                        let sign = if to == 0 { -1. } else { 1. };
-                        surround
-                            * match mode {
-                                1 => sign * Q,
-                                2 => sign * if same { (1.5f64).sqrt() } else { Q },
-                                _ => f64::from(same),
-                            }
-                    }
-                    (8, 4 | 5) => Q,
-                    (8, 9 | 10) if dst & 48 == 0 => Q,
-                    (8, 0 | 1) if dst & 1584 == 0 => surround * Q,
-                    (8, 2) if !stereo && dst & 1584 == 0 => surround * Q,
-                    _ => 0.,
+                } else {
+                    self.route(from, FRONT, self.surround)
                 }
-            };
+            } else {
+                self.merge(from, CENTER, self.surround * Q)
+            }
+        }
+        if self.missing_pair(FRONT_MID) {
+            if self.dst.pair(FRONT) {
+                self.route(FRONT_MID, FRONT, 1.)
+            } else {
+                self.merge(FRONT_MID, CENTER, Q)
+            }
+        }
+        for id in [LFE, LFE2] {
+            if !self.missing(id) {
+                continue;
+            }
+            if id == LFE2 && self.dst.has(LFE) {
+                self.set(id, LFE, Q)
+            } else if self.dst.has(CENTER) {
+                self.set(id, CENTER, lfe)
+            } else {
+                self.split(id, FRONT, lfe * Q)
+            }
         }
     }
-    let norm = m
-        .iter()
-        .map(|r| r.iter().map(|v| v.abs()).sum())
-        .fold(0.0, f64::max);
-    let gain = if volume < 0. {
-        peak / (-volume)
-    } else {
-        volume * peak / norm.max(peak)
-    };
-    for x in m.iter_mut().flatten() {
-        *x *= gain;
-        if !x.is_finite() {
+
+    // 前方上层和下层首先向同层中置折叠，再向正前方声道折叠。
+    fn vertical_front(&mut self) {
+        for (pair, mid) in [(TOP_FRONT, TOP_FRONT_CENTER), (BOTTOM_FRONT, BOTTOM_CENTER)] {
+            if self.missing_pair(pair) {
+                if self.dst.has(mid) {
+                    self.merge(pair, mid, Q);
+                    self.set(mid, mid, self.center * SQRT_2);
+                } else if self.dst.pair(FRONT) {
+                    self.route(pair, FRONT, 1.)
+                } else {
+                    self.merge(pair, CENTER, Q)
+                }
+            }
+            if self.missing(mid) {
+                if mid == TOP_FRONT_CENTER && self.dst.pair(TOP_FRONT) {
+                    self.split(mid, TOP_FRONT, Q)
+                } else if self.dst.has(CENTER) {
+                    self.set(mid, CENTER, 1.)
+                } else {
+                    self.split(mid, FRONT, self.center)
+                }
+            }
+        }
+    }
+
+    fn vertical_back(&mut self) {
+        if self.missing_pair(TOP_BACK) {
+            if self.dst.has(TOP_BACK_CENTER) {
+                self.merge(TOP_BACK, TOP_BACK_CENTER, Q)
+            } else if self.dst.pair(TOP_FRONT) {
+                self.route(TOP_BACK, TOP_FRONT, Q)
+            } else if self.dst.pair(BACK) {
+                self.route(TOP_BACK, BACK, 1.)
+            } else if self.dst.pair(SIDE) {
+                self.route(TOP_BACK, SIDE, 1.)
+            } else if self.dst.pair(FRONT) {
+                self.route(TOP_BACK, FRONT, self.surround)
+            } else {
+                self.merge(TOP_BACK, CENTER, self.surround * Q)
+            }
+        }
+        if self.missing(TOP_BACK_CENTER) {
+            if let Some(pair) = [TOP_BACK, BACK, SIDE]
+                .into_iter()
+                .find(|&p| self.dst.pair(p))
+            {
+                self.split(TOP_BACK_CENTER, pair, Q)
+            } else if self.dst.pair(FRONT) {
+                self.split(TOP_BACK_CENTER, FRONT, 0.5)
+            } else {
+                self.set(TOP_BACK_CENTER, CENTER, 0.5)
+            }
+        }
+    }
+
+    // 顶部侧声道及正上方声道按可用扬声器数量分配能量。
+    fn overhead(&mut self) {
+        let front = self.dst.pair(TOP_FRONT);
+        let rear = [BACK, SIDE].into_iter().find(|&p| self.dst.pair(p));
+        let third = (1f64 / 3.).sqrt();
+        if self.missing_pair(TOP_SIDE) {
+            if front && self.dst.has(TOP_BACK_CENTER) {
+                self.route(TOP_SIDE, TOP_FRONT, (2f64 / 3.).sqrt());
+                self.merge(TOP_SIDE, TOP_BACK_CENTER, third);
+            } else if front
+                && let Some(pair) = [TOP_BACK, BACK, SIDE]
+                    .into_iter()
+                    .find(|&p| self.dst.pair(p))
+            {
+                self.route(TOP_SIDE, TOP_FRONT, Q);
+                self.route(TOP_SIDE, pair, Q);
+            } else if self.dst.pair(SIDE) {
+                self.route(TOP_SIDE, SIDE, 1.)
+            } else if self.dst.pair(FRONT) {
+                self.route(TOP_SIDE, FRONT, self.surround);
+                self.route(TOP_SIDE, BACK, Q);
+            } else {
+                self.merge(TOP_SIDE, CENTER, self.surround * Q)
+            }
+        }
+        if self.missing(TOP_CENTER) {
+            if front && self.dst.pair(TOP_BACK) {
+                self.split(TOP_CENTER, TOP_FRONT, 0.5);
+                self.split(TOP_CENTER, TOP_BACK, 0.5);
+            } else if front && self.dst.has(TOP_BACK_CENTER) {
+                self.split(TOP_CENTER, TOP_FRONT, third);
+                self.set(TOP_CENTER, TOP_BACK_CENTER, third);
+            } else if front && let Some(pair) = rear {
+                self.split(TOP_CENTER, TOP_FRONT, 0.5);
+                self.split(TOP_CENTER, pair, 0.5);
+            } else if self.dst.pair(FRONT) {
+                self.split(TOP_CENTER, FRONT, 0.5);
+                if let Some(pair) = rear {
+                    self.split(TOP_CENTER, pair, 0.5)
+                }
+            } else {
+                self.set(TOP_CENTER, CENTER, 0.5)
+            }
+        }
+    }
+
+    fn build(
+        mut src: Channels,
+        mut dst: Channels,
+        levels: [f64; 5],
+        mode: i32,
+    ) -> Result<[[f64; N]; N], i32> {
+        let [center, surround, lfe, peak, volume] = levels;
+        if src.count > N
+            || dst.count > N
+            || peak <= 0.
+            || levels.iter().any(|v| !v.is_finite())
+            || !(0..=6).contains(&mode)
+        {
             return Err(EINVAL);
         }
+        dst.clean_downmix(&src);
+        src.clean_downmix(&dst);
+        let mixed = src.mask != dst.mask;
+        if mixed && (!src.symmetric() || !dst.symmetric()) {
+            return Err(EINVAL);
+        }
+        let mut m = Self {
+            src,
+            dst,
+            coeff: [[0.; N]; N],
+            center,
+            surround,
+            mode,
+        };
+        for i in 0..64 {
+            m.set(i, i, 1.)
+        }
+        if mixed {
+            m.horizontal(lfe);
+            m.vertical_front();
+            m.vertical_back();
+            m.overhead();
+        }
+        let norm = m.coeff[..m.dst.count]
+            .iter()
+            .map(|row| {
+                m.src
+                    .slots
+                    .iter()
+                    .flatten()
+                    .map(|&i| row[i].abs())
+                    .sum::<f64>()
+            })
+            .fold(0., f64::max);
+        let divisor = if volume < 0. {
+            -volume / peak
+        } else if norm > peak {
+            norm / peak
+        } else {
+            1.
+        };
+        if !divisor.is_finite() || divisor == 0. {
+            return Err(EINVAL);
+        }
+        for row in &mut m.coeff[..m.dst.count] {
+            for value in &mut row[..m.src.count] {
+                *value /= divisor;
+                if volume > 0. {
+                    *value *= volume
+                }
+                if !value.is_finite() {
+                    return Err(EINVAL);
+                }
+            }
+        }
+        Ok(m.coeff)
     }
-    Ok(m)
 }
+
 pub(super) fn default_mix(a: Format, b: Format) -> Result<Matrix, i32> {
     let peak = if matches!(b.packed(), 3 | 4) { 1e9 } else { 1. };
-    build(a, b, [Q, Q, 0., peak, 1.], 0)
+    Mixer::build(
+        Channels::native(a)?,
+        Channels::native(b)?,
+        [Q, Q, 0., peak, 1.],
+        0,
+    )
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn swr_build_matrix2(
@@ -131,18 +439,24 @@ unsafe extern "C" fn swr_build_matrix2(
 ) -> i32 {
     // SAFETY: 两个布局在调用期间可读，调用方提供 stride 指定的行距和输出声道数对应的存储。
     unsafe {
-        let get = |p: *const ChannelLayout| p.as_ref().and_then(|v| Format::new(v, 3, 48000));
-        let (Some(a), Some(b)) = (get(input), get(output)) else {
+        let (Ok(a), Ok(b)) = (Channels::from_layout(input), Channels::from_layout(output)) else {
             return EINVAL;
         };
-        if out.is_null() || stride < a.channels as isize || stride > i32::MAX as isize {
+        let (rows, cols) = (b.count, a.count);
+        if out.is_null()
+            || stride < cols as isize
+            || stride > i32::MAX as isize
+            || (stride as usize)
+                .checked_mul(rows)
+                .is_none_or(|n| n > isize::MAX as usize / size_of::<f64>())
+        {
             return EINVAL;
         }
-        let Ok(m) = build(a, b, [c, s, lfe, peak, volume], mode) else {
+        let Ok(m) = Mixer::<64>::build(a, b, [c, s, lfe, peak, volume], mode) else {
             return EINVAL;
         };
-        for (i, row) in m.iter().take(b.channels).enumerate() {
-            ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * stride as usize), a.channels)
+        for (i, row) in m.iter().take(rows).enumerate() {
+            ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * stride as usize), cols)
         }
     }
     0
@@ -195,4 +509,71 @@ unsafe extern "C" fn swr_set_channel_mapping(p: *mut Swr, map: *const i32) -> i3
         s.mapping = Some(data);
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_unused_slots_and_padding_on_reorder() {
+        crate::avutil::isolated(|| {
+            use crate::convert::layout::{av_channel_layout_from_string, av_channel_layout_uninit};
+            let mut a = Format::default().layout();
+            let mut b = Format::default().layout();
+            let mut out = [99.; 12];
+            // SAFETY: 两个独占布局使用静态名称初始化，矩阵包含三行且每行预留一个保护元素。
+            unsafe {
+                assert_eq!(
+                    av_channel_layout_from_string(&mut a, c"FR+UNSD+FL".as_ptr()),
+                    0
+                );
+                assert_eq!(
+                    av_channel_layout_from_string(&mut b, c"UNSD+FL+FR".as_ptr()),
+                    0
+                );
+                assert_eq!(
+                    swr_build_matrix2(
+                        &a,
+                        &b,
+                        Q,
+                        Q,
+                        0.,
+                        1.,
+                        0.5,
+                        out.as_mut_ptr(),
+                        4,
+                        0,
+                        null_mut()
+                    ),
+                    0
+                );
+                assert_eq!(out, [0., 0., 0., 99., 0., 0., 0.5, 99., 0.5, 0., 0., 99.]);
+                out.fill(51.);
+                assert_eq!(
+                    swr_build_matrix2(&a, &b, Q, Q, 0., 1., 1., out.as_mut_ptr(), 2, 0, null_mut()),
+                    EINVAL
+                );
+                assert_eq!(out, [51.; 12]);
+                av_channel_layout_uninit(&mut a);
+                av_channel_layout_uninit(&mut b);
+            }
+        });
+    }
+
+    #[test]
+    fn dolby_and_peak_limit_use_physical_channels() {
+        let ids = [0, 1, 2, 3, 4, 5];
+        let source = || Channels::new(6, |i| ids[i]).unwrap();
+        let stereo = || Channels::new(2, |i| i as i32).unwrap();
+        let down = Mixer::<8>::build(source(), stereo(), [Q, Q, 0., 100., 1.], 2).unwrap();
+        assert_eq!(down[0][2], Q);
+        assert!((down[0][4] + (0.75f64).sqrt()).abs() < 1e-14);
+        assert!((down[1][4] - 0.5).abs() < 1e-14);
+        let normalized = Mixer::<8>::build(source(), stereo(), [Q, Q, 0., 1., 1.], 0).unwrap();
+        assert!((normalized[0].iter().sum::<f64>() - 1.).abs() < 1e-14);
+        assert!(Mixer::<8>::build(source(), stereo(), [Q, Q, 0., 0., 1.], 0).is_err());
+        let asymmetric = Channels::new(2, |i| [0, 2][i]).unwrap();
+        assert!(Mixer::<8>::build(asymmetric, stereo(), [Q, Q, 0., 1., 1.], 0).is_err());
+    }
 }

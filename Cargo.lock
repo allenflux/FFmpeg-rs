@@ -716,6 +716,8 @@ dependencies = [
  "md-5",
  "mini-cuda",
  "mini-nvcodec",
+ "oxideav-core",
+ "oxideav-h264",
  "rff-codec",
  "rff-codec-aac",
  "rff-codec-avif",
@@ -1145,6 +1147,27 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
+name = "oxideav-core"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "oxideav-h264"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2e181447b06eaf0400b4dfe7a8d1d74f4b9df5b13da987f3be040f2ce33c180"
+dependencies = [
+ "oxideav-core",
+ "thiserror",
+]
 
 [[package]]
 name = "p256"

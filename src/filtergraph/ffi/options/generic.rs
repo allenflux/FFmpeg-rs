@@ -804,6 +804,33 @@ unsafe extern "C" fn av_opt_free(obj: *mut c_void) {
         }
     }
 }
+
+// 调用方可以先 av_memdup 整个对象，再调用 av_opt_copy。此时两个对象的动态字段
+// 暂时共用一份分配，所有权仍属于源对象。必须先解除所有别名，再进行任何可能失败的
+// 分配，否则中途返回后释放目标对象会误释放尚未复制的源字段。
+unsafe fn detach_alias(d: &Descriptor, to: *mut u8, from: *const u8) {
+    // SAFETY: 两个地址均按同一 AVOption 的偏移和字段类型取得。只清除目标的借用，
+    // 不解引用或释放字段指向的数据。数组和二进制字段的计数紧随指针。
+    unsafe {
+        if d.kind == 19 {
+            let source = &*from.cast::<ChannelLayout>();
+            let target = &mut *to.cast::<ChannelLayout>();
+            if source.order == 2 && target.order == 2 && source.mask == target.mask {
+                *target = std::mem::zeroed();
+            }
+        } else if (d.kind & ARRAY != 0 || matches!(d.kind, 6 | 8 | 9))
+            && *from.cast::<*mut c_void>() == *to.cast::<*mut c_void>()
+        {
+            to.cast::<*mut c_void>().write(null_mut());
+            if d.kind & ARRAY != 0 || d.kind == 8 {
+                to.add(size_of::<*mut c_void>())
+                    .cast::<u32>()
+                    .write_unaligned(0);
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_copy(dst: *mut c_void, src: *const c_void) -> i32 {
     // SAFETY: 同类对象共享布局，src 只读，dst 独占。动态字段执行深复制。
@@ -815,7 +842,14 @@ unsafe extern "C" fn av_opt_copy(dst: *mut c_void, src: *const c_void) -> i32 {
         if ptr::eq(dst, src) {
             return Ok(());
         }
-        for item in descriptors(src) {
+        let fields = descriptors(src);
+        for &item in &fields {
+            let d = &*item;
+            if let (Ok(from), Ok(to)) = (d.address(src.cast_mut()), d.address(dst)) {
+                detach_alias(d, to, from);
+            }
+        }
+        for item in fields {
             let d = &*item;
             if d.kind == 11 {
                 continue;
@@ -828,10 +862,36 @@ unsafe extern "C" fn av_opt_copy(dst: *mut c_void, src: *const c_void) -> i32 {
                 copy_dict(to.cast(), *from.cast::<*mut Dict>())?
             } else if d.kind == 19 {
                 checked(av_channel_layout_copy(to.cast(), from.cast()))?
-            } else if d.kind == 6 && (*from.cast::<*mut c_char>()).is_null() {
-                d.clear(to)
-            } else if matches!(d.kind, 6 | 8) {
-                d.write(dst, to, &d.read(from)?)?
+            } else if d.kind == 6 {
+                // C 字符串不一定是 UTF-8，直接保留原始字节。
+                let source = *from.cast::<*mut c_char>();
+                if source.is_null() {
+                    d.clear(to);
+                } else {
+                    let copy = av_strdup(source);
+                    if copy.is_null() {
+                        return Err(ENOMEM);
+                    }
+                    av_free(to.cast::<*mut c_char>().replace(copy).cast());
+                }
+            } else if d.kind == 8 {
+                let source = *from.cast::<*mut u8>();
+                let len = from
+                    .add(size_of::<*mut u8>())
+                    .cast::<i32>()
+                    .read_unaligned();
+                if len < 0 || (len != 0 && source.is_null()) {
+                    return Err(EINVAL);
+                }
+                if len as usize > crate::limits::memory_bytes() / 8 {
+                    return Err(ENOMEM);
+                }
+                let bytes = if len == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(source, len as usize)
+                };
+                binary(to, bytes)?;
             } else {
                 ptr::copy_nonoverlapping(from, to, d.size()?)
             }
@@ -1135,5 +1195,160 @@ pub(super) unsafe fn nullable(
             d.clear(p)
         }
         Ok(p.cast::<*const c_void>().read_unaligned().is_null())
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use crate::avutil::{av_max_alloc, av_memdup, isolated};
+    use std::mem::offset_of;
+
+    #[repr(C)]
+    struct Values {
+        class: *const ClassDef,
+        name: *mut c_char,
+        bytes: *mut u8,
+        byte_count: i32,
+        dict: *mut Dict,
+        layout: ChannelLayout,
+        array: *mut *mut c_char,
+        count: u32,
+    }
+
+    fn field(name: &'static CStr, offset: usize, kind: i32) -> Descriptor {
+        Descriptor {
+            name: name.as_ptr(),
+            help: null(),
+            offset: offset as i32,
+            kind,
+            value: DefaultValue { number: 0 },
+            min: 0.,
+            max: 0.,
+            flags: 0,
+            unit: null(),
+        }
+    }
+
+    fn exercise_copy(fail: bool) {
+        isolated(|| {
+            // SAFETY: 自建表由空名称结尾，所有偏移均由同一个 repr(C) 结构计算。
+            // 测试先做与 C 调用方相同的浅复制，生命周期内只对两个独占对象各释放一次。
+            unsafe {
+                let options = [
+                    field(c"name", offset_of!(Values, name), 6),
+                    field(c"bytes", offset_of!(Values, bytes), 8),
+                    field(c"dict", offset_of!(Values, dict), 9),
+                    field(c"layout", offset_of!(Values, layout), 19),
+                    field(c"array", offset_of!(Values, array), ARRAY | 6),
+                    std::mem::zeroed(),
+                ];
+                let mut class: ClassDef = std::mem::zeroed();
+                class.options = options.as_ptr();
+                let mut source: Values = std::mem::zeroed();
+                source.class = &class;
+                source.name = av_strdup(c"\xffname".as_ptr());
+                assert!(!source.name.is_null());
+                let src = ptr::from_mut(&mut source).cast::<c_void>();
+                binary(options[1].address(src).unwrap(), &[0, 1, 0, 255]).unwrap();
+                assert_eq!(
+                    av_dict_set(&mut source.dict, c"k".as_ptr(), c"v".as_ptr(), 0),
+                    0
+                );
+                assert_eq!(
+                    av_channel_layout_from_string(&mut source.layout, c"FL@Left+FR@Right".as_ptr()),
+                    0
+                );
+                options[4]
+                    .write(src, options[4].address(src).unwrap(), "one,two")
+                    .unwrap();
+                let mem = av_memdup(src, size_of::<Values>());
+                assert!(!mem.is_null());
+                if fail {
+                    av_max_alloc(1)
+                }
+                let result = av_opt_copy(mem, src);
+                let copy = &*mem.cast::<Values>();
+                if fail {
+                    assert_eq!(result, ENOMEM);
+                    assert!(
+                        copy.name.is_null()
+                            && copy.bytes.is_null()
+                            && copy.dict.is_null()
+                            && copy.array.is_null()
+                    );
+                    assert_eq!((copy.byte_count, copy.count, copy.layout.mask), (0, 0, 0));
+                    av_opt_free(mem);
+                    assert_eq!(CStr::from_ptr(source.name), c"\xffname");
+                    assert_eq!(CStr::from_ptr(*source.array.add(1)), c"two");
+                    av_opt_free(src);
+                } else {
+                    assert_eq!(result, 0);
+                    assert_ne!(copy.name, source.name);
+                    assert_ne!(copy.bytes, source.bytes);
+                    assert_ne!(copy.dict, source.dict);
+                    assert_ne!(copy.layout.mask, source.layout.mask);
+                    assert_ne!(copy.array, source.array);
+                    assert_ne!(*copy.array, *source.array);
+                    av_opt_free(src);
+                    assert_eq!(CStr::from_ptr(copy.name), c"\xffname");
+                    assert_eq!(
+                        std::slice::from_raw_parts(copy.bytes, copy.byte_count as usize),
+                        [0, 1, 0, 255]
+                    );
+                    assert_eq!(CStr::from_ptr(*copy.array.add(1)), c"two");
+                    assert_eq!(av_channel_layout_check(&copy.layout), 1);
+                    assert_eq!(
+                        options[2].read(options[2].address(mem).unwrap()).unwrap(),
+                        "k=v"
+                    );
+                    av_opt_free(mem);
+                }
+                av_free(mem);
+            }
+        });
+    }
+
+    #[test]
+    fn memdup_fields_are_independent_after_copy() {
+        exercise_copy(false)
+    }
+    #[test]
+    fn memdup_copy_failure_detaches_later_fields() {
+        exercise_copy(true)
+    }
+
+    #[test]
+    fn native_mask_matching_map_address_is_not_an_alias() {
+        isolated(|| {
+            // SAFETY: 仅目标对象持有自定义映射。源对象的掩码故意与该地址数值相同，
+            // 但原生布局没有指针所有权，复制时需要照常释放目标的旧映射。
+            unsafe {
+                let options = [
+                    field(c"layout", offset_of!(Values, layout), 19),
+                    std::mem::zeroed(),
+                ];
+                let mut class: ClassDef = std::mem::zeroed();
+                class.options = options.as_ptr();
+                let mut src: Values = std::mem::zeroed();
+                let mut dst: Values = std::mem::zeroed();
+                src.class = &class;
+                dst.class = &class;
+                assert_eq!(
+                    av_channel_layout_from_string(&mut dst.layout, c"FL@Left+FR@Right".as_ptr()),
+                    0
+                );
+                src.layout.order = 1;
+                src.layout.mask = dst.layout.mask;
+                src.layout.nb_channels = src.layout.mask.count_ones() as i32;
+                assert_eq!(
+                    av_opt_copy(ptr::from_mut(&mut dst).cast(), ptr::from_ref(&src).cast()),
+                    0
+                );
+                assert_eq!(av_channel_layout_compare(&src.layout, &dst.layout), 0);
+                av_opt_free(ptr::from_mut(&mut dst).cast());
+                av_opt_free(ptr::from_mut(&mut src).cast());
+            }
+        });
     }
 }

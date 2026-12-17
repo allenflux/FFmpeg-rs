@@ -75,6 +75,16 @@ impl Index {
         let mut index = Self::default();
         let mut budget = (crate::limits::memory_bytes() / 4096).min(32768);
         index.scan(file, 0, size, 0, &mut Track::default(), &mut budget)?;
+        if let Some(value) = index.tags.get("iTunSMPB")
+            && let Some(delay) = super::scan::itunes_padding(value.as_bytes())
+            && let Some(track) = index
+                .tracks
+                .values_mut()
+                .find(|s| s.codec == Some(*b"mp4a"))
+            && track.priming.unwrap_or(0) == 0
+        {
+            track.priming = Some(u64::from(delay));
+        }
         Ok(index)
     }
 
@@ -120,6 +130,44 @@ impl Index {
             match &header[4..] {
                 b"moov" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"moof" if depth < 6 => {
                     self.scan(file, start, pos, depth + 1, track, budget)?;
+                }
+                b"udta" if depth == 1 => {
+                    self.scan(file, start, pos, depth + 1, track, budget)?;
+                }
+                b"meta" if depth == 2 && len >= 4 => {
+                    self.scan(file, start + 4, pos, depth + 1, track, budget)?;
+                }
+                b"ilst" if depth == 3 => {
+                    self.scan(file, start, pos, depth + 1, track, budget)?;
+                }
+                b"----" if depth == 4 && pos - start <= 1024 => {
+                    // iTunes 允许任意顺序的 name、mean 和 data 子盒。
+                    let mut bytes = [0; 1024];
+                    let mut rest = &mut bytes[..(pos - start) as usize];
+                    file.read_exact(rest)?;
+                    let mut name = false;
+                    let mut mean = false;
+                    let mut value = None;
+                    while rest.len() >= 12 {
+                        let n = number(rest, 0) as usize;
+                        if n < 12 || n > rest.len() {
+                            break;
+                        }
+                        let (item, next) = rest.split_at_mut(n);
+                        match &item[4..8] {
+                            b"name" => name = &item[12..] == b"iTunSMPB",
+                            b"mean" => mean = &item[12..] == b"com.apple.iTunes",
+                            b"data" if n >= 16 => value = std::str::from_utf8(&item[16..]).ok(),
+                            _ => {}
+                        }
+                        rest = next;
+                    }
+                    if name
+                        && mean
+                        && let Some(v) = value
+                    {
+                        self.tags.insert("iTunSMPB".into(), v.into());
+                    }
                 }
                 b"traf" if depth == 1 => {
                     let mut fragment = Track::default();

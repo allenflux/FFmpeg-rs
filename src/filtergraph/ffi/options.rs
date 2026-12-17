@@ -104,6 +104,35 @@ fn recognized(kind: &str, key: &str) -> bool {
         "transpose" => key == "dir",
         "setpts" | "select" | "asetpts" => key == "expr",
         "asettb" => matches!(key, "expr" | "tb"),
+        "afade" => matches!(
+            key,
+            "type"
+                | "start_sample"
+                | "nb_samples"
+                | "start_time"
+                | "duration"
+                | "curve"
+                | "silence"
+                | "unity"
+                | "t"
+                | "ss"
+                | "ns"
+                | "st"
+                | "d"
+                | "c"
+        ),
+        "asetrate" => matches!(key, "sample_rate" | "r"),
+        "aselect" => matches!(key, "expr" | "outputs" | "e" | "n"),
+        "apad" => matches!(
+            key,
+            "packet_size" | "pad_len" | "whole_len" | "pad_dur" | "whole_dur"
+        ),
+        "pan" => key == "args",
+        "crystalizer" => matches!(key, "i" | "c"),
+        "extrastereo" => matches!(key, "m" | "c"),
+        "dcshift" => matches!(key, "shift" | "limitergain"),
+        "adelay" => matches!(key, "delays" | "all"),
+        "aecho" => matches!(key, "in_gain" | "out_gain" | "delays" | "decays"),
         "asetnsamples" => matches!(key, "nb_out_samples" | "n" | "pad" | "p"),
         "atrim" => matches!(
             key,

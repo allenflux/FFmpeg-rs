@@ -3,10 +3,23 @@
 use super::*;
 use crate::convert::{FilterResampler, ResampleOptions};
 use chunks::Chunks;
+use effects::{Fade, Pad, Select};
 use time::{Decision, Timestamps, Trim};
 
 enum Effect {
     Pass,
+    Delay(delay::Delay),
+    Lead {
+        pad: Pad,
+        shift: i64,
+        queue: VecDeque<OwnedFrame>,
+    },
+    Dsp(dsp::Dsp),
+    Pan(pan::Pan),
+    Fade(Fade),
+    Rate,
+    Select(Box<Select>),
+    Pad(Pad),
     Chunks(Chunks),
     Trim(Trim),
     Pts(Box<Timestamps>),
@@ -43,13 +56,13 @@ fn choose<T: Copy>(
     }
     selected.ok_or(EINVAL)
 }
-fn layout(value: &str) -> Fallible<ChannelLayout> {
+pub(super) fn layout(value: &str) -> Fallible<ChannelLayout> {
     let s = CString::new(value).map_err(|_| EINVAL)?;
     let mut result = EMPTY_LAYOUT;
     // SAFETY: 仅接受不持有自定义映射的布局。对解析生成的映射按原接口释放。
     unsafe {
         checked(av_channel_layout_from_string(&mut result, s.as_ptr()))?;
-        if result.order > 1 || !(1..=8).contains(&result.nb_channels) {
+        if result.order > 1 || !(1..=32).contains(&result.nb_channels) {
             av_channel_layout_uninit(&mut result);
             return Err(EINVAL);
         }
@@ -171,6 +184,27 @@ fn format(kind: &str, args: &str, mut p: Params, settings: &mut Settings) -> Fal
 
 pub(in crate::filtergraph::ffi) fn validate(kind: &str, args: &str) -> Fallible<()> {
     match kind {
+        "pan" => {
+            pan::Pan::parse(args, EMPTY_LAYOUT)?;
+        }
+        "crystalizer" | "extrastereo" | "dcshift" | "earwax" => {
+            dsp::Dsp::parse(kind, args)?;
+        }
+        "adelay" | "aecho" => {
+            delay::Delay::parse(kind, args, 48000, 0)?;
+        }
+        "afade" => {
+            Fade::parse(args, 48000)?;
+        }
+        "asetrate" => {
+            effects::rate(args)?;
+        }
+        "aselect" => {
+            Select::parse(args)?;
+        }
+        "apad" => {
+            Pad::parse(args, 48000)?;
+        }
         "atrim" => {
             Trim::parse(args, 48000)?;
         }
@@ -211,6 +245,57 @@ impl Plan {
         let mut settings = Settings::default();
         let effect = match kind {
             "anull" => Effect::Pass,
+            "adelay" | "aecho" => {
+                output.format = dsp::format(kind, p.format);
+                if output.ch_layout.nb_channels > 8 {
+                    return Err(EINVAL);
+                }
+                Effect::Delay(delay::Delay::parse(
+                    kind,
+                    args,
+                    p.sample_rate,
+                    p.ch_layout.nb_channels as usize,
+                )?)
+            }
+            "crystalizer" | "extrastereo" | "dcshift" | "earwax" => {
+                output.format = dsp::format(kind, p.format);
+                if matches!(kind, "earwax" | "extrastereo") {
+                    output.ch_layout = layout("stereo")?;
+                }
+                if kind == "earwax" {
+                    output.sample_rate = 44100;
+                }
+                Effect::Dsp(dsp::Dsp::parse(kind, args)?)
+            }
+            "pan" => {
+                let pan = pan::Pan::parse(args, p.ch_layout)?;
+                output.ch_layout = pan.output;
+                if !matches!(av_get_packed_sample_fmt(p.format), 1..=4)
+                    || (output.ch_layout.nb_channels > 8 && av_sample_fmt_is_planar(p.format) != 0)
+                {
+                    return Err(EINVAL);
+                }
+                Effect::Pan(pan)
+            }
+            "afade" => {
+                if !matches!(av_get_packed_sample_fmt(p.format), 1..=4) {
+                    output.format = if av_sample_fmt_is_planar(p.format) != 0 {
+                        8
+                    } else {
+                        3
+                    };
+                }
+                Effect::Fade(Fade::parse(args, p.sample_rate)?)
+            }
+            "asetrate" => {
+                output.sample_rate = effects::rate(args)?;
+                if p.tb.num == 1 && p.tb.den == p.sample_rate {
+                    output.tb.den = output.sample_rate;
+                }
+                Effect::Rate
+            }
+            "aselect" => Effect::Select(Box::new(Select::parse(args)?)),
+            "apad" => Effect::Pad(Pad::parse(args, p.sample_rate)?),
             "atrim" => Effect::Trim(Trim::parse(args, p.sample_rate)?),
             "asetnsamples" => Effect::Chunks(Chunks::parse(args)?),
             "asetpts" => Effect::Pts(Box::new(Timestamps::parse(args)?)),
@@ -238,6 +323,17 @@ impl Plan {
                             .and_then(|link| link.dst.as_ref())
                             .ok_or(EINVAL)?
                     };
+                    // 显式转换器优先匹配下一级仅接受的采样格式。
+                    if let Some(next) = next.spec.as_deref() {
+                        let name = next.split('=').next().unwrap_or_default();
+                        output.format = dsp::format(name, p.format);
+                        if matches!(name, "earwax" | "extrastereo") {
+                            output.ch_layout = layout("stereo")?;
+                        }
+                        if name == "earwax" {
+                            output.sample_rate = 44100;
+                        }
+                    }
                     if let Some(opts) = next
                         .spec
                         .as_deref()
@@ -256,7 +352,7 @@ impl Plan {
             || output.ch_layout.order != p.ch_layout.order
             || output.ch_layout.mask != p.ch_layout.mask
             || output.ch_layout.nb_channels != p.ch_layout.nb_channels;
-        let convert = if changed || kind == "aresample" {
+        let convert = if (changed && !matches!(kind, "asetrate" | "pan")) || kind == "aresample" {
             if no_auto && kind != "aresample" {
                 return Err(EINVAL);
             }
@@ -275,9 +371,42 @@ impl Plan {
         } else {
             None
         };
-        self.stages.try_reserve(1).map_err(|_| ENOMEM)?;
+        self.stages.try_reserve(4).map_err(|_| ENOMEM)?;
+        let mut convert = convert;
+        let mut input = p;
+        if let Effect::Delay(delay) = &effect {
+            // 在延时线之前补入有限静音，使尾音也经过同一套混合和下游转换。
+            if convert.is_some() {
+                self.stages.push(Stage {
+                    input,
+                    output,
+                    effect: Effect::Pass,
+                    convert: convert.take(),
+                });
+                input = output;
+            }
+            if delay.lead > 0 {
+                sample_bytes(output, delay.lead)?;
+                self.stages.push(Stage {
+                    input,
+                    output,
+                    effect: Effect::Lead {
+                        pad: Pad::lead(delay.lead),
+                        shift: ticks(output, delay.lead),
+                        queue: VecDeque::new(),
+                    },
+                    convert: None,
+                });
+            }
+            self.stages.push(Stage {
+                input,
+                output,
+                effect: Effect::Pad(Pad::tail(delay.samples())),
+                convert: None,
+            });
+        }
         self.stages.push(Stage {
-            input: p,
+            input,
             output,
             effect,
             convert,
@@ -310,6 +439,30 @@ impl Plan {
         let mut count = unsafe { (*src).nb_samples };
         let mut frames = VecDeque::new();
         for (index, stage) in self.stages.iter_mut().enumerate().skip(start) {
+            if flushing
+                && index == start
+                && let Effect::Pad(pad) = &stage.effect
+            {
+                pad.check_tail(stage.output)?;
+                count = pad.count();
+                frames.try_reserve(1).map_err(|_| ENOMEM)?;
+                // SAFETY: 排空时继承空帧属性，按待补齐的实际采样数分配。
+                frames.push_back(unsafe { allocate(stage.output, count, src, true)? });
+            }
+            if let Effect::Lead { pad, queue, .. } = &mut stage.effect {
+                if !flushing || index != start {
+                    queue.try_reserve(1).map_err(|_| ENOMEM)?;
+                }
+                if pad.count() > 0 {
+                    count = pad.count();
+                    frames.try_reserve(1).map_err(|_| ENOMEM)?;
+                    // SAFETY: 在推进游标之前预留至多 2048 个采样点，静音帧独占输出缓冲。
+                    frames.push_back(unsafe { allocate(stage.output, count, src, true)? });
+                } else if let Some(first) = queue.front() {
+                    // SAFETY: 仅查看队首帧的有效样本数，当前预留过程不会出队。
+                    count = unsafe { (*first.ptr).nb_samples };
+                }
+            }
             if let Effect::Chunks(chunks) = &mut stage.effect {
                 let head = chunks.prepare(!flushing || index != start)?;
                 let attrs = if head.is_null() { src } else { head };
@@ -317,6 +470,11 @@ impl Plan {
                 frames.try_reserve(1).map_err(|_| ENOMEM)?;
                 // SAFETY: 优先继承最早输入帧的附加属性，队列在本轮预分配期间不出队。
                 frames.push_back(unsafe { allocate(stage.output, count, attrs, true)? });
+            }
+            if matches!(stage.effect, Effect::Pan(_)) {
+                frames.try_reserve(1).map_err(|_| ENOMEM)?;
+                // SAFETY: 矩阵只改变声道布局，样本数与上一级相同。
+                frames.push_back(unsafe { allocate(stage.output, count.max(1), src, true)? });
             }
             if let Some(convert) = &stage.convert {
                 count = if flushing && index == start {
@@ -367,9 +525,65 @@ impl Plan {
                         return Ok(None);
                     }
                 }
+                if flushing
+                    && index == start
+                    && let Effect::Pad(pad) = &mut stage.effect
+                {
+                    let owner = frames.pop_front().ok_or(EINVAL)?;
+                    pad.fill(&mut *owner.ptr, p)?;
+                    current = Some(owner);
+                }
+                if let Effect::Lead { pad, queue, shift } = &mut stage.effect {
+                    if let Some(input) = current.take() {
+                        queue.push_back(input)
+                    }
+                    if pad.count() > 0 {
+                        let owner = frames.pop_front().ok_or(EINVAL)?;
+                        pad.fill(&mut *owner.ptr, p)?;
+                        current = Some(owner);
+                    } else {
+                        let owner = queue.pop_front().ok_or(EINVAL)?;
+                        let pts = &mut (*owner.ptr).pts;
+                        if *pts != i64::MIN {
+                            *pts = pts.saturating_add(*shift)
+                        }
+                        current = Some(owner);
+                    }
+                }
+                if let Effect::Pan(pan) = &stage.effect {
+                    let owner = frames.pop_front().ok_or(EINVAL)?;
+                    pan.mix(&*current.as_ref().ok_or(EINVAL)?.ptr, &mut *owner.ptr)?;
+                    current = Some(owner);
+                }
                 let frame = &mut *current.as_ref().ok_or(EINVAL)?.ptr;
                 match &mut stage.effect {
-                    Effect::Pass | Effect::Chunks(_) => {}
+                    Effect::Pass | Effect::Chunks(_) | Effect::Pan(_) | Effect::Lead { .. } => {}
+                    Effect::Dsp(dsp) => dsp.apply(frame)?,
+                    Effect::Delay(delay) => delay.apply(frame)?,
+                    Effect::Fade(fade) => fade.apply(frame, p)?,
+                    Effect::Rate => {
+                        if (stage.input.tb.num != 1
+                            || stage.input.tb.den != stage.input.sample_rate)
+                            && frame.pts != i64::MIN
+                        {
+                            frame.pts = crate::av_rescale(
+                                frame.pts,
+                                i64::from(stage.input.sample_rate),
+                                i64::from(p.sample_rate),
+                            );
+                        }
+                        frame.sample_rate = p.sample_rate;
+                    }
+                    Effect::Select(select) => {
+                        if !select.keep(frame, p)? {
+                            return Ok(None);
+                        }
+                    }
+                    Effect::Pad(pad) => {
+                        if !flushing || index != start {
+                            pad.observe(frame, p)
+                        }
+                    }
                     Effect::Trim(trim) => match trim.apply(frame, p)? {
                         Decision::Keep => {}
                         Decision::Drop => return Ok(None),
@@ -407,6 +621,7 @@ impl Plan {
                 .skip(self.drain)
                 .rfind(|(_, s)| {
                     matches!(&s.effect, Effect::Chunks(c) if c.ready())
+                        || matches!(&s.effect,Effect::Lead{queue,..} if !queue.is_empty())
                         || s.convert.as_ref().is_some_and(FilterResampler::pending)
                 })
                 .map(|(i, _)| i);
@@ -415,6 +630,7 @@ impl Plan {
             } else if eof || self.ended {
                 let stage = &self.stages[self.drain];
                 if stage.convert.is_none()
+                    && !matches!(&stage.effect, Effect::Pad(pad) if pad.count()>0)
                     && !matches!(&stage.effect, Effect::Chunks(c) if !c.empty())
                 {
                     self.drain += 1;

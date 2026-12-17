@@ -147,6 +147,8 @@ fn stream(s: &Stream, section: &Section) -> Row {
         row.add("sample_fmt", s.sample_format.map(|p| p.name()));
         row.add("sample_rate", s.sample_rate.to_string());
         row.add("channels", s.channels);
+        row.add("initial_padding", 0);
+        row.add("seek_preroll", 0);
     }
     row.add("time_base", s.time_base.to_string());
     row.add("duration_ts", s.duration);
@@ -168,7 +170,7 @@ fn stream(s: &Stream, section: &Section) -> Row {
 
 pub(super) fn fallback(source: &Source, opts: &Options) -> Report {
     let mut format = Row::default();
-    format.add("filename", opts.input.to_string_lossy().into_owned());
+    format.add("filename", opts.filename());
     format.add("nb_streams", source.streams.len());
     format.add("nb_programs", source.programs.len());
     format.add("nb_stream_groups", 0);
@@ -272,7 +274,25 @@ pub(super) fn metadata(source: &Source, opts: &Options, report: &mut Report) -> 
                 }
             }
         }
-        if source.streams[i].media_type == MediaType::Video {
+        if source.streams[i].media_type == MediaType::Audio {
+            let s = &source.streams[i];
+            for (key, value) in &mut row.0 {
+                match *key {
+                    "initial_padding" if source.padding[i] != 0 => {
+                        *value = json!(source.padding[i])
+                    }
+                    "seek_preroll" => *value = json!(source.preroll[i]),
+                    "sample_rate" if s.codec_id == CodecId::Aac && source.preroll[i] == 4096 => {
+                        *value = json!(s.sample_rate.to_string())
+                    }
+                    "channels" if s.codec_id == CodecId::Aac && source.preroll[i] == 4096 => {
+                        *value = json!(s.channels)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if source.streams[i].media_type == MediaType::Video && !opts.raw_format() {
             display(row, &source.streams[i], opts);
         }
     }

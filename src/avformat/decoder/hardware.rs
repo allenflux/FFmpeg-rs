@@ -109,6 +109,16 @@ pub(super) unsafe fn consume(opts: *mut *mut Dict, keys: Vec<&'static CStr>) {
 }
 
 pub(crate) fn check_hevc(data: &[u8]) -> Result<(), i32> {
+    check_hevc_sequence(data, false).map(|_| ())
+}
+
+// 只有可保留原始平面的软件路径允许范围扩展。硬件和原有 ABI 沿用 4:2:0 的限制。
+pub(crate) fn check_hevc_sequence(
+    data: &[u8],
+    extended: bool,
+) -> Result<Option<(rusty_h265::ps::Sps, rff_core::PixelFormat)>, i32> {
+    use rff_core::PixelFormat::*;
+    let mut sequence = None;
     if data.len() > crate::limits::memory_bytes() / 16 {
         return Err(ENOMEM);
     }
@@ -142,15 +152,26 @@ pub(crate) fn check_hevc(data: &[u8]) -> Result<(), i32> {
             let s = catch_unwind(|| rusty_h265::ps::parse_sps(&rbsp.data))
                 .map_err(|_| INVALID)?
                 .map_err(|_| INVALID)?;
-            if s.chroma_format_idc != 1
-                || !matches!(s.bit_depth_luma, 8 | 10)
-                || s.bit_depth_luma != s.bit_depth_chroma
-            {
+            if s.separate_colour_plane_flag || s.bit_depth_luma != s.bit_depth_chroma {
                 return Err(ENOSYS);
             }
+            let format = match (s.chroma_format_idc, s.bit_depth_luma) {
+                (1, 8) => Yuv420p,
+                (1, 10) => Yuv420p10,
+                (1, 12) if extended => Yuv420p12,
+                (2, 8) if extended => Yuv422p,
+                (2, 10) if extended => Yuv422p10,
+                (2, 12) if extended => Yuv422p12,
+                (3, 8) if extended => Yuv444p,
+                (3, 10) if extended => Yuv444p10,
+                (3, 12) if extended => Yuv444p12,
+                _ => return Err(ENOSYS),
+            };
             let [left, right, top, bottom] = s.conf_win.map(u64::from);
-            if (left + right) * 2 >= u64::from(s.width)
-                || (top + bottom) * 2 >= u64::from(s.height)
+            if (left + right) * u64::from(s.sub_width_c) >= u64::from(s.width)
+                || (top + bottom) * u64::from(s.sub_height_c) >= u64::from(s.height)
+                || !s.width.is_multiple_of(s.sub_width_c.into())
+                || !s.height.is_multiple_of(s.sub_height_c.into())
                 || s.ordering.iter().any(|o| {
                     o.max_dec_pic_buffering_minus1 >= 16
                         || o.max_num_reorder_pics > o.max_dec_pic_buffering_minus1
@@ -158,10 +179,19 @@ pub(crate) fn check_hevc(data: &[u8]) -> Result<(), i32> {
             {
                 return Err(INVALID);
             }
-            check_size(
-                s.pic_width_in_ctbs.checked_mul(s.ctb_size).ok_or(ENOMEM)?,
-                s.pic_height_in_ctbs.checked_mul(s.ctb_size).ok_or(ENOMEM)?,
-            )?;
+            let w = s.pic_width_in_ctbs.checked_mul(s.ctb_size).ok_or(ENOMEM)?;
+            let h = s.pic_height_in_ctbs.checked_mul(s.ctb_size).ok_or(ENOMEM)?;
+            check_size(w, h)?;
+            // 4:4:4 参考图像按三个全尺寸的 u16 平面存储，另留重排、输出和工作缓冲。
+            if s.chroma_format_idc != 1
+                && u64::from(w) * u64::from(h) * 128 > crate::limits::memory_bytes() as u64
+            {
+                return Err(ENOMEM);
+            }
+            if extended && sequence.as_ref().is_some_and(|(_, old)| *old != format) {
+                return Err(ENOSYS);
+            }
+            sequence = Some((s, format));
         } else if kind < 32 && nal.get(2).is_some_and(|b| b & 128 != 0) {
             if start {
                 return Err(ENOSYS);
@@ -169,7 +199,7 @@ pub(crate) fn check_hevc(data: &[u8]) -> Result<(), i32> {
             start = true;
         }
     }
-    Ok(())
+    Ok(sequence)
 }
 
 #[repr(C)]

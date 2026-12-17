@@ -341,3 +341,153 @@ impl Scale {
         })
     }
 }
+
+/// 高位深平面沿用同一组定点核。水平结果使用 15 或 19 位小数精度，
+/// 仅缓存当前垂直核覆盖的行，末级量化前不截断到目标位深。
+pub(crate) fn resample(
+    src: &[u16],
+    (w, h): (usize, usize),
+    (ow, oh): (usize, usize),
+    depth: i32,
+    out_depth: i32,
+    dither: Option<usize>,
+    range: Option<(bool, bool)>,
+) -> Result<Vec<u16>> {
+    let bits = if out_depth > 14 { 19 } else { 15 };
+    let shift = bits + 12 - out_depth;
+    fixed_scale(
+        src,
+        (w, h),
+        (ow, oh),
+        depth,
+        bits,
+        range.map(|(full, chroma)| Range::new(out_depth, bits, full, chroma)),
+        |v, i, j| {
+            let bias = if let Some(offset) = dither.filter(|_| out_depth == 8) {
+                i64::from(crate::convert::pixels::dither(i + offset, j)) << 12
+            } else {
+                1 << (shift - 1)
+            };
+            ((v + bias) >> shift).clamp(0, (1 << out_depth) - 1) as u16
+        },
+    )
+}
+
+/// RGB 输出在乘矩阵前保留 17 位亮度和有符号色差，避免重复取整。
+pub(crate) fn matrix_plane(
+    src: &[u16],
+    input: (usize, usize),
+    output: (usize, usize),
+    depth: i32,
+    wide: bool,
+    lookup: bool,
+) -> Result<Vec<i32>> {
+    fixed_scale(
+        src,
+        input,
+        output,
+        depth,
+        if wide { 19 } else { 15 },
+        None,
+        |v, _, _| {
+            if wide {
+                (v >> 14) as i32
+            } else if lookup {
+                (v >> 10) as i32
+            } else {
+                ((v + 512) >> 10) as i32
+            }
+        },
+    )
+}
+
+/// 按 libswscale/swscale.c 的 solve_range_convert 计算定点斜率。
+/// 亮度以白点为锚，色度以中性灰为锚。转换发生在水平、垂直两次滤波之间。
+struct Range {
+    coefficient: i64,
+    offset: i64,
+    shift: i32,
+}
+impl Range {
+    fn new(depth: i32, bits: i32, full: bool, chroma: bool) -> Self {
+        let max = (1i64 << depth) - 1;
+        let top = (if chroma { 240 } else { 235 }) << (depth - 8);
+        let width = top - (16 << (depth - 8));
+        let (a, b, r, t) = if full {
+            (width, max, top, max)
+        } else {
+            (max, width, max, top)
+        };
+        let (r, t) = if chroma {
+            (1i64 << (depth - 1), 1i64 << (depth - 1))
+        } else {
+            (r, t)
+        };
+        let shift = bits - 1;
+        let extra = bits - depth;
+        let coefficient = (((b << (shift + extra)) / a) + (1 << extra) - 1) >> extra;
+        let offset = (t << (shift + extra)) - (r << extra) * coefficient + (1 << (shift - 1));
+        Self {
+            coefficient,
+            offset,
+            shift,
+        }
+    }
+    fn apply(&self, x: i64) -> i64 {
+        ((x * self.coefficient + self.offset) >> self.shift).min((1 << (self.shift + 1)) - 1)
+    }
+}
+fn fixed_scale<T>(
+    src: &[u16],
+    (w, h): (usize, usize),
+    (ow, oh): (usize, usize),
+    depth: i32,
+    bits: i32,
+    range: Option<Range>,
+    store: impl Fn(i64, usize, usize) -> T,
+) -> Result<Vec<T>> {
+    if src.len() != w * h || w.min(h).min(ow).min(oh) == 0 {
+        return Err("色度平面尺寸无效".into());
+    }
+    let x = Axis::new(w, ow, Method::Bicubic, true, false, true)?;
+    let y = Axis::new(h, oh, Method::Bicubic, false, false, true)?;
+    let mut rows = vec![0i32; ow * y.span];
+    let mut index = vec![usize::MAX; y.span];
+    let mut dst = Vec::with_capacity(ow * oh);
+    let mut acc = vec![0i64; ow];
+    for (j, tap) in y.taps.iter().enumerate() {
+        acc.fill(0);
+        for (k, &weight) in tap.weights.iter().enumerate() {
+            if weight == 0 {
+                continue;
+            }
+            let r = tap.start + k;
+            let pos = r % y.span;
+            let row = &mut rows[pos * ow..][..ow];
+            if index[pos] != r {
+                let from = &src[r * w..][..w];
+                for (v, t) in row.iter_mut().zip(&x.taps) {
+                    let sum = from[t.start..]
+                        .iter()
+                        .zip(&t.weights)
+                        .map(|(&a, &b)| i64::from(a) * i64::from(b))
+                        .sum::<i64>();
+                    *v = (sum >> (depth + 14 - bits)).clamp(-(1 << bits), (1 << bits) - 1) as i32;
+                }
+                if let Some(ref range) = range {
+                    for sample in row.iter_mut() {
+                        *sample = range.apply(*sample as i64) as i32;
+                    }
+                }
+                index[pos] = r;
+            }
+            for (v, &sample) in acc.iter_mut().zip(row.iter()) {
+                *v += i64::from(sample) * i64::from(weight);
+            }
+        }
+        for (i, &v) in acc.iter().enumerate() {
+            dst.push(store(v, i, j));
+        }
+    }
+    Ok(dst)
+}

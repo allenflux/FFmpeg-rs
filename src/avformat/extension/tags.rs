@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! MOV 与 RIFF 的编码标识表来自 FFmpeg 9.1.git 对应导出表，保留重复项与优先顺序。
 use super::*;
+mod mime;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Tag(i32, u32);
@@ -1004,27 +1005,10 @@ unsafe extern "C" fn av_mime_codec_str(
                     v[2]
                 )
             }
-            172 if matches!(&tag, b"hvc1" | b"hev1") && data.len() >= 13 && data[0] == 1 => {
-                let profile = data[1];
-                let space = ["", "A", "B", "C"][(profile >> 6) as usize];
-                let compatibility =
-                    u32::from_be_bytes([data[2], data[3], data[4], data[5]]).reverse_bits();
-                let mut s = format!(
-                    "{}.{space}{}.{compatibility:x}.{}{}",
-                    String::from_utf8_lossy(&tag),
-                    profile & 31,
-                    if profile & 32 != 0 { "H" } else { "L" },
-                    data[12]
-                );
-                let end = data[6..12]
-                    .iter()
-                    .rposition(|&b| b != 0)
-                    .map_or(0, |i| i + 1);
-                for b in &data[6..6 + end] {
-                    s.push_str(&format!(".{b:02x}"))
-                }
-                s
-            }
+            172 => match mime::hevc(tag, data) {
+                Ok(s) => s,
+                Err(code) => return code,
+            },
             12 => "mp4v.20".into(),
             86016 => "mp4a.40.33".into(),
             86017 => "mp4a.40.34".into(),

@@ -11,7 +11,7 @@ struct Raw {
     remaining: u64,
 }
 
-pub(super) fn open(file: File, job: &Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)> {
+pub(crate) fn open(file: File, job: &Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)> {
     let raw = job.raw;
     let (mut stream, unit, block) = if fmt == "rawvideo" {
         let (width, height) = raw.size.ok_or("裸视频输入需要指定 -video_size 或 -s")?;

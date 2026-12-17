@@ -12,7 +12,7 @@ mod dual;
 pub(crate) use dual::SyncOptions;
 mod effects;
 mod geometry;
-mod scale;
+pub(crate) mod scale;
 mod temporal;
 pub(crate) use temporal::split;
 mod watermark;
@@ -72,7 +72,9 @@ fn arity(name: &str, args: &str) -> Result<(usize, usize)> {
         "drawbox" | "eq" | "boxblur" => (1, 1),
         "overlay" => (2, 1),
         "hstack" | "vstack" => (dual::stack_inputs(args)?, 1),
-        "atrim" | "asetpts" | "asetnsamples" | "asettb" | "aresample" | "aformat" => (1, 1),
+        "afade" | "asetrate" | "aselect" | "apad" | "pan" | "crystalizer" | "extrastereo"
+        | "dcshift" | "earwax" | "adelay" | "aecho" | "atrim" | "asetpts" | "asetnsamples"
+        | "asettb" | "aresample" | "aformat" => (1, 1),
         "anull" | "volume" | "null" | "scale" | "crop" | "pad" | "hflip" | "vflip"
         | "transpose" | "format" | "negate" | "gray" | "grayscale" | "setrange" | "fade"
         | "setpts" | "select" | "fps" | "thumbnail" => (1, 1),

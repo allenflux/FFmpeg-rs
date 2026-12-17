@@ -9,8 +9,8 @@
 | 检查 | 本轮结果 |
 |---|---|
 | 依赖与构建 | Rust 1.100。macOS ARM64 通过严格 Clippy。Linux ARM64 和 x86_64 均复验 GNU 共享库与 CLI。x86_64 使用 Rosetta 模拟执行。musl 静态 CLI 和 Linux x86_64 严格 Clippy 为早期构建记录。GNU 运行时仍需要操作系统库，GPU 功能需要 NVIDIA 驱动。参考 FFmpeg、C 客户端和独立解码器只用于验证 |
-| Rust 测试 | macOS ARM64 与 Linux ARM64 各 133 项 release 测试，包括 102 项单测、4 项校验输出、2 项拼接、6 项双输入、10 项滤镜、1 项录制回放、8 项工作流。真机 x86_64 的独立测试构建另见下文 |
-| rust-anything | [数值函数](../scripts/verify_migration.sh) 1,160/1,160，[NTSC 时间码](../scripts/verify_timecode.sh) 154/154。两者均通过 gate。另有 2 条 ffmpeg、4 条 ffprobe、22 组逐帧或逐流校验和 [64 组 C 客户端](../scripts/verify_abi_migration.sh)的进程回放 |
+| Rust 测试 | macOS ARM64 与 Linux ARM64 各 169 项 release 测试，包括 138 项单测、4 项校验输出、2 项拼接、6 项双输入、10 项滤镜、1 项录制回放、8 项工作流。真机 x86_64 的独立测试构建另见下文 |
+| rust-anything | [数值函数](../scripts/verify_migration.sh) 1,160/1,160，[NTSC 时间码](../scripts/verify_timecode.sh) 154/154。两者均通过 gate。另有 2 条 ffmpeg、4 条 ffprobe、30 组逐帧或逐流校验、36 组音频效果、12 组裸流和 [64 组 C 客户端](../scripts/verify_abi_migration.sh)的进程回放 |
 | Linux 导出 | [原清单](linux-exports.txt) 1,140 个符号，其中 16 个为数据对象。两种架构均用 [readelf 检查](../scripts/check_elf_abi.py)对比固定 ARM64 原版基准的名称、默认版本、类型、绑定、可见性、对象大小和库别名。修复了 6 个版本字符串的长度差异 |
 | 预链接程序 | [66 个 C 客户端](../scripts/check_abi.sh)在 Linux ARM64 先链接原版动态库，再切换到 Rust 库，检查依赖路径并立即解析导入。macOS 和模拟执行的 Linux x86_64 直接链接 Rust 接口。覆盖的调用见[迁移记录](MAP.md) |
 | 上游示例 | [8 个原版示例](../scripts/check_examples.sh)执行成功，覆盖文件与目录、读取、解封装、解码、滤镜、元数据、重封装、缩放与重采样。示例运行成功只能验证其特定路径 |
@@ -29,6 +29,13 @@
 | 格式与选项 | [270 个像素描述](../tests/abi_pixels.c)逐项比较。软件格式另检查行距、奇数尺寸、平面地址及复制结果。核对像素格式名称、递归选项查找、节目表复制和采样率转换。转换器和滤镜只实现其中一部分格式 |
 | 数值接口 | [定点变换](../tests/abi_transform_fixed.c)校验 Q31 输出，[浮点变换](../tests/abi_transform_behavior.c)量化到 10⁻⁶ 后校验。[摘要](../tests/abi_digests.c)检查调用者按导出长度分配的内存及边界标记，[分组密码](../tests/abi_integrity.c)核对上下文大小、原位处理与分块结果 |
 
+### 新增的接口行为对照
+
+- [裸视频测试](../tests/pixel_compare.py)启用 `--extended --strict-exit`，550 组有效输入共 639,302 字节完全一致，其中 448 组为奇数输出高度。8 组无效输入同时核对退出状态。空输入、完整帧后跟残片及 32 MiB 边界也通过。测试覆盖特定有序抖动和 CPU 分派，未对齐全部像素格式和滤镜参数。
+- [Annex B 裸流](../tests/annexb_compare.py)通过 12 组原版录制、原版和 Rust 双回放。裸 H.264/HEVC 的输入侧定位和流复制仍不完整。HEVC MIME 标识测试中，额外的 2,757 个对照有 29 个边界差异，包括非空指针配零长度和截断的 hvcC 数组头。
+- [音频滤镜](../scripts/verify_audio_effects.py)通过 36 组双回放，包含淡入淡出曲线、延时和尾部采样。[公开矩阵](../src/convert/resample/matrix.rs)包含 22.2 等声道布局。音频帧的端到端重采样仍限 8 声道。
+- 在原版公开客户端中，修复 PAL8 和单色帧缓冲区布局、加密初始化数据首次追加、极小浮点数的 errno 及选项浅拷贝后的释放问题。另对 253 种软件格式做了 1,518 组帧分配、写时复制和裁剪对照。fate-opt 仍有输出差异，详见[非硬件 FATE](FATE.md)。
+
 ### 专项差异复测
 
 - [严格对照](../tests/replacement_report.py)比较 WAV/AAC 格式查询与写头返回码、两组 84 点 Q31 逆 MDCT 的每个输出值，以及 384 组 BT.709 限幅灰度斜坡的 462,336 个像素。三项均已修复，`--strict` 在出现任何差异时返回失败。
@@ -38,7 +45,7 @@
 - [AAC 对照](../tests/aac_compare.py)在 macOS ARM64 对 7 份样片的 S16、F32 和 framecrc 做完整比较，520,200 个采样值均一致。x86_64 仍使用原上游 AAC 解码器，未做该逐字节验证。另有 30 组 PCM 转换共 1,282,070 个采样，最大绝对误差为 1。
 - [音频图客户端](../tests/abi_audio_graph.c)检查 31 条链路的帧长、时间戳和样本摘要。ARM64 反相声道混合按基准编译器的舍入路径分别核验。[FLAC 客户端](../tests/abi_flac.c)检查三组声道及采样率、短末帧、跨 127 帧序号、回读与排空前的 EAGAIN。上游 FLAC 接口测试另覆盖 16 组，每组 200 帧。Linux 两个架构写出的双声道 FLAC 文件相同，原版独立解码后每声道 599,051 个采样均匹配。
 
-- [短并发测试](../tests/server_limits.py)使用本轮最终的 Linux ARM64 构建，在只读、断网、1 核、256 MiB 且无额外交换空间的容器中执行。30 轮各 4 个转码作业，120 个全部通过，核对进程亲和性、地址空间、输出时长和组内存事件。各轮采样峰值最高 41.7 MiB，oom 和 oom_kill 均为零。尚未在最终构建上执行新的长时间压测。
+- [短并发测试](../tests/server_limits.py)使用本轮最终的 Linux ARM64 构建，在只读、断网、1 核、256 MiB 且无额外交换空间的容器中执行。30 轮各 4 个转码作业，120 个全部通过，核对进程亲和性、地址空间、输出时长和组内存事件。各轮采样峰值最高 40.1 MiB，内核 memory.peak 为 42,311,680 字节，oom 和 oom_kill 均为零。更高并发时的排队和内存占用见[长测报告](ENDURANCE.md)。
 
 ### HTTPS 客户端
 

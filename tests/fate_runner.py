@@ -1,5 +1,8 @@
 """FATE 结果必须能区分原生辅助程序、混合调用、缺失报告及真正通过的 CLI。"""
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +22,29 @@ class FateTests(unittest.TestCase):
             self.assertEqual(kind, expected)
             self.assertEqual(fate.passed(0, {"fate-a": ["internal", kind, "pass"]}, True),
                              bool(events) and "native" not in events)
+
+    def test_public_client_never_falls_back(self):
+        # 客户端自身能返回成功，但故意缺少 .o 文件。启用重链接时必须拒绝执行。
+        with tempfile.TemporaryDirectory() as root:
+            build = Path(root) / "original"
+            src = build / "libavutil/tests/frame"
+            src.parent.mkdir(parents=True)
+            src.write_text("#!/bin/sh\necho original > fallback\n")
+            src.chmod(0o755)
+            build.joinpath("tests").mkdir()
+            work = fate.prepare(build, Path(root) / "run", None, None).resolve()
+            (work / "candidate").mkdir()
+            cmd = ["sh", "dispatch.sh", "fate-frame", str(work / "libavutil/tests/frame")]
+            disabled = dict(os.environ, FFRS_FATE_API="no")
+            subprocess.run(cmd, cwd=work, env=disabled, check=True)
+            marker = work / "fallback"
+            self.assertEqual(marker.read_text(), "original\n")
+            marker.unlink()
+            enabled = dict(os.environ, FFRS_FATE_API="yes")
+            result = subprocess.run(cmd, cwd=work, env=enabled, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertEqual((work / "calls/fate-frame").read_text().splitlines(), ["native", "api"])
 
     def test_acceptance(self):
         cases = {"fate-a": ["external", "cli", "pass"]}

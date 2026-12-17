@@ -17,6 +17,7 @@ pub(super) struct Info {
     pub size: usize,
     pub key: bool,
     pub skip: u64,
+    pub discard: bool,
     pub padding: u64,
     picture: Option<&'static str>,
     sei: bool,
@@ -62,6 +63,7 @@ impl Info {
             size,
             key: p.flags.keyframe,
             skip,
+            discard: skip > 0 && skip >= p.duration.max(0) as u64,
             padding: u64::from(p.discard_padding),
             picture: None,
             sei: false,
@@ -94,7 +96,8 @@ impl Info {
         self.timestamps(s, false, &mut row);
         row.add("size", self.size.to_string());
         row.add("pos", self.pos.map(|p| p.to_string()));
-        let discard = self.skip > 0 && self.skip >= self.duration.max(0) as u64;
+        // 预卷只附带要跳过的采样数，不能据此将整个包标记为丢弃。
+        let discard = self.discard;
         row.add(
             "flags",
             match (self.key, discard) {

@@ -261,7 +261,7 @@ pub(super) fn inspect(
     }
     let duration = start.zip(end).map(|(s, e)| e - s);
     let mut row = Row::default();
-    row.add("filename", opts.input.to_string_lossy().into_owned());
+    row.add("filename", opts.filename());
     row.add("nb_streams", streams.len());
     row.add("nb_programs", u8::from(ts));
     row.add("nb_stream_groups", 0);

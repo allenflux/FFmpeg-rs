@@ -2,8 +2,12 @@
 //! 使用图的帧队列和统一预算，避免消费者停滞时无界积压。
 use super::*;
 mod chunks;
+mod delay;
+mod dsp;
+mod effects;
 mod graph;
 pub(crate) use graph::AudioGraph;
+mod pan;
 mod plan;
 mod time;
 pub(in crate::filtergraph::ffi) use plan::{Plan, validate};
@@ -77,7 +81,7 @@ pub(in crate::filtergraph::ffi) fn parse(p: &mut Params, args: &str) -> Fallible
             }
             "channels" => {
                 let n = value.parse::<i32>().map_err(|_| EINVAL)?;
-                if !(1..=8).contains(&n)
+                if !(1..=32).contains(&n)
                     || (p.ch_layout.nb_channels != 0 && n != p.ch_layout.nb_channels)
                 {
                     return Err(EINVAL);
@@ -96,9 +100,14 @@ pub(in crate::filtergraph::ffi) fn parse(p: &mut Params, args: &str) -> Fallible
             den: p.sample_rate,
         }
     }
-    if p.tb.num<=0 || p.tb.den<=0 || !(1..=768000).contains(&p.sample_rate) || av_get_bytes_per_sample(p.format)<=0 || !(1..=8).contains(&p.ch_layout.nb_channels)
+    if p.tb.num <= 0
+        || p.tb.den <= 0
+        || !(1..=768000).contains(&p.sample_rate)
+        || av_get_bytes_per_sample(p.format) <= 0
+        || !(1..=32).contains(&p.ch_layout.nb_channels)
+        || (p.ch_layout.nb_channels > 8 && av_sample_fmt_is_planar(p.format) != 0)
         // SAFETY: 布局解析已排除自定义指针。
-        || unsafe{av_channel_layout_check(&p.ch_layout)}==0
+        || unsafe { av_channel_layout_check(&p.ch_layout) } == 0
     {
         return Err(EINVAL);
     }
@@ -166,7 +175,8 @@ pub(in crate::filtergraph::ffi) unsafe fn linear(
 }
 fn sample_bytes(p: Params, n: i32) -> Fallible<usize> {
     if n <= 0
-        || !(1..=8).contains(&p.ch_layout.nb_channels)
+        || !(1..=32).contains(&p.ch_layout.nb_channels)
+        || (p.ch_layout.nb_channels > 8 && av_sample_fmt_is_planar(p.format) != 0)
         || av_get_bytes_per_sample(p.format) <= 0
     {
         return Err(EINVAL);

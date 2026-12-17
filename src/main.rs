@@ -6,8 +6,11 @@ fn main() {
         std::env::set_var("MP3_RESERVOIR", "0");
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if let Err(message) = limits::initialize().and_then(|()| media::run(&args)) {
+    if let Err((status, message)) = limits::initialize()
+        .map_err(|e| (1, e))
+        .and_then(|()| media::run_cli(&args))
+    {
         eprintln!("ffmpeg: {message}");
-        std::process::exit(1);
+        std::process::exit(status);
     }
 }

@@ -12,6 +12,7 @@ mod csp;
 mod display;
 pub(crate) mod image;
 pub(crate) mod layout;
+pub(crate) mod pixels;
 mod resample;
 pub(crate) use resample::{AudioResampler, FilterResampler, ResampleOptions, audio_matrix};
 pub(crate) mod sample;

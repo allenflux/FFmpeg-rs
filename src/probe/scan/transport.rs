@@ -10,6 +10,7 @@ pub(super) struct Program {
     pub pcr: u16,
     pub service: Option<(String, String)>,
     pub pids: Vec<u16>,
+    pub opus: Option<(u16, u16)>,
 }
 
 fn pair(data: &[u8]) -> u16 {
@@ -76,9 +77,13 @@ fn parse(
                 if !p.pids.contains(&elementary) {
                     p.pids.push(elementary);
                 }
-                let Some(next) = data.get(5 + length(&data[3..])..) else {
-                    break;
-                };
+                let end = 5 + length(&data[3..]);
+                let Some(next) = data.get(end..) else { break };
+                if data[0] == 6
+                    && let Some(channels) = opus_descriptor(&data[5..end])
+                {
+                    p.opus = Some((elementary, channels));
+                }
                 data = next;
             }
         }
@@ -265,5 +270,160 @@ impl Timeline {
                 return Ok(previous);
             }
         }
+    }
+}
+
+// 只有同时声明 Opus 注册描述符和声道配置时才接管私有 TS 流。
+fn opus_descriptor(mut descriptors: &[u8]) -> Option<u16> {
+    let mut opus = false;
+    let mut count = None;
+    while !descriptors.is_empty() {
+        let size = usize::from(*descriptors.get(1)?);
+        let data = descriptors.get(2..2 + size)?;
+        match (descriptors[0], data) {
+            (5, b"Opus") => opus = true,
+            (0x7f, [0x80, n @ 1..=8, ..]) => count = Some(u16::from(*n)),
+            _ => {}
+        }
+        descriptors = &descriptors[2 + size..];
+    }
+    if opus { count } else { None }
+}
+
+pub(super) struct OpusTs {
+    reader: std::io::BufReader<File>,
+    pid: u16,
+    channels: u16,
+    next_pts: i64,
+}
+
+impl OpusTs {
+    pub(super) fn new(file: File, pid: u16, channels: u16) -> Self {
+        Self {
+            reader: std::io::BufReader::new(file),
+            pid,
+            channels,
+            next_pts: 0,
+        }
+    }
+
+    fn read_pes(&mut self) -> rff_core::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut pkt = [0; 188];
+        loop {
+            if self.reader.read(&mut pkt[..1])? == 0 {
+                return Err(if data.is_empty() {
+                    Error::Eof
+                } else {
+                    Error::invalid("PES 包截断")
+                });
+            }
+            self.reader.read_exact(&mut pkt[1..])?;
+            if pkt[0] != 0x47 {
+                return Err(Error::invalid("TS 同步字丢失"));
+            }
+            if pid(&pkt[1..]) != self.pid || pkt[3] & 16 == 0 {
+                continue;
+            }
+            if pkt[1] & 0x80 != 0 || pkt[3] & 0xc0 != 0 {
+                return Err(Error::invalid("TS 包损坏或加密"));
+            }
+            let pos = if pkt[3] & 32 == 0 {
+                4
+            } else {
+                5 + usize::from(pkt[4])
+            };
+            let body = pkt
+                .get(pos..)
+                .ok_or_else(|| Error::invalid("TS 适配字段越界"))?;
+            if pkt[1] & 0x40 != 0 {
+                if !data.is_empty() {
+                    return Err(Error::invalid("PES 包未结束"));
+                }
+            } else if data.is_empty() {
+                continue;
+            }
+            data.extend_from_slice(body);
+            if data.len() >= 6 {
+                if !data.starts_with(&[0, 0, 1, 0xbd]) {
+                    return Err(Error::invalid("无效的 Opus PES 包头"));
+                }
+                let end = 6 + usize::from(pair(&data[4..]));
+                if data.len() >= end {
+                    data.truncate(end);
+                    return Ok(data);
+                }
+            }
+        }
+    }
+}
+
+impl rff_format::Demuxer for OpusTs {
+    fn read_header(&mut self) -> rff_core::Result<Vec<Stream>> {
+        let mut stream = Stream::new(0, CodecId::Opus);
+        stream.channels = self.channels;
+        stream.sample_rate = 48000;
+        stream.time_base = rff_core::Rational::new(1, 90000);
+        Ok(vec![stream])
+    }
+    fn read_packet(&mut self) -> rff_core::Result<Packet> {
+        let invalid = || Error::invalid("无效的 TS Opus 访问单元");
+        let pes = self.read_pes()?;
+        let header = pes.get(..9).ok_or_else(invalid)?;
+        let end = 9 + usize::from(header[8]);
+        let pts = if header[7] & 128 == 0 {
+            self.next_pts
+        } else {
+            let p = pes
+                .get(9..end)
+                .and_then(|h| h.get(..5))
+                .ok_or_else(invalid)?;
+            if p[0] & p[2] & p[4] & 1 != 1 {
+                return Err(invalid());
+            }
+            (i64::from((p[0] >> 1) & 7) << 30)
+                | (i64::from(pair(&p[1..]) >> 1) << 15)
+                | i64::from(pair(&p[3..]) >> 1)
+        };
+        let mut data = pes.get(end..).ok_or_else(invalid)?;
+        if data.len() < 3 || pair(data) & 0xffe0 != 0x7fe0 {
+            return Err(invalid());
+        }
+        let flags = data[1];
+        data = &data[2..];
+        let mut size = 0;
+        loop {
+            let (&n, rest) = data.split_first().ok_or_else(invalid)?;
+            data = rest;
+            size += usize::from(n);
+            if n != 255 {
+                break;
+            }
+        }
+        let mut trim = [0u16; 2];
+        for (i, cut) in trim.iter_mut().enumerate() {
+            if flags & (16 >> i) != 0 {
+                *cut = pair(data.get(..2).ok_or_else(invalid)?);
+                data = &data[2..];
+            }
+        }
+        if flags & 4 != 0 {
+            let n = usize::from(*data.first().ok_or_else(invalid)?);
+            data = data.get(1 + n..).ok_or_else(invalid)?;
+        }
+        if data.len() != size {
+            return Err(Error::unsupported("同一 PES 包中的多个 Opus 访问单元"));
+        }
+        let samples = audio_timing::opus_samples(data).ok_or_else(invalid)?;
+        let mut pkt = Packet::from_data(0, data.to_vec());
+        pkt.pts = Some(pts);
+        pkt.dts = pkt.pts;
+        pkt.duration = samples * 90000 / 48000;
+        pkt.discard_padding = u32::from(trim[1]);
+        if trim[0] != 0 {
+            return Err(Error::unsupported("带前置裁剪的 TS Opus 包"));
+        }
+        self.next_pts = pts.saturating_add(pkt.duration);
+        Ok(pkt)
     }
 }

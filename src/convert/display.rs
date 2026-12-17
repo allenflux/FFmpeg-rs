@@ -153,21 +153,17 @@ unsafe extern "C" fn av_frame_apply_cropping(frame: *mut AvFrame, flags: i32) ->
     {
         return -34;
     }
-    if !f.hw_frames_ctx.is_null()
-        || matches!(
-            f.format,
-            9 | 10 | 18 | 21 | 44 | 51 | 98 | 114
-                ..=117 | 157 | 164 | 171 | 178 | 179 | 190 | 213 | 227 | 231 | 249 | 266 | 267
-        )
-    {
+    let Some(desc) = image::format_info(f.format) else {
+        return -i32::from_le_bytes(*b"BUG!");
+    };
+    // 硬件帧和位流格式只允许修改右侧与底部。调色板没有图像分量，
+    // 因此不参与下面按分量计算的偏移，保留 data[1] 的原地址。
+    if !f.hw_frames_ctx.is_null() || desc.flags & ((1 << 2) | (1 << 3)) != 0 {
         f.width -= right as i32;
         f.height -= bottom as i32;
         f.crop = [top, 0, left, 0];
         return 0;
     }
-    let Some(desc) = image::descriptor(f.format) else {
-        return EINVAL;
-    };
     let mut offsets = [0isize; 4];
     let offset = |p: usize, l: usize| {
         let component = desc.comp.iter().find(|c| c.plane == p as i32)?;
@@ -176,10 +172,9 @@ unsafe extern "C" fn av_frame_apply_cropping(frame: *mut AvFrame, flags: i32) ->
         } else {
             (0, 0)
         };
-        Some(
-            (top >> sy) as isize * f.linesize[p] as isize
-                + (l >> sx) as isize * component.step as isize,
-        )
+        let y = ((top >> sy) as isize).checked_mul(f.linesize[p] as isize)?;
+        let x = ((l >> sx) as isize).checked_mul(component.step as isize)?;
+        y.checked_add(x)
     };
     let planes = desc.planes();
     for (p, v) in offsets.iter_mut().enumerate().take(planes) {
@@ -201,7 +196,10 @@ unsafe extern "C" fn av_frame_apply_cropping(frame: *mut AvFrame, flags: i32) ->
             .checked_shl(5 + left.trailing_zeros() - bits)
             .unwrap_or(0);
         for (p, v) in offsets.iter_mut().enumerate().take(planes) {
-            *v = offset(p, left).unwrap_or(0)
+            let Some(n) = offset(p, left) else {
+                return EINVAL;
+            };
+            *v = n;
         }
     }
     for (p, n) in offsets.into_iter().enumerate().take(planes) {

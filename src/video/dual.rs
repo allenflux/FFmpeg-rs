@@ -18,7 +18,7 @@ enum Source {
         demux: Box<dyn Demuxer>,
         decoder: Box<dyn Decoder>,
         index: usize,
-        codec: CodecId,
+        codec: Option<CodecId>,
         vp9_guard: Option<vp9::Guard>,
         flushing: bool,
     },
@@ -50,7 +50,11 @@ impl Source {
             }
             match demux.read_packet() {
                 Ok(p) if p.stream_index == *index => {
-                    validate_packet(*codec == CodecId::H264, *codec == CodecId::Hevc, &p)?;
+                    validate_packet(
+                        *codec == Some(CodecId::H264),
+                        *codec == Some(CodecId::Hevc),
+                        &p,
+                    )?;
                     if let Some(guard) = vp9_guard {
                         guard.check(&p.data)?;
                     }
@@ -274,7 +278,14 @@ impl Dual {
         let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
         let budget = streams
             .iter()
-            .map(|s| area((s.width, s.height)) * 32)
+            .map(|s| {
+                let reserve = if s.codec_string.as_deref() == Some("Annex B") {
+                    128
+                } else {
+                    32
+                };
+                area((s.width, s.height)) * reserve
+            })
             .sum::<u64>()
             + inputs.iter().map(|s| area(s.filter.size) * 8).sum::<u64>()
             + area(filter.size) * 24;
@@ -290,7 +301,7 @@ impl Dual {
                 decoder: open_decoder(second, job, registry)?,
                 demux,
                 index: second.index,
-                codec: second.codec_id,
+                codec: validated_externally(second, job),
                 vp9_guard: (second.codec_id == CodecId::Vp9).then(vp9::Guard::default),
                 flushing: false,
             }

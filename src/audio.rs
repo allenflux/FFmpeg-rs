@@ -139,6 +139,13 @@ fn output_rate(codec: CodecId, requested: u32) -> Result<u32, String> {
 }
 
 impl Audio {
+    pub(crate) fn layout_name(&self) -> Option<String> {
+        self.filters
+            .as_ref()
+            .filter(|g| g.channels == self.channels)
+            .and_then(AudioGraph::layout_name)
+    }
+
     pub fn new(
         input: &Stream,
         out_index: usize,
@@ -183,6 +190,18 @@ impl Audio {
                 } else {
                     spec
                 };
+                // 输入端定位后的 PCM 包从目标样本重新计数，避免截短的首包改变下游帧边界。
+                let packed;
+                let spec = if options.get("input_seek") == Some("1")
+                    && input.codec_id == CodecId::Pcm
+                    && window.0 > 0.
+                {
+                    let count = 1u32 << (input.sample_rate / 10).max(1).ilog2();
+                    packed = format!("asetnsamples=n={count}:p=0,{spec}");
+                    &packed
+                } else {
+                    spec
+                };
                 AudioGraph::new(
                     spec,
                     input.sample_rate,
@@ -190,6 +209,10 @@ impl Audio {
                     decoded_format,
                     Rational::new(1, input.sample_rate as i32),
                     options.get("noauto") == Some("1"),
+                    options
+                        .get("guess_layout_max")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(i32::MAX),
                 )
             })
             .transpose()?;

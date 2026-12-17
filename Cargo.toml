@@ -41,6 +41,8 @@ rff-codec-aac = "=1.1.37"
 rff-codec-mp3 = "=1.1.19"
 rff-codec-pcm = "=0.9.9"
 rff-codec-h264 = { version = "=0.3.33", default-features = false }
+oxideav-h264 = "=0.2.1"
+oxideav-core = "=0.1.44"
 rusty_h264-decoder = { version = "=0.17.4", default-features = false, features = ["std"] }
 rusty_h264-encoder = { version = "=0.17.4", default-features = false, features = ["std"] }
 rusty_h264-common = { version = "=0.17.4", default-features = false, features = ["std"] }

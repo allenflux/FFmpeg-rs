@@ -1,5 +1,7 @@
 # FFmpeg 9.1.git 迁移记录
 
+本轮新增 1,640 项 Rust 路径的 FATE 通过记录，仍有 4,629 项未通过或未验证。
+
 [非硬件 FATE 实测](FATE.md)区分原生辅助程序、Rust CLI 和公开 API。已验证的目标及未覆盖部分可在[逐项报告](fate-results.tsv)中查询。
 
 基准为 FFmpeg 提交 `a969c0ca8ab42e99afa652baf1b724a241893a39` 的一份 64 位 Linux 构建。项目提供 Rust 编写的命令行程序和动态库兼容接口。构建媒体处理程序时无需链接原版 FFmpeg。原版源码、头文件、动态库与 C 客户端只用于离线核对。
@@ -84,7 +86,9 @@ scripts/check_imports.sh /path/to/client
 | [数值函数 gate](../scripts/verify_migration.sh) | 1,160/1,160 | [7 个函数](avutil/src/port.rs)包括 `av_size_mult`、`av_gcd`、`av_rescale_rnd`、`av_rescale`、`av_compare_mod`、`av_log2` 和 `av_log2_16bit` |
 | [时间码 gate](../scripts/verify_timecode.sh) | 154/154 | [NTSC 丢帧校正](timecode/src/port.rs)仅覆盖 `av_timecode_adjust_ntsc_framenum2` |
 | [C 客户端回放](../scripts/verify_abi_migration.sh) | 64 组 | 使用同一份客户端源码分别链接原版与 Rust 版，比较进程退出状态和录制输出。跨调用的裸指针状态由客户端转换为可观察结果 |
-| [校验输出](../scripts/verify_checksums.py) | 22 组 | 单轨和双轨、图像裁剪、摘要算法及版本，录制成功后再分别回放 |
+| [校验输出](../scripts/verify_checksums.py) | 30 组 | 单轨和双轨、奇数宽高的像素转换、图像裁剪、摘要算法及版本 |
+| [音频效果](../scripts/verify_audio_effects.py) | 36 组 | 淡化曲线、延时、尾部样本和多种单输入滤镜链 |
+| [裸流解码](../tests/annexb_compare.py) | 12 组 | 访问单元边界、帧序、裁剪和高位深输出 |
 | [命令行回放](playback) | 6 条 | 4 条 ffprobe 和 2 条 ffmpeg 命令 |
 
 函数级检查执行 bridge、record、build、diff、bench、shadow 和 gate。生成的对照代码仅在构建目录中使用。其余模块没有通过整套 FFmpeg 的逐函数 gate 或 FATE 验收。以下命令需要 rust-anything、原版源码和安装前缀。最后一项使用本项目 `target/release` 中的动态库。
@@ -103,6 +107,14 @@ scripts/verify_abi_migration.sh /path/to/original
 RTX 5090 上使用独立测试构建，4 路并发完成 3,535 次 [CUDA 设备](../src/gpu/device.rs)与 [NV12 帧池](../src/gpu/frames.rs)的上传和下载往返。测试环境只开放 `compute` 和 `utility`，未开放 `video`。[NVDEC](../src/gpu/cuvid.rs) 初始化返回 100，[NVENC](../src/gpu/nvenc.rs) 初始化返回 2，独立 libavcodec 对照返回相同错误码。完整硬件转码仍需在具有视频能力的机器上通过[实机验收](../tests/nvidia.sh)。
 
 当前样本无法说明长时间高码率视频、连续 4K 转码、生产并发吞吐、画质、崩溃恢复和长期内存走势。建议用实际业务参数和素材回放，核对返回码、音画同步、分位耗时、`memory.peak` 和 `memory.events`。具体负载见[并发压测记录](ENDURANCE.md)。详细结果和剩余限制见[验证记录](VALIDATION.md)及[项目说明](../README.md)。
+
+## 对应上游实现与调用边界
+
+- [像素转换](../src/convert/pixels.rs)与[重采样](../src/filtergraph/scale.rs)对照 libavfilter/vsrc_testsrc.c、libswscale 的 input.c、output.c、swscale.c、swscale_unscaled.c 和 yuv2rgb.c。测试源只生成一次静态图，帧时间戳单独递增。转换复用描述表，色度尺寸向上取整，水平核按行缓存。[裸图像差分](../tests/pixel_compare.py)使用两帧不同数据检查尾行、大小端、位移、透明度及失败状态。
+- [Annex B 拆包](../src/media/annexb.rs)按访问单元读入。[H.264 解码](../src/video/avc.rs)使用 Rust 的 OxideAV，既有容器路径保持原有解码器。裸码流缺少容器显示时间戳，暂不支持流复制和动态分辨率切换。输入侧定位、单色扩展为 4:2:0 等仍与原版有差别。
+- [音频图](../src/filtergraph/ffi/frames/audio/plan.rs)增加 afade、asetrate、aselect、apad、pan、crystalizer、extrastereo、dcshift、earwax、adelay、aecho。单入单出，apad 要求有限补齐。多路 amix 和多输出 aselect 尚未实现。[混音矩阵](../src/convert/resample/matrix.rs)支持自定义映射，当前音频转换主路径最多 8 声道。
+- [查询与预卷](../src/probe/scan/input.rs)增加裸 PCM、裸图像、CAF、ADTS、Matroska 多帧块与 Ogg 定位。TS Opus 的专用处理限单轨、每个 PES 一个访问单元。
+- [选项深复制](../src/filtergraph/ffi/options/generic.rs)在分配前分离浅拷贝的所有动态字段，避免中途失败时清理源对象。另校验 PAL8 与单色图像平面、加密信息首次追加、极小浮点数和 HEVC MIME 字符串。截断的 hvcC 记录仍有接受条件和错误码差异。
 
 ## 本轮行为核验
 

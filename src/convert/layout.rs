@@ -543,6 +543,25 @@ impl<'a> View<'a> {
                 }
                 .describe();
             }
+            2 if self.ambi_count().is_some() => {
+                let n = self.ambi_count().ok_or(EINVAL)?;
+                let mut s = format!("ambisonic {}", n.isqrt() - 1);
+                if n < l.nb_channels {
+                    // 附加声道可能有名称或非标准排列，只借用尾部而不转移映射表。
+                    let tail = Layout {
+                        order: 2,
+                        nb_channels: l.nb_channels - n,
+                        ..EMPTY
+                    };
+                    let extra = View {
+                        layout: &tail,
+                        entries: &self.entries[n as usize..],
+                    };
+                    s.push('+');
+                    s.push_str(&extra.describe()?);
+                }
+                return Ok(s);
+            }
             2 => {}
             3 => {
                 let n = self.ambi_count().ok_or(EINVAL)?;
@@ -610,6 +629,31 @@ pub(crate) unsafe extern "C" fn av_channel_layout_retype(
     ret
 }
 
+fn ambisonic_extra(count: i32, extra: &Layout) -> Result<Layout, i32> {
+    if extra.order != 2 {
+        return Err(EINVAL);
+    }
+    // SAFETY: 附加布局由同一解析器创建，源表在复制结束前保持有效。
+    // 新表首先存放 ACN 顺序的声道，然后完整复制附加声道编号和名称。
+    unsafe {
+        let view = View::get(extra).ok_or(EINVAL)?;
+        if view.entries.iter().any(|e| (AMBI..=0x7ff).contains(&e.id)) {
+            return Err(EINVAL);
+        }
+        let out = custom_layout(count.checked_add(extra.nb_channels).ok_or(EINVAL)?)?;
+        let dst = custom_ptr(&out);
+        for i in 0..count {
+            (*dst.add(i as usize)).id = AMBI + i;
+        }
+        ptr::copy_nonoverlapping(
+            view.entries.as_ptr(),
+            dst.add(count as usize),
+            view.entries.len(),
+        );
+        Ok(out)
+    }
+}
+
 fn parse(text: &str, allow_ambi: bool) -> Result<Layout, i32> {
     if let Some(entry) = STANDARD.iter().find(|s| s.0 == text) {
         return Ok(entry.1);
@@ -635,11 +679,12 @@ fn parse(text: &str, allow_ambi: bool) -> Result<Layout, i32> {
         if let Some(extra) = extra {
             let mut ext = parse(extra, false)?;
             if ext.order != 1 {
+                let combined = ambisonic_extra(l.nb_channels, &ext);
                 // SAFETY: ext 在此函数内创建且不会再被使用。
                 unsafe {
                     av_channel_layout_uninit(&mut ext);
                 }
-                return Err(EINVAL);
+                return combined;
             }
             l.mask = ext.mask;
             l.nb_channels += ext.nb_channels;
@@ -790,7 +835,10 @@ unsafe extern "C" fn av_channel_layout_ambisonic_order(p: *const Layout) -> i32 
         .map_or(EINVAL, |n| n.isqrt() - 1)
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_channel_layout_channel_from_index(p: *const Layout, index: u32) -> i32 {
+pub(crate) unsafe extern "C" fn av_channel_layout_channel_from_index(
+    p: *const Layout,
+    index: u32,
+) -> i32 {
     // SAFETY: 布局只读，通道索引由视图检查。
     unsafe { View::get(p) }.map_or(-1, |v| v.channel(index as usize))
 }
@@ -891,5 +939,32 @@ unsafe extern "C" fn av_channel_layout_describe_bprint(
             }
             Err(e) => e,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ambisonic_extra_channels_round_trip() {
+        crate::avutil::isolated(|| {
+            for (name, expected) in [
+                ("ambisonic 1+FR+FL", "ambisonic 1+2 channels (FR+FL)"),
+                ("ambisonic 2+FC@Foo", "ambisonic 2+1 channels (FC@Foo)"),
+                ("ambisonic 1+stereo", "ambisonic 1+stereo"),
+            ] {
+                let mut l = parse(name, true).unwrap();
+                // SAFETY: 自定义表仅由当前测试持有，视图结束后再释放布局。
+                unsafe {
+                    let text = View::get(&l).unwrap().describe().unwrap();
+                    assert_eq!(text, expected);
+                    let mut copy = parse(&text, true).unwrap();
+                    assert_eq!(av_channel_layout_compare(&l, &copy), 0);
+                    av_channel_layout_uninit(&mut copy);
+                    av_channel_layout_uninit(&mut l);
+                }
+            }
+            assert!(parse("ambisonic 2+AMBI1", true).is_err());
+        });
     }
 }

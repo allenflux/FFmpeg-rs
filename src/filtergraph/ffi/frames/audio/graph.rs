@@ -46,13 +46,14 @@ impl AudioGraph {
         format: SampleFormat,
         time_base: Rational,
         no_auto: bool,
+        guess_max: i32,
     ) -> Result<Self, String> {
         let name = match format {
             SampleFormat::S16 => "s16",
             SampleFormat::F32 => "flt",
             _ => return Err("音频滤镜仅接受交错 S16 或 F32".into()),
         };
-        if !(1..=8).contains(&channels)
+        if !(1..=32).contains(&channels)
             || !(1..=768000).contains(&rate)
             || time_base.num <= 0
             || time_base.den <= 0
@@ -60,8 +61,13 @@ impl AudioGraph {
         {
             return Err(message(EINVAL));
         }
+        let layout = if i32::from(channels) > guess_max {
+            format!("channel_layout={channels}C")
+        } else {
+            format!("channels={channels}")
+        };
         let args = format!(
-            "sample_rate={rate}:channels={channels}:sample_fmt={name}:time_base={}/{}",
+            "sample_rate={rate}:{layout}:sample_fmt={name}:time_base={}/{}",
             time_base.num, time_base.den
         );
         let mut graph = Box::<RawGraph>::default();
@@ -105,6 +111,17 @@ impl AudioGraph {
         })
     }
 
+    pub(crate) fn layout_name(&self) -> Option<String> {
+        let mut buf = [0; 512];
+        // SAFETY: 图仅包含标准或未指定的布局，输出缓冲区在整个调用期间有效。
+        unsafe {
+            let n = av_channel_layout_describe(&self.output.ch_layout, buf.as_mut_ptr(), buf.len());
+            if n < 0 || n as usize >= buf.len() {
+                return None;
+            }
+            text(buf.as_ptr()).ok().map(str::to_owned)
+        }
+    }
     pub(crate) fn ended(&self) -> bool {
         self.graph.eof || self.graph.audio_plan.ended
     }
@@ -204,6 +221,7 @@ mod tests {
             SampleFormat::S16,
             Rational::new(1, rate),
             false,
+            i32::MAX,
         )
         .expect("音频图应可配置")
     }
@@ -220,6 +238,127 @@ mod tests {
             planes: vec![data],
             pts: Some(start as i64),
         }
+    }
+
+    fn samples(frames: &[AudioFrame]) -> Vec<i16> {
+        frames
+            .iter()
+            .flat_map(|f| {
+                f.planes[0]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|v| i16::from_ne_bytes([v[0], v[1]]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selected_frames_keep_original_pts_and_use_new_rate() {
+        crate::avutil::isolated(|| {
+            let mut g = graph(
+                r"aselect=eq(n\,1),asetrate=r=22050,afade=t=out:ss=2:ns=4",
+                44100,
+            );
+            assert_eq!(g.rate, 22050);
+            assert_eq!(g.time_base, Rational::new(1, 22050));
+            assert!(g.process(Some(pcm(44100, 0, 2))).unwrap().is_empty());
+            let out = g.process(Some(pcm(44100, 2, 5))).unwrap();
+            assert_eq!(out[0].pts, Some(2));
+            assert_eq!(samples(&out), [2, -2, 2, -2, 2, -2, 1, -1, 0, 0]);
+            assert!(g.process(None).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn common_delay_keeps_original_packet_boundaries() {
+        crate::avutil::isolated(|| {
+            let mut g = graph("adelay=2050S:all=1,aformat=s16", 44100);
+            let out = g.process(Some(pcm(44100, 0, 4))).unwrap();
+            assert_eq!(
+                out.iter()
+                    .map(|f| (f.pts.unwrap(), f.samples))
+                    .collect::<Vec<_>>(),
+                [(0, 2048), (2048, 2), (2050, 4)]
+            );
+            assert!(samples(&out[..2]).iter().all(|&x| x == 0));
+            assert_eq!(samples(&out[2..]), [0, 0, 1, -1, 2, -2, 3, -3]);
+            assert!(g.process(None).unwrap().is_empty());
+        });
+    }
+    #[test]
+    fn huge_discarded_pad_stops_before_generating_frames() {
+        crate::avutil::isolated(|| {
+            let mut g = graph(
+                "apad=packet_size=1:pad_len=9223372036854775807,aselect=0",
+                44100,
+            );
+            assert!(g.process(None).is_err());
+        });
+    }
+    #[test]
+    fn pad_and_delay_drains_pass_through_downstream_filters() {
+        crate::avutil::isolated(|| {
+            let mut g = graph(
+                "adelay=3S|0S,apad=pad_len=2:packet_size=1,pan=mono|c0=c0-c1,aformat=s16",
+                44100,
+            );
+            let mut out = g.process(Some(pcm(44100, 1, 2))).unwrap();
+            out.extend(g.process(Some(pcm(44100, 3, 2))).unwrap());
+            out.extend(g.process(None).unwrap());
+            assert_eq!(
+                out.iter().map(|f| f.pts.unwrap()).collect::<Vec<_>>(),
+                [1, 3, 5, 8, 9]
+            );
+            assert_eq!(samples(&out), [1, 2, 3, 5, 2, 3, 4, 0, 0]);
+            assert!(g.process(None).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn pan_packed_planar_and_unknown_layout() {
+        crate::avutil::isolated(|| {
+            for prefix in ["", "aformat=s16p,"] {
+                let mut g = graph(&format!("{prefix}pan=2C|c0=c1|c1<c0+c1,aformat=s16"), 44100);
+                assert_eq!(g.layout_name().as_deref(), Some("2 channels"));
+                let out = g.process(Some(pcm(44100, 32766, 2))).unwrap();
+                assert_eq!(samples(&out), [-32766, 0, -32767, 0]);
+            }
+        });
+    }
+
+    #[test]
+    fn effects_reject_invalid_layouts_coefficients_and_unbounded_tails() {
+        crate::avutil::isolated(|| {
+            for spec in [
+                "pan=mono|c0=FL+c1",
+                "pan=stereo|c0=c0+c0",
+                "pan=stereo|c2=c0",
+                "pan=mono|c0=NaN*c1",
+                "pan=mono|c0=UNK",
+                "afade=ss=9223372036854775807",
+                "afade=ns=0",
+                "asetrate=r=0",
+                "apad=packet_size=1",
+                "apad=pad_len=5:whole_len=3",
+                "aecho=delays=4|5:decays=0.1",
+                "adelay=18446744073709551615S",
+            ] {
+                assert!(
+                    AudioGraph::new(
+                        spec,
+                        44100,
+                        2,
+                        SampleFormat::S16,
+                        Rational::new(1, 44100),
+                        false,
+                        i32::MAX
+                    )
+                    .is_err(),
+                    "{spec}"
+                );
+            }
+        });
     }
 
     #[test]

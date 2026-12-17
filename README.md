@@ -2,7 +2,7 @@
 
 **当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
 
-[非硬件 FATE 对照](rust/FATE.md)已纳入 6,891 项。原版全部通过，Rust 版仍有大量失败和未覆盖项。[逐项结果](rust/fate-results.tsv)区分了 Rust 命令行、链接 Rust 动态库的上游 API 程序和原生辅助程序。
+[非硬件 FATE 对照](rust/FATE.md)已纳入 6,891 项。原版全部通过。Rust 命令行通过 2,104 项，链接 Rust 库的公开 API 测试通过 158 项，仍有 4,629 项未通过或未验证。[逐项结果](rust/fate-results.tsv)区分了 Rust 命令行、链接 Rust 动态库的上游 API 程序和原生辅助程序。
 
 **固定 Linux 基准的同名导出已达 1,140/1,140。** 两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 66 个 C ABI 客户端和 8 个原版示例的运行检查，其中 64 组客户端做了 rust-anything 录制回放。Linux ARM64 加入私有设备测试后，65 组程序先链接原版，再切换到 Rust 库运行，直接引用 1,128 个不同名称。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
 
@@ -34,10 +34,11 @@ target/release/ffmpeg -y -i tests/fixtures/av.mp4 -t 1 -c:v vp9 -c:a libopus tar
 
 | 功能 | 当前可试用范围 | 重要边界 |
 |---|---|---|
-| 视频 | H.264、HEVC、VP9 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 限 AVIF 静态图 |
+| 视频 | H.264、HEVC（含部分 Annex B 裸流）、VP9 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 限 AVIF 静态图 |
+| 裸图像 | PGMYUV 序列、yuvtestsrc、rgbtestsrc，整数 YUV、RGB、灰度、单色、平面及半平面之间的部分转换 | 新路径限裸视频或校验输出。位深、色彩范围、打包布局和色度采样组合见 [FATE 结果](rust/FATE.md)，完整 libswscale 尚未对齐 |
 | 音频 | AAC-LC、MP3、PCM、FLAC、Opus、Vorbis，采样率与部分声道转换 | 各编码器的声道与采样率限制不同。WebM 和 MKV 的 Opus 编码按 48 kHz、单声道或立体声处理 |
 | 剪切与混流 | `-ss`、`-t`、`-to`、`-map`、双输入混流、`-shortest`、同参数本地 concat、多输出 | 复制受关键帧和音频包边界限制。精确裁剪建议重编码。多输出逐个重读本地文件并独立发布 |
-| 滤镜 | split、overlay 静态图与动态视频、hstack、vstack、xstack、drawbox、eq、boxblur、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、asetpts、asettb、asetnsamples、aformat、aresample 等 | 命令行支持两路视频一次汇合，单路视频输出。C 音频图限单输入单输出链，最多 8 声道。表达式与运行时命令有限，未支持 drawtext、字幕烧录或任意多路视频合成 |
+| 滤镜 | split、overlay 静态图与动态视频、hstack、vstack、xstack、drawbox、eq、boxblur、scale、crop、pad、transpose、select、fade、setpts、thumbnail、fps、volume、atrim、asetpts、asettb、asetnsamples、aformat、aresample、pan、afade、apad、adelay、aecho 等 | 命令行支持两路视频一次汇合，单路视频输出。C 音频图限单输入单输出链，最多 8 声道。表达式与运行时命令有限，未支持 drawtext、字幕烧录或任意多路视频合成 |
 | 容器 | MP4/MOV、MKV/WebM、TS、FLV、AVI、WAV、Ogg、MP3、FLAC、裸 ADTS、图片、SRT/WebVTT 文本、null | FLV 限 H.264/AAC。AVI 音频限 pcm_s16le。HLS 与静态 DASH 输出仍在试验，DASH 限 H.264 和 AAC |
 | 输入输出 | 本地文件、stdin、部分标准输出、HTTP(S) 下载、TS 点播列表、受限 UDP 输入和 UDP/TS、RTMP/FLV 输出 | 网络默认关闭。流输入有落盘上限，需要结束才能开始处理。未实现持续直播、RTSP、SRT 传输和通用 DASH 输入 |
 | 设备 | Linux 设备节点枚举、设备列表与已注册后端的控制回调 | 未内置摄像头采集和音频播放驱动，未支持多路未编码帧交织写入 |
@@ -150,6 +151,9 @@ python3 tests/tls_client.py --probe target/release/ffprobe
 python3 tests/media_behavior.py --baseline /path/to/original --bin-dir target/release --rust-anything
 python3 tests/gray_compare.py --reference /path/to/original --lib target/release
 python3 scripts/verify_checksums.py --reference /path/to/original/bin/ffmpeg
+python3 scripts/verify_audio_effects.py --reference /path/to/original/bin/ffmpeg
+python3 tests/pixel_compare.py --reference /path/to/original/bin/ffmpeg --extended --strict-exit
+python3 tests/annexb_compare.py --reference /path/to/original/bin/ffmpeg --samples target/fate/samples
 python3 tests/containers.py --reference /path/to/reference/ffmpeg --probe /path/to/reference/ffprobe
 ```
 

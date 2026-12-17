@@ -4,6 +4,8 @@ use crate::{limits, media::Result, options::Job};
 use rff_codec::{CodecParams, CodecRegistry, Decoder, Encoder};
 use rff_core::{CodecId, Error, Frame, Packet, PixelFormat, Rational};
 use rff_format::Stream;
+mod annexb;
+pub(crate) mod avc;
 mod dual;
 pub(crate) mod vp9;
 
@@ -34,7 +36,7 @@ pub struct Video {
     filters: Pipeline,
     dual: Option<Box<dual::Dual>>,
     pub pending: bool,
-    raw_vp9: Option<vp9::Raw>,
+    raw_planes: Option<vp9::Raw>,
     vp9_guard: Option<vp9::Guard>,
     trim: Option<vp9::Trim>,
     fps_pending: Option<rff_core::VideoFrame>,
@@ -69,10 +71,28 @@ fn validate_h264(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// 裸流软件解码器在送包时校验 SPS 和切片，其他解码器沿用外部校验。
+fn validated_externally(input: &Stream, job: &Job) -> Option<CodecId> {
+    if input.codec_string.as_deref() == Some("Annex B")
+        && (input.codec_id == CodecId::Hevc
+            || matches!(job.hwaccel.as_deref(), None | Some("none")))
+    {
+        None
+    } else {
+        Some(input.codec_id)
+    }
+}
+
 fn open_decoder(input: &Stream, job: &Job, registry: &CodecRegistry) -> Result<Box<dyn Decoder>> {
     check_size((input.width, input.height))?;
     let h264 = input.codec_id == CodecId::H264;
     let hevc = input.codec_id == CodecId::Hevc;
+    if h264
+        && input.codec_string.as_deref() == Some("Annex B")
+        && matches!(job.hwaccel.as_deref(), None | Some("none"))
+    {
+        return Ok(Box::new(avc::Avc::new(input)?));
+    }
     if hevc && !input.extradata.is_empty() {
         if input.extradata[0] == 1 {
             let cfg = rff_format::hvc::parse_hvcc(&input.extradata).ok_or("HEVC 配置无效")?;
@@ -109,6 +129,24 @@ fn open_decoder(input: &Stream, job: &Job, registry: &CodecRegistry) -> Result<B
         extradata: input.extradata.clone(),
         ..Default::default()
     })?;
+    if input.codec_string.as_deref() == Some("Annex B") {
+        let hevc_format = if hevc {
+            let fmt = input.pixel_format.ok_or("HEVC 缺少颜色格式")?;
+            if !matches!(fmt, PixelFormat::Yuv420p | PixelFormat::Yuv420p10)
+                && !matches!(job.hwaccel.as_deref(), None | Some("none"))
+            {
+                return Err("HEVC 范围扩展仅支持软件解码".into());
+            }
+            Some(fmt)
+        } else {
+            None
+        };
+        return Ok(Box::new(annexb::DisplayClock::new(
+            decoder,
+            hevc_format,
+            (input.width, input.height),
+        )));
+    }
     Ok(decoder)
 }
 
@@ -133,7 +171,7 @@ impl Video {
         job: &Job,
         raw: bool,
     ) -> Result<(Self, Stream)> {
-        let raw_vp9 = vp9::Raw::new(input, codec, job, raw)?;
+        let raw_planes = vp9::Raw::new(input, codec, job, raw)?;
         let mut registry = CodecRegistry::new();
         register(&mut registry);
         let decoder = open_decoder(input, job, &registry)?;
@@ -156,7 +194,12 @@ impl Video {
         encoder.configure(&job.vopts)?;
         encoder.set_color_range(input.color_range);
         let resize;
-        let spec = if let Some(flags) = &job.sws_flags {
+        let spec = if job.sws_flags.as_deref() == Some("bitexact")
+            && raw_planes.is_some()
+            && job.video_filter.is_empty()
+        {
+            "null"
+        } else if let Some(flags) = &job.sws_flags {
             if job.complex.is_some()
                 || !job.video_filter.starts_with("scale=")
                 || job.video_filter.contains([',', ';'])
@@ -208,7 +251,7 @@ impl Video {
             (None, filters, input.time_base, aspect)
         };
         let (w, h) = filters.size;
-        if raw_vp9.is_none() && (w | h) & 1 != 0 {
+        if raw_planes.is_none() && (w | h) & 1 != 0 {
             return Err("yuv420p 输出宽高必须为偶数".into());
         }
         let mut output = Stream::new(index, codec);
@@ -222,6 +265,8 @@ impl Video {
         };
         output.pixel_format = Some(if packed.is_some() {
             PixelFormat::Rgb24
+        } else if raw_planes.is_some() {
+            input.pixel_format.unwrap_or(PixelFormat::Yuv420p)
         } else {
             PixelFormat::Yuv420p
         });
@@ -250,11 +295,11 @@ impl Video {
         Ok((
             Self {
                 decoder,
-                h264: input.codec_id == CodecId::H264,
-                hevc: input.codec_id == CodecId::Hevc,
+                h264: validated_externally(input, job) == Some(CodecId::H264),
+                hevc: validated_externally(input, job) == Some(CodecId::Hevc),
                 dual,
                 pending: false,
-                raw_vp9,
+                raw_planes,
                 vp9_guard: (input.codec_id == CodecId::Vp9).then(vp9::Guard::default),
                 trim: job.video_trim,
                 fps_pending: None,
@@ -369,7 +414,7 @@ impl Video {
                     .checked_sub(self.start)
                     .ok_or("视频起始时间戳溢出")?,
             );
-            if let Some(raw) = &mut self.raw_vp9 {
+            if let Some(raw) = &mut self.raw_planes {
                 out.push(raw.packet(frame, self.index, self.tb, self.frame_duration)?);
                 self.frames += 1;
                 self.done = self.frames >= self.limit;

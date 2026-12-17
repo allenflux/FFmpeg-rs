@@ -11,6 +11,32 @@ import sys
 import tempfile
 
 
+# 清单包含所有已核查为只依赖公开接口的客户端，含尚未通过的程序。
+# 不把依赖内部 ff_* 实现的原生单测对象和库混入 Rust 验收。
+CLIENTS = {
+    "libavcodec/tests": ["avpacket", "codec_desc"],
+    "libavfilter/tests": ["amix"],
+    "libavformat/tests": ["codecstring", "seek"],
+    "libavutil/tests": """
+        adler32 aes aes_ctr ambient_viewing_environment avstring base64 blowfish buffer
+        camellia cast5 channel_layout color_utils cpu_init crc csp detection_bbox dovi_meta
+        downmix_info encryption_info eval fifo film_grain_params frame hash
+        hdr_dynamic_metadata hdr_dynamic_vivid_metadata iamf lfg mastering_display_metadata
+        mathematics md5 murmur3 opt pixdesc rc4 ripemd samplefmt sha sha512 side_data spherical
+        stereo3d tdrdi tea timecode timestamp twofish utf8 uuid video_enc_params video_hint
+        xtea
+    """.split(),
+    "libswresample/tests": ["rematrix", "swresample", "swresample_resample_realloc"],
+    "libswscale/tests": ["floatimg_cmp", "unscaled_threaded"],
+    "tools": ["enc_recon_frame_test", "scale_slice_test", "venc_data_dump"],
+}
+
+
+def client_pattern():
+    names = [f"{folder}/{name}" for folder, programs in CLIENTS.items() for name in programs]
+    return "|".join(f'"$PWD"/{name}' for name in names)
+
+
 def environment():
     env = dict(os.environ, LC_ALL="C", FFMPEG_RS_NETWORK="0")
     for k in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "IGNORE_TESTS",
@@ -64,14 +90,20 @@ case "$id" in
     fate-*)
         case "$1" in
             "$PWD"/ffmpeg|"$PWD"/ffprobe) echo cli >> "calls/$id" ;;
-            "$PWD"/tests/api/api-*-test)
+            "$PWD"/tests/api/api-*-test|@CLIENTS@)
                 if test "$FFRS_FATE_API" = yes; then
                     echo api >> "calls/$id"
                     obj="$1.o"
+                    # 三个工具共用上游的解码客户端，解码本身仍通过 Rust 公开 API。
+                    extra=
+                    case "$1" in
+                        "$PWD"/tools/scale_slice_test|"$PWD"/tools/venc_data_dump|"$PWD"/tools/enc_recon_frame_test)
+                            extra="$PWD/tools/decode_simple.o" ;;
+                    esac
                     shift
                     dir=$(mktemp -d "$PWD/candidate/client.XXXXXXXX")
                     test -f "$obj"
-                    timeout 60 cc "$obj" -L"$PWD/candidate" -Wl,-rpath,"$PWD/candidate" \
+                    timeout 60 cc "$obj" ${extra:+"$extra"} -L"$PWD/candidate" -Wl,-rpath,"$PWD/candidate" \
                         -lffmpeg_rs -pthread -lm -o "$dir/test" || exit 1
                     export LD_LIBRARY_PATH="$PWD/candidate" DYLD_LIBRARY_PATH="$PWD/candidate"
                     set -- "$dir/test" "$@"
@@ -84,7 +116,7 @@ case "$id" in
         ;;
 esac
 exec timeout 120 "$@"
-''')
+'''.replace("@CLIENTS@", client_pattern()))
     return work
 
 
@@ -117,7 +149,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, required=True, help="已编译的原版独立构建目录")
     parser.add_argument("--candidate", type=Path, help="含 Rust ffmpeg 和 ffprobe，省略时跑原版")
-    parser.add_argument("--api", action="store_true", help="用候选 Rust 库重链接 tests/api 的公开接口客户端")
+    parser.add_argument("--api", action="store_true", help="用候选 Rust 库重链接公开接口客户端和音频测试程序")
     parser.add_argument("--samples", type=Path, help="外部 FATE 样本目录")
     parser.add_argument("--jobs", type=int, default=3, choices=range(1, 17))
     parser.add_argument("--expect-count", type=int, help="校验目标数，避免错误配置缩小验收范围")

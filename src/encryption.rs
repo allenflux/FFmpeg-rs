@@ -297,7 +297,9 @@ unsafe extern "C" fn av_encryption_init_info_append_side_data(
         let mut count = 0u32;
         let mut pos = 4;
         if !(*out).is_null() {
-            if *size < 4 || *size > *cap as usize {
+            // add_side_data 只返回有效长度。第一次追加时调用方可把未知容量传为 0，
+            // 此时仍保留已有的长度和计数，由 av_fast_realloc 重新确定容量。
+            if !(4..=u32::MAX as usize).contains(&*size) || (*cap != 0 && *size > *cap as usize) {
                 return -22;
             }
             count = u32::from_be((*out).cast::<u32>().read_unaligned());
@@ -379,4 +381,81 @@ unsafe extern "C" fn av_encryption_init_info_add_side_data(
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_with_unknown_capacity_preserves_first_entry() {
+        crate::avutil::isolated(|| {
+            // SAFETY: 两节点及其数据均由本测试独占。首次追加只传入有效字节数，
+            // 将结果与一次性序列化两节点的字节逐个比较，最后释放两个独立缓冲区。
+            unsafe {
+                let first = av_encryption_init_info_alloc(1, 1, 4, 2);
+                let second = av_encryption_init_info_alloc(2, 2, 3, 1);
+                assert!(!first.is_null() && !second.is_null());
+                *(*first).system = 0x71;
+                *(*second).data = 0x82;
+                let mut size = 0;
+                let mut buf = av_encryption_init_info_add_side_data(first, &mut size);
+                assert!(!buf.is_null());
+                (*first).next = second;
+                let mut expected_size = 0;
+                let expected = av_encryption_init_info_add_side_data(first, &mut expected_size);
+                assert!(!expected.is_null());
+                let mut capacity = 0;
+                assert_eq!(
+                    av_encryption_init_info_append_side_data(
+                        &mut buf,
+                        &mut size,
+                        &mut capacity,
+                        second
+                    ),
+                    0
+                );
+                assert!(capacity as usize >= size);
+                assert_eq!(size, expected_size);
+                assert_eq!(
+                    std::slice::from_raw_parts(buf, size),
+                    std::slice::from_raw_parts(expected, expected_size)
+                );
+                av_encryption_init_info_free(first);
+                av_free(buf.cast());
+                av_free(expected.cast());
+            }
+        });
+    }
+
+    #[test]
+    fn failed_append_does_not_replace_existing_buffer() {
+        crate::avutil::isolated(|| {
+            // SAFETY: 缓冲区由原接口创建，分配失败后旧指针和有效内容仍归本测试所有。
+            unsafe {
+                let node = av_encryption_init_info_alloc(2, 0, 0, 0);
+                assert!(!node.is_null());
+                let mut size = 0;
+                let mut buf = av_encryption_init_info_add_side_data(node, &mut size);
+                assert!(!buf.is_null());
+                let original = (buf, size);
+                let mut capacity = 0;
+                crate::avutil::av_max_alloc(1);
+                assert_eq!(
+                    av_encryption_init_info_append_side_data(
+                        &mut buf,
+                        &mut size,
+                        &mut capacity,
+                        node
+                    ),
+                    -12
+                );
+                assert_eq!((buf, size), original);
+                assert_eq!(capacity, 0);
+                assert_eq!(buf.cast::<u32>().read_unaligned().to_be(), 1);
+                av_free(buf.cast());
+                av_encryption_init_info_free(node);
+            }
+        });
+    }
 }

@@ -17,7 +17,7 @@ pub(super) struct Component {
     pub plane: i32,
     pub step: i32,
     pub offset: i32,
-    shift: i32,
+    pub(super) shift: i32,
     pub(super) depth: i32,
 }
 
@@ -69,7 +69,7 @@ const fn entry(
     }
 }
 
-fn format_info(id: i32) -> Option<&'static Descriptor> {
+pub(super) fn format_info(id: i32) -> Option<&'static Descriptor> {
     FORMATS.get(id as usize)
 }
 
@@ -137,7 +137,7 @@ impl Descriptor {
         }
         Some(steps)
     }
-    fn sizes(&self, h: i32, lines: [isize; 4]) -> Option<[usize; 4]> {
+    pub(super) fn sizes(&self, h: i32, lines: [isize; 4]) -> Option<[usize; 4]> {
         if h <= 0 || self.flags & HW != 0 {
             return None;
         }
@@ -180,7 +180,7 @@ impl Descriptor {
         let unit = if self.flags & BITSTREAM != 0 { 1 } else { 8 };
         (steps.iter().sum::<i32>() * unit) >> shift
     }
-    fn name(&self) -> &CStr {
+    pub(super) fn name(&self) -> &CStr {
         // SAFETY: 名称来自上面的静态 C 字符串常量。
         unsafe { CStr::from_ptr(self.name) }
     }

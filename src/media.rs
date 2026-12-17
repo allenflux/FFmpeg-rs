@@ -1,5 +1,6 @@
 //! 转码、裁剪和流复制共享同一条读包、分发、排空、封装路径。
 pub(crate) mod adts;
+mod annexb;
 mod checksum;
 mod concat;
 mod frame_limit;
@@ -7,7 +8,8 @@ mod hls;
 pub(crate) mod inputs;
 mod movie;
 pub(crate) mod mux;
-mod raw;
+pub(crate) mod pixels;
+pub(crate) mod raw;
 mod sine;
 mod webm;
 use crate::{audio::Audio, limits, options::Job, video::Video};
@@ -124,6 +126,12 @@ fn input_probed(
     let mut head = [0; 16 * 1024];
     let n = file.read(&mut head)?;
     file.rewind()?;
+    if let Some(codec) = annexb::detect(job.input_fmt.as_deref(), &head[..n]) {
+        return annexb::open(file, codec, job.raw.fps);
+    }
+    if job.raw.fps.is_some() && job.input_fmt.as_deref() != Some("image2") {
+        return Err("输入帧率只适用于裸视频和图片序列".into());
+    }
     let fmt = job
         .input_fmt
         .as_deref()
@@ -311,6 +319,9 @@ impl Channel {
             return Err("轨道时间基无效".into());
         }
         let (mode, output) = if name == "copy" {
+            if stream.codec_string.as_deref() == Some("Annex B") {
+                return Err("裸 H.264/HEVC 缺少可供流复制的显示时间戳，请先解码".into());
+            }
             if (video && (!job.video_filter.is_empty() || job.fps.is_some()))
                 || (!video
                     && !subtitle
@@ -679,7 +690,14 @@ fn execute(mut job: Job) -> Result<()> {
         "wav" | "mp3" | "adts" | "s16le" | "f32le" | "flac" | "aiff" | "caf" | "ogg"
     ) || matches!(ext.as_str(), "m4a" | "mka");
     let mut periods = vec![];
-    let (mut demux, mut mp4) = if job.input_fmt.as_deref() == Some("lavfi") {
+    let (mut demux, mut mp4) = if pixels::accepts(&job, fmt) {
+        pixels::open(&mut job)?
+    } else if job.raw.pgmyuv
+        || (job.raw.layout.is_some() && job.raw.format.is_none())
+        || job.pixel_opts
+    {
+        return Err("暂不支持该输入输出组合的像素参数".into());
+    } else if job.input_fmt.as_deref() == Some("lavfi") {
         sine::open(&mut job)?
     } else {
         input_probed(&reg, &job, &mut periods)?
@@ -1006,7 +1024,10 @@ fn execute(mut job: Job) -> Result<()> {
         if let Some(edit) = &ch.edit {
             edit.apply(&ch.output, movie_scale, &mut *mux)?
         }
-        if ch.written == 0 {
+        let raw_empty = fmt == "rawvideo"
+            && job.input_fmt.as_deref() == Some("rawvideo")
+            && streams[ch.source].nb_frames == Some(0);
+        if ch.written == 0 && !raw_empty {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }
     }
@@ -1060,7 +1081,22 @@ fn progress(fd: u8, channels: &[Channel], elapsed: f64, status: &str) -> Result<
     Ok(())
 }
 
+/// FFmpeg 的进程状态需要保留参数错误和解码失败的区别。库内调用仍返回原有字符串。
+#[derive(Debug)]
+pub(crate) struct CliFailure(pub i32, pub &'static str);
+
+impl std::fmt::Display for CliFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+impl std::error::Error for CliFailure {}
+
 pub fn run(args: &[OsString]) -> std::result::Result<(), String> {
+    run_cli(args).map_err(|(_, text)| text)
+}
+
+pub fn run_cli(args: &[OsString]) -> std::result::Result<(), (i32, String)> {
     for arg in args.iter().take_while(|arg| *arg != "-i") {
         match arg.to_str() {
             Some(option) if listing(option) => return Ok(()),
@@ -1079,7 +1115,12 @@ pub fn run(args: &[OsString]) -> std::result::Result<(), String> {
     }
     Job::parse(args)
         .and_then(|jobs| jobs.into_iter().try_for_each(execute))
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            (
+                e.downcast_ref::<CliFailure>().map_or(1, |err| err.0),
+                e.to_string(),
+            )
+        })
 }
 
 // 与实际运行共用注册表。硬件条目只说明本构建包含加载器，驱动在创建会话时检查。
@@ -1176,8 +1217,11 @@ pub(crate) fn listing(option: &str) -> bool {
         }
         "-filters" => {
             println!("Filters:");
-            for name in crate::filtergraph::names() {
+            for (name, audio) in crate::filtergraph::names() {
                 let shape = match name {
+                    "abuffer" => "|->A",
+                    "abuffersink" => "A->|",
+                    _ if audio => "A->A",
                     "buffer" => "|->V",
                     "buffersink" => "V->|",
                     "split" => "V->N",
@@ -1189,9 +1233,6 @@ pub(crate) fn listing(option: &str) -> bool {
             }
             for name in ["thumbnail", "fps"] {
                 println!(" ... {name:17} V->V")
-            }
-            for name in ["anull", "atrim", "volume", "aresample"] {
-                println!(" ... {name:17} A->A")
             }
         }
         "-protocols" => {

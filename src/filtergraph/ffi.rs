@@ -117,8 +117,13 @@ macro_rules! filter {
     };
 }
 
-pub(crate) fn names() -> impl Iterator<Item = &'static str> {
-    FILTERS.iter().map(|f| f.kind)
+pub(crate) fn names() -> impl Iterator<Item = (&'static str, bool)> {
+    FILTERS.iter().map(|f| {
+        (
+            f.kind,
+            f.inputs == AUDIO.as_ptr() || f.outputs == AUDIO.as_ptr(),
+        )
+    })
 }
 static FILTERS: &[Filter] = &[
     Filter {
@@ -128,6 +133,85 @@ static FILTERS: &[Filter] = &[
     Filter {
         inputs: AUDIO.as_ptr(),
         ..filter!("abuffersink", "Retrieve audio frames.", 1, 0, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("afade", "Fade in/out input audio.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "asetrate",
+            "Change the sample rate without altering the data.",
+            1,
+            1,
+            8
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("aselect", "Select audio frames to pass in output.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("apad", "Pad audio with silence.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "pan",
+            "Remix channels with coefficients (panning).",
+            1,
+            1,
+            0
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "crystalizer",
+            "Simple audio noise sharpening filter.",
+            1,
+            1,
+            0
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!(
+            "extrastereo",
+            "Increase difference between stereo audio channels.",
+            1,
+            1,
+            0
+        )
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("dcshift", "Apply a DC shift to the audio.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("earwax", "Widen the stereo image.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("adelay", "Delay one or more audio channels.", 1, 1, 0)
+    },
+    Filter {
+        inputs: AUDIO.as_ptr(),
+        outputs: AUDIO.as_ptr(),
+        ..filter!("aecho", "Add echoing to the audio.", 1, 1, 0)
     },
     Filter {
         inputs: AUDIO.as_ptr(),
@@ -588,9 +672,9 @@ unsafe fn init(p: *mut Context, args: &str) -> Fallible<()> {
             }
         }
         "volume" => c.gain = frames::audio::gain(args)?,
-        "atrim" | "asetpts" | "asetnsamples" | "asettb" | "aresample" | "aformat" => {
-            frames::audio::validate(kind, args)?
-        }
+        "afade" | "asetrate" | "aselect" | "apad" | "pan" | "crystalizer" | "extrastereo"
+        | "dcshift" | "earwax" | "adelay" | "aecho" | "atrim" | "asetpts" | "asetnsamples"
+        | "asettb" | "aresample" | "aformat" => frames::audio::validate(kind, args)?,
         "buffer" => {
             c.params.parse(args)?;
             c.params.validate()?;

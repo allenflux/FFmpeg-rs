@@ -30,6 +30,7 @@ impl Kind {
 }
 
 struct Track {
+    audio_layout: Option<String>,
     tb: Rational,
     raw: bool,
     origin: Option<i64>,
@@ -102,6 +103,11 @@ impl Output {
         let tracks = channels
             .iter()
             .map(|ch| Track {
+                audio_layout: if let Mode::Audio(a) = &ch.mode {
+                    a.layout_name()
+                } else {
+                    None
+                },
                 tb: period(
                     ch,
                     &inputs[ch.source],
@@ -244,7 +250,10 @@ impl Muxer for Output {
                     w,
                     "#sample_rate {i}: {}\n#channel_layout_name {i}: {}",
                     s.sample_rate,
-                    layout(s.channels)
+                    track
+                        .audio_layout
+                        .clone()
+                        .unwrap_or_else(|| layout(s.channels))
                 )?;
             } else {
                 let (a, b) = s.pixel_aspect.unwrap_or((0, 1));

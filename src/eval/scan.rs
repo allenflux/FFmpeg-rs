@@ -57,7 +57,7 @@ fn hex(input: &[u8], single: bool) -> Option<(f64, usize)> {
     let mut any = false;
     let mut sticky = false;
     let mut signif = 0u128;
-    let mut shift = 0i32;
+    let mut shift = 0i64;
     while let Some(&c) = input.get(i) {
         if c == b'.' && !point {
             point = true;
@@ -89,9 +89,9 @@ fn hex(input: &[u8], single: bool) -> Option<(f64, usize)> {
             i += 1
         }
         let start = i;
-        let mut e = 0;
+        let mut e = 0i64;
         while let Some(&c) = input.get(i).filter(|b| b.is_ascii_digit()) {
-            e = (e * 10 + i32::from(c - b'0')).min(1 << 20);
+            e = (e * 10 + i64::from(c - b'0')).min(1 << 20);
             i += 1;
         }
         if start == i {
@@ -100,7 +100,8 @@ fn hex(input: &[u8], single: bool) -> Option<(f64, usize)> {
         shift += if negative { -e } else { e }
     }
     let (frac, bias) = if single { (23, 127) } else { (52, 1023) };
-    let mut exponent = 127 - signif.leading_zeros() as i32 + shift;
+    let mut exponent = 127 - signif.leading_zeros() as i64 + shift;
+    let mut inexact = sticky;
     let value = if signif == 0 || exponent < -bias - frac {
         0.
     } else if exponent > bias {
@@ -114,6 +115,7 @@ fn hex(input: &[u8], single: bool) -> Option<(f64, usize)> {
             0
         } else {
             let half = 1u128 << (discard - 1);
+            inexact |= signif & (half | (half - 1)) != 0;
             let high = signif.checked_shr(discard as u32).unwrap_or(0);
             let increment =
                 signif & half != 0 && ((signif & (half - 1)) != 0 || sticky || high & 1 != 0);
@@ -126,8 +128,41 @@ fn hex(input: &[u8], single: bool) -> Option<(f64, usize)> {
             f64::from_bits(bits)
         }
     };
+    if signif != 0
+        && (value == 0. || value.is_infinite() || (value < normal_min(single) && inexact))
+    {
+        range_error();
+    }
     Some((if neg { -value } else { value }, i))
 }
+fn normal_min(single: bool) -> f64 {
+    if single {
+        f64::from(f32::MIN_POSITIVE)
+    } else {
+        f64::MIN_POSITIVE
+    }
+}
+
+fn range_error() {
+    // 只改当前线程的 errno。精确的次正规数不触发 ERANGE。
+    #[cfg(unix)]
+    errno::set_errno(errno::Errno(rustix::io::Errno::RANGE.raw_os_error()));
+}
+
+// 仅在遇到次正规数时比较十进制有效数位。二进制浮点最小单位是
+// 2^-1074，展开到 1074 位小数就可精确表示，分配量与输入长度无关。
+fn exact_decimal(input: &str, value: f64) -> bool {
+    fn digits(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.trim_end_matches(['0', '.'])
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .skip_while(|&c| c == b'0')
+    }
+    let mantissa = input.split(['e', 'E']).next().unwrap_or_default();
+    let exact = format!("{value:.1074}");
+    digits(mantissa).eq(digits(&exact))
+}
+
 fn floating(input: &[u8], single: bool) -> Option<(f64, usize)> {
     if let Some(n) = hex(input, single) {
         return Some(n);
@@ -138,11 +173,22 @@ fn floating(input: &[u8], single: bool) -> Option<(f64, usize)> {
     if matches!(input.get(n), Some(b'e' | b'E')) {
         return None;
     }
-    if single {
-        Some((s[..n].parse::<f32>().ok()? as f64, n))
+    let value = if single {
+        f64::from(s[..n].parse::<f32>().ok()?)
     } else {
-        Some((v, n))
+        v
+    };
+    let literal = &s[..n];
+    if (value.is_infinite()
+        && !literal
+            .as_bytes()
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&b'i')))
+        || (value.abs() < normal_min(single) && !exact_decimal(literal, value))
+    {
+        range_error();
     }
+    Some((value, n))
 }
 fn scanset(fmt: &[u8], i: &mut usize) -> Option<[bool; 256]> {
     let inverse = fmt.get(*i) == Some(&b'^');
@@ -398,5 +444,34 @@ unsafe extern "C" fn av_sscanf(input: *const c_char, format: *const c_char, mut 
             return -1;
         }
         scan(data, format, &mut args)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn scan_preserves_errno_for_exact_subnormals() {
+        let previous = errno::errno();
+        for (value, single, range) in [
+            ("0x1p-1074", false, false),
+            ("-0x1p-1075", false, true),
+            ("0x1.8p-1074", false, true),
+            ("0x1.ffffffp127", true, true),
+            ("0x1p-149", true, false),
+            ("0x1p-150", true, true),
+            ("-0.000e-325", false, false),
+            ("1e-9999", false, true),
+            ("1e500", false, true),
+            ("infinity", false, false),
+            ("1.2e-41", true, true),
+            ("2.2250738585072013e-308", false, false),
+        ] {
+            errno::set_errno(errno::Errno(7));
+            let (_, n) = floating(value.as_bytes(), single).unwrap();
+            assert_eq!(n, value.len());
+            assert_eq!(errno::errno().0, if range { 34 } else { 7 }, "{value}");
+        }
+        errno::set_errno(previous);
     }
 }

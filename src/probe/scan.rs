@@ -60,10 +60,13 @@ impl Interval {
     }
 }
 
+mod audio_timing;
+pub(super) use audio_timing::{itunes_padding, mp3_preroll};
 mod details;
 mod flv;
 mod frame;
 mod input;
+mod raw;
 mod transport;
 mod vui;
 use frame::{Info, Reader};
@@ -174,9 +177,15 @@ impl<'a, W: Write> Events<'a, W> {
 
 fn side(row: &mut Row, fields: &Fields, opts: &Options, mut value: Value) {
     if let Some(object) = value.as_object_mut() {
+        let typ = object.get("side_data_type").cloned();
         object.retain(|k, _| fields.contains(k));
         if object.is_empty() && !matches!(opts.output.style, Style::Json) {
             return;
+        }
+        if matches!(opts.output.style, Style::Compact)
+            && let Some(typ) = typ
+        {
+            object.insert("__type".into(), typ);
         }
     }
     if let Some((_, Value::Array(list))) =
@@ -231,7 +240,21 @@ fn scan(
         start =
             Some(last.ok_or_else(|| invalid("首个区间不支持相对起始位置"))? + start.unwrap_or(0.));
     }
+    if opts.preroll {
+        // 先向上舍入到微秒，再从目标时间减去所选音轨需要的最大预卷量。
+        let micros = selected
+            .iter()
+            .map(|&i| {
+                let rate = source.streams[i].sample_rate.max(1);
+                (source.preroll[i] * 1_000_000).div_ceil(u64::from(rate))
+            })
+            .max()
+            .unwrap_or_default();
+        start = start.map(|t| (t - micros as f64 / 1_000_000.).max(0.));
+    }
     let mut skip = source.locate(start)?;
+    let mut first_packet = vec![true; source.streams.len()];
+    let mut discard = vec![0; source.streams.len()];
     let mut end = if interval.duration {
         None
     } else {
@@ -249,7 +272,12 @@ fn scan(
             .or(info.dts)
             .map(|v| v as f64 * s.time_base.as_f64())
         {
-            if skip.is_some_and(|start| t < start) {
+            let before = if opts.preroll && s.media_type == MediaType::Audio && info.duration > 0 {
+                skip.is_some_and(|start| t + info.duration as f64 * s.time_base.as_f64() <= start)
+            } else {
+                skip.is_some_and(|start| t < start)
+            };
+            if before {
                 continue;
             }
             skip = None;
@@ -261,6 +289,16 @@ fn scan(
             }
             *last = Some(t);
         }
+        if first_packet[i] {
+            first_packet[i] = false;
+            let at_start = info.pts.is_some_and(|t| t <= 0);
+            if opts.preroll && start.is_some_and(|t| t > 0.) && !at_start {
+                info.skip = source.preroll[i];
+            } else if (at_start || start.is_none_or(|t| t <= 0.)) && info.skip == 0 {
+                info.skip = source.padding[i];
+            }
+            discard[i] = info.skip;
+        }
         remaining -= 1;
         events.serial = events.serial.saturating_add(1);
         info.serial = events.serial;
@@ -271,6 +309,12 @@ fn scan(
             events.emit(info.serial, "packet", info.packet(s, opts))?;
         }
         if let Some(dec) = &mut readers[i] {
+            if discard[i] > 0 && s.media_type == MediaType::Audio {
+                let n = (info.duration as f64 * s.time_base.as_f64() * f64::from(s.sample_rate))
+                    .round() as u64;
+                info.skip = discard[i].min(n);
+                discard[i] = discard[i].saturating_sub(n);
+            }
             dec.submit(s, Some((&packet, info)), events, &mut counts[i])?;
         }
     }
@@ -294,7 +338,14 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     let packets =
         opts.packet.enabled() || opts.frame.enabled() || opts.count_frames || opts.count_packets;
     let details = opts.chapter.enabled() || opts.program.enabled() || opts.program_stream.enabled();
-    let original = inspect(opts, file.try_clone()?);
+    let original = if opts.raw_format() {
+        Err(invalid("裸输入没有容器头"))
+    } else {
+        inspect(opts, file.try_clone()?)
+    };
+    let wants_audio = opts.stream.entries.contains("initial_padding")
+        || opts.stream.entries.contains("seek_preroll")
+        || opts.stream.entries.contains("sample_rate");
     let wants_colors = opts.stream.side.enabled()
         || [
             "color_range",
@@ -306,7 +357,13 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         ]
         .iter()
         .any(|key| opts.stream.entries.contains(key));
-    if !packets && !details && !wants_colors && original.is_ok() {
+    if opts.forced.is_none()
+        && !wants_audio
+        && !packets
+        && !details
+        && !wants_colors
+        && original.is_ok()
+    {
         original?.write(opts, out)?;
         return Ok(0);
     }
@@ -318,6 +375,7 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     }
     let mut source = match Source::open(opts, file) {
         Ok(s) => s,
+        Err(e) if opts.forced.is_some() => return Err(e),
         Err(e) if packets || details || original.is_err() => {
             return Err(original.err().unwrap_or(e));
         }
@@ -326,7 +384,11 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
             return Ok(0);
         }
     };
-    let mut report = original.unwrap_or_else(|_| details::fallback(&source, opts));
+    let mut report = if opts.raw_format() {
+        raw::report(&source, opts)
+    } else {
+        original.unwrap_or_else(|_| details::fallback(&source, opts))
+    };
     let mut counts = vec![Counts::default(); source.streams.len()];
     details::metadata(&source, opts, &mut report)?;
     let mut events = Events::new(opts, out)?;

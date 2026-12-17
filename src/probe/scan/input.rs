@@ -7,6 +7,10 @@ use std::io::{BufReader, SeekFrom};
 
 pub(super) struct Source {
     pub size: u64,
+    pub preroll: Vec<u64>,
+    pub padding: Vec<u64>,
+    opus_pts: Option<i64>,
+    opus_pages: Vec<(i64, u64)>,
     pub flv: Option<flv::Metadata>,
     pub programs: Vec<transport::Program>,
     pub pids: Vec<u16>,
@@ -21,11 +25,54 @@ pub(super) struct Source {
     // Matroska 索引记录的是 PTS，含 B 帧的素材需按容器块位置交错读取。
     blocks: BTreeSet<(u64, usize)>,
     video_order: Vec<Vec<i64>>,
+    laces: Vec<Option<Lace>>,
     y4m_pos: Option<u64>,
     position: Vec<u64>,
     wav: Option<Wave>,
     mp3_offset: Option<u64>,
 }
+// Matroska 中同一块多帧必须分摊整个块舍入后的时间长度，不能逐帧截断。
+struct Lace {
+    first: u64,
+    count: u64,
+    start: i64,
+    duration: i64,
+}
+impl Lace {
+    fn read(index: &dyn rff_format::SampleIndex, i: usize, n: u64, s: &Stream) -> Option<Self> {
+        let first = index.sample_info(i, n)?;
+        let mut end = first.offset.checked_add(u64::from(first.size))?;
+        let mut count = 1u64;
+        while count < 256 {
+            let Some(next) = index.sample_info(i, n.checked_add(count)?) else {
+                break;
+            };
+            if end != next.offset {
+                break;
+            }
+            end = end.checked_add(u64::from(next.size))?;
+            count += 1;
+        }
+        let duration =
+            (count as f64 * 1024. / f64::from(s.sample_rate) / s.time_base.as_f64()).round() as i64;
+        (count > 1).then_some(Self {
+            first: n,
+            count,
+            start: first.pts,
+            duration,
+        })
+    }
+    fn apply(&self, n: u64, packet: &mut Packet) {
+        let tick =
+            |k: u64| (i128::from(self.duration) * i128::from(k) / i128::from(self.count)) as i64;
+        let index = n - self.first;
+        let t = tick(index);
+        packet.pts = Some(self.start.saturating_add(t));
+        packet.dts = packet.pts;
+        packet.duration = tick(index + 1) - t;
+    }
+}
+
 struct Wave {
     pos: u64,
     stride: usize,
@@ -120,21 +167,31 @@ impl Source {
         let mut head = [0; 8192];
         let n = file.read(&mut head)?;
         let reg = crate::media::formats();
-        let fmt = reg
-            .probe(&head[..n])
+        let adts_offset = audio_timing::id3_len(&head[..n]).unwrap_or(0);
+        let detected_adts = head[..n]
+            .get(adts_offset..)
+            .is_some_and(|d| rff_codec_aac::rusty_aac::parse_adts(d).is_ok());
+        let fmt = opts
+            .forced
+            .or(detected_adts.then_some("aac"))
             .or_else(|| {
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .and_then(|e| reg.by_extension(&e.to_ascii_lowercase()))
+                reg.probe(&head[..n])
+                    .or_else(|| {
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(|e| reg.by_extension(&e.to_ascii_lowercase()))
+                    })
+                    .map(|f| f.name)
             })
-            .ok_or_else(|| invalid("无法识别逐包探测的容器"))?
-            .name;
+            .ok_or_else(|| invalid("无法识别逐包探测的容器"))?;
         if matches!(fmt, "mp4" | "mov") {
             crate::avformat::check_mp4_budget(&mut file)?;
-        } else if !matches!(
-            fmt,
-            "matroska" | "webm" | "mp3" | "wav" | "yuv4mpegpipe" | "flv"
-        ) && metadata.len() > (crate::limits::memory_bytes() / 8) as u64
+        } else if !opts.raw_format()
+            && !matches!(
+                fmt,
+                "matroska" | "webm" | "mp3" | "wav" | "yuv4mpegpipe" | "flv" | "aac"
+            )
+            && metadata.len() > (crate::limits::memory_bytes() / 8) as u64
         {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -172,15 +229,52 @@ impl Source {
         } else {
             None
         };
-        let mp3_offset = if fmt == "mp3" {
+        let opus_pages = if fmt == "ogg"
+            && head[..n].get(28..36) == Some(b"OpusHead")
+            && (opts.packet.enabled() || opts.frame.enabled() || !opts.intervals.is_empty())
+        {
+            audio_timing::ogg_pages(&mut file, metadata.len())?
+        } else {
+            Vec::new()
+        };
+        let mut mp3_offset = if opts.raw_format() {
+            Some(0)
+        } else if fmt == "aac" {
+            Some(adts_offset as u64)
+        } else if fmt == "mp3" {
             mp3_start(&head[..n])
         } else {
             None
         };
         file.rewind()?;
-        let mut demux = reg
-            .open_demuxer_seekable(fmt, Box::new(BufReader::new(file)))
-            .map_err(invalid)?;
+        let mut adts_sbr = false;
+        let mut demux: Box<dyn Demuxer> = if opts.raw_format() {
+            let mut job = crate::options::Job::default();
+            job.raw = opts.raw;
+            crate::media::raw::open(file, &job, fmt).map_err(invalid)?.0
+        } else if fmt == "mpegts"
+            && pids.len() == 1
+            && let Some((pid, channels)) = programs.iter().find_map(|p| p.opus)
+        {
+            Box::new(transport::OpusTs::new(file, pid, channels))
+        } else if fmt == "caf"
+            && n >= 52
+            && head.starts_with(b"caff")
+            && head.get(8..12) == Some(b"desc")
+            && matches!(&head[28..32], b"aac " | b"opus")
+            && head[36..40] == [0; 4]
+        {
+            let (reader, offset) = audio_timing::CafReader::open(file, &head[..n], metadata.len())?;
+            mp3_offset = Some(offset);
+            Box::new(reader)
+        } else if fmt == "aac" {
+            let (reader, sbr) = audio_timing::AdtsReader::open(file, adts_offset as u64)?;
+            adts_sbr = sbr;
+            Box::new(reader)
+        } else {
+            reg.open_demuxer_seekable(fmt, Box::new(BufReader::new(file)))
+                .map_err(invalid)?
+        };
         let mut streams = demux.read_header().map_err(invalid)?;
         let mut y4m_pos = None;
         if fmt == "yuv4mpegpipe"
@@ -245,9 +339,48 @@ impl Source {
                 pending: None,
             }
         });
+        let mut padding = Vec::with_capacity(streams.len());
+        let mut preroll = Vec::with_capacity(streams.len());
+        for s in &mut streams {
+            let mut delay = audio_timing::padding(s);
+            if fmt == "mp3" && delay == 0 && trim.is_none() {
+                delay = u64::from(audio_timing::mp3_padding(&head[..n]).unwrap_or(0));
+            }
+            padding.push(delay);
+            let mut sbr = adts_sbr;
+            if s.codec_id == CodecId::Aac
+                && (opts.preroll
+                    || opts.stream.entries.contains("sample_rate")
+                    || opts.stream.entries.contains("seek_preroll"))
+                && s.sample_rate <= 24000
+                && selected.contains(&s.index)
+                && let Some(index) = demux.sample_index()
+            {
+                let track = s.index;
+                let frames = (0..3).map_while(|j| {
+                    let item = index.sample_info(track, j)?;
+                    if item.size as usize > 65536 {
+                        return None;
+                    }
+                    index.read_sample(track, j).ok().map(|p| p.data)
+                });
+                sbr = audio_timing::detect_sbr(s, frames);
+            }
+            preroll.push(audio_timing::preroll(s, fmt, sbr));
+        }
+        let opus_pts = if fmt == "ogg" && streams.len() == 1 && streams[0].codec_id == CodecId::Opus
+        {
+            Some(-(padding[0] as i64))
+        } else {
+            None
+        };
         let position = vec![0; streams.len()];
         Ok(Self {
             size: metadata.len(),
+            padding,
+            preroll,
+            opus_pts,
+            opus_pages,
             flv,
             programs,
             pids,
@@ -260,6 +393,7 @@ impl Source {
             demux,
             cursor: None,
             blocks: BTreeSet::new(),
+            laces: (0..video_order.len()).map(|_| None).collect(),
             video_order,
             y4m_pos,
             position,
@@ -274,6 +408,28 @@ impl Source {
         }
         let has_chapters = !self.demux.chapters().is_empty();
         let Some(index) = self.demux.sample_index() else {
+            if let Some(t) = start
+                && self.opus_pts.is_some()
+                && !self.opus_pages.is_empty()
+            {
+                let target = (t * 48000.).round() as i64 + self.padding[0] as i64;
+                let page = self.opus_pages.partition_point(|&(end, _)| end <= target);
+                if page == 0 {
+                    return Ok(None);
+                }
+                if page < self.opus_pages.len() {
+                    return Ok(Some(
+                        (self.opus_pages[page - 1].0 - self.padding[0] as i64) as f64 / 48000.,
+                    ));
+                }
+            }
+            if self.fmt == "caf"
+                && let Some(duration) = self.streams[0].duration
+                && duration > 0
+            {
+                return Ok(start
+                    .map(|t| t.min((duration - 1) as f64 * self.streams[0].time_base.as_f64())));
+            }
             return Ok(start);
         };
         let mut anchor = start;
@@ -293,6 +449,7 @@ impl Source {
         }
         let mut tracks = Vec::new();
         self.blocks.clear();
+        self.laces.fill_with(|| None);
         for order in &mut self.video_order {
             order.clear();
         }
@@ -311,7 +468,21 @@ impl Source {
                 continue;
             }
             if matches!(self.fmt, "matroska" | "webm") {
-                if let Some(sample) = index.sample_info(i, self.position[i]) {
+                if let Some(mut sample) = index.sample_info(i, self.position[i]) {
+                    // 同一个 Matroska 块内的多帧载荷连续，seek 只能落到块起点。
+                    for _ in 0..255 {
+                        let Some(prev) = self.position[i]
+                            .checked_sub(1)
+                            .and_then(|n| index.sample_info(i, n))
+                        else {
+                            break;
+                        };
+                        if prev.offset.checked_add(u64::from(prev.size)) != Some(sample.offset) {
+                            break;
+                        }
+                        self.position[i] -= 1;
+                        sample = prev;
+                    }
                     self.blocks.insert((sample.offset, i));
                 }
             } else {
@@ -348,6 +519,18 @@ impl Source {
                 }
                 let mut packet = index.read_sample(i, n).map_err(invalid)?;
                 self.position[i] = n.saturating_add(1);
+                if self.streams[i].codec_id == CodecId::Aac && self.streams[i].sample_rate > 0 {
+                    let lace = &mut self.laces[i];
+                    if lace
+                        .as_ref()
+                        .is_none_or(|l| n < l.first || n - l.first >= l.count)
+                    {
+                        *lace = Lace::read(index, i, n, &self.streams[i]);
+                    }
+                    if let Some(l) = lace {
+                        l.apply(n, &mut packet);
+                    }
+                }
                 if let Some(next) = index.sample_info(i, self.position[i]) {
                     self.blocks.insert((next.offset, i));
                 }
@@ -452,7 +635,26 @@ impl Source {
                 offset = self.y4m_pos;
                 self.y4m_pos = offset.and_then(|p| p.checked_add(size as u64 + 6));
             }
-            if matches!(self.fmt, "matroska" | "webm")
+            if stream.codec_id == CodecId::Opus
+                && let Some(samples) = audio_timing::opus_samples(&packet.data)
+            {
+                let ticks = (samples as f64 / 48000. / stream.time_base.as_f64()).round() as i64;
+                if packet.duration == 0 {
+                    packet.duration = ticks;
+                }
+                if let Some(pts) = &mut self.opus_pts {
+                    packet.pts = Some(*pts);
+                    packet.dts = packet.pts;
+                    let granule = pts.saturating_add(self.padding[i] as i64);
+                    let page = self.opus_pages.partition_point(|&(end, _)| end <= granule);
+                    offset = self.opus_pages.get(page).map(|&(_, pos)| pos);
+                    if page + 1 == self.opus_pages.len() {
+                        packet.duration = packet.duration.min(self.opus_pages[page].0 - granule);
+                    }
+                    *pts = pts.saturating_add(ticks);
+                }
+            }
+            if matches!(self.fmt, "matroska" | "webm" | "flv")
                 && stream.codec_id == CodecId::Aac
                 && stream.sample_rate > 0
                 && packet.duration == 0
@@ -490,6 +692,10 @@ impl Source {
             }
             packet.time_base = stream.time_base;
             let mut info = Info::new(&packet, stream, offset, size);
+            if self.fmt == "caf" {
+                info.discard = false;
+                info.skip = 0;
+            }
             info.stream_id = self.ts.as_ref().and_then(|ts| ts.ids.get(&i).copied());
             if matches!(self.fmt, "mp4" | "mov")
                 && stream.codec_id == CodecId::Aac

@@ -18,6 +18,20 @@ def cases():
                                  "crop=80:48:2:4,hflip", "-frames:v", "5", "-f", mode, "-"]
     for name in ("sha512", "md5", "crc32", "adler32"):
         yield f"hash-{name}", ["-i", "av.mp4", "-an", "-f", "hash", "-hash", name, "-"]
+    # 每个输入都由两份程序独立生成，逐帧比较尺寸、时间基、包长度和 CRC。
+    for source, initial, middle, output in (
+            ("yuv", "yuv444p10", "yuv420p10be", "yuv444p10le"),
+            ("yuv", "yuv444p12", "p012le", "yuv444p12le"),
+            ("yuv", "yuv444p", "nv12", "yuv444p"),
+            ("yuv", "yuv444p16", "gray16be", "yuv444p16le"),
+            ("rgb", "gbrp", "yuv420p", "gbrp"),
+            ("rgb", "gbrp10", "yuv422p12le", "gbrp10le"),
+            ("rgb", "rgb24", "yuv444p", "rgb24"),
+            ("rgb", "gbrp12", "yuv440p", "gbrp12le")):
+        signal = (f"{source}testsrc=s=37x25,format={initial},"
+                  f"scale=flags=+accurate_rnd+bitexact:sws_dither=none,format={middle}")
+        yield f"pixel-{initial}-{middle}", ["-bitexact", "-lavfi", signal, "-frames:v", "2",
+                                             "-pix_fmt", output, "-f", "framecrc", "-"]
     yield "streamhash-legacy", ["-i", "av.mp4", "-f", "streamhash", "-format_version", "1", "-"]
 
 

@@ -176,6 +176,10 @@ impl Output {
 #[derive(Default)]
 struct Options {
     input: OsString,
+    print_filename: Option<OsString>,
+    forced: Option<&'static str>,
+    raw: crate::options::RawInput,
+    preroll: bool,
     format: Section,
     stream: Section,
     packet: Section,
@@ -193,6 +197,20 @@ struct Options {
 }
 
 impl Options {
+    fn filename(&self) -> String {
+        match &self.print_filename {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None if self.input == "-" => "pipe:".into(),
+            None => self.input.to_string_lossy().into_owned(),
+        }
+    }
+    fn raw_format(&self) -> bool {
+        matches!(
+            self.forced,
+            Some("rawvideo" | "s16le" | "s24le" | "s32le" | "f32le" | "f64le" | "u8")
+        )
+    }
+
     fn entries(&mut self, entries: &str) -> Result<(), String> {
         for section in entries.split(':') {
             let (name, fields) = section
@@ -215,9 +233,9 @@ impl Options {
                 "program_tags" => self.program.tags.add(fields),
                 "packet_tags" => self.packet.tags.add(fields),
                 "frame_tags" => self.frame.tags.add(fields),
-                "stream_side_data" => self.stream.side.add(fields),
-                "packet_side_data" => self.packet.side.add(fields),
-                "frame_side_data" => self.frame.side.add(fields),
+                "stream_side_data" | "stream_side_data_list" => self.stream.side.add(fields),
+                "packet_side_data" | "packet_side_data_list" => self.packet.side.add(fields),
+                "frame_side_data" | "frame_side_data_list" => self.frame.side.add(fields),
                 "stream" => self.stream.entries.add(fields),
                 "format" => self.format.entries.add(fields),
                 "stream_tags" => self.stream.tags.add(fields),
@@ -255,6 +273,89 @@ impl Options {
             }
             match name.as_ref() {
                 "-hide_banner" => {}
+                "-print_filename" => opts.print_filename = Some(next()?.clone()),
+                "-f" => {
+                    let fmt = next()?.to_string_lossy();
+                    opts.forced = Some(match fmt.as_ref() {
+                        "mov" | "mp4" | "m4a" | "3gp" | "3g2" | "mj2" => "mp4",
+                        "webm" => "matroska",
+                        _ => [
+                            "rawvideo",
+                            "s16le",
+                            "s24le",
+                            "s32le",
+                            "f32le",
+                            "f64le",
+                            "u8",
+                            "aac",
+                            "matroska",
+                            "mp3",
+                            "wav",
+                            "flac",
+                            "ogg",
+                            "avi",
+                            "flv",
+                            "mpegts",
+                            "caf",
+                            "yuv4mpegpipe",
+                        ]
+                        .into_iter()
+                        .find(|&known| known == fmt)
+                        .ok_or_else(|| format!("不支持的输入格式 {fmt}"))?,
+                    });
+                }
+                "-sample_rate" | "-ar" => {
+                    opts.raw.rate = Some(
+                        next()?
+                            .to_string_lossy()
+                            .parse()
+                            .map_err(|_| "无效的采样率")?,
+                    )
+                }
+                "-channels" | "-ac" => {
+                    opts.raw.channels = Some(
+                        next()?
+                            .to_string_lossy()
+                            .parse()
+                            .map_err(|_| "无效的声道数")?,
+                    )
+                }
+                "-ch_layout" | "-channel_layout" => {
+                    opts.raw.channels = Some(match next()?.to_string_lossy().as_ref() {
+                        "mono" => 1,
+                        "stereo" => 2,
+                        "5.1" => 6,
+                        "7.1" => 8,
+                        _ => return Err("不支持的声道布局".into()),
+                    })
+                }
+                "-video_size" | "-s" => {
+                    let (w, h) = crate::avformat::video_size(&next()?.to_string_lossy())
+                        .ok_or("无效的视频尺寸")?;
+                    opts.raw.size = Some((w as u32, h as u32));
+                }
+                "-pixel_format" | "-pix_fmt" => {
+                    opts.raw.format = Some(
+                        rff_core::PixelFormat::from_name(&next()?.to_string_lossy())
+                            .ok_or("无效的像素格式")?,
+                    )
+                }
+                "-framerate" | "-r" => {
+                    let fps = crate::eval::video_rate(&next()?.to_string_lossy())
+                        .map_err(|_| "无效的帧率")?;
+                    if fps.num <= 0 || fps.den <= 0 {
+                        return Err("帧率必须大于零".into());
+                    }
+                    let d = crate::av_gcd(i64::from(fps.num), i64::from(fps.den)) as i32;
+                    opts.raw.fps = Some((fps.num / d, fps.den / d));
+                }
+                "-seek_flags" => {
+                    opts.preroll = match next()?.to_string_lossy().as_ref() {
+                        "preroll" | "+preroll" | "16" | "0x10" => true,
+                        "-preroll" | "0" => false,
+                        _ => return Err("无效的 seek_flags".into()),
+                    }
+                }
                 // 本实现没有原版构建字符串和按线程改变的探测结果，线程数仍受预算限制。
                 "-bitexact" => {}
                 "-threads" => {
@@ -289,6 +390,16 @@ impl Options {
         }
         if opts.input.is_empty() {
             return Err("未指定输入文件".into());
+        }
+        if (opts.raw.rate.is_some() || opts.raw.channels.is_some())
+            && (!opts.raw_format() || opts.forced == Some("rawvideo"))
+        {
+            return Err("采样率和声道配置需要显式指定裸 PCM 输入格式".into());
+        }
+        if (opts.raw.size.is_some() || opts.raw.format.is_some() || opts.raw.fps.is_some())
+            && opts.forced != Some("rawvideo")
+        {
+            return Err("像素格式、尺寸和帧率需要显式指定裸视频输入格式".into());
         }
         // -show_entries 对指定段的字段选择优先于 -show_*，且与两者的前后顺序无关。
         for (flag, section) in [
@@ -359,7 +470,7 @@ impl Row {
                 write!(out, "{}", fmt.separator)?;
             }
             first = false;
-            if !fmt.no_keys {
+            if !fmt.no_keys && !key.is_empty() {
                 write!(out, "{prefix}{key}=")?;
             }
             let text = match value {
@@ -384,7 +495,46 @@ impl Row {
             }
         };
         for (key, value) in &self.0 {
-            if let Value::Object(nested) = value {
+            if *key == "side_data_list"
+                && let Value::Array(list) = value
+            {
+                for data in list {
+                    let Some(o) = data.as_object() else { continue };
+                    if plain && !fmt.no_wrappers {
+                        emit("", "", &json!("[SIDE_DATA]"))?;
+                    }
+                    let prefix = if let Some(typ) = o.get("__type").and_then(Value::as_str) {
+                        format!("side_datum/{}:", typ.to_ascii_lowercase().replace(' ', "_"))
+                    } else {
+                        String::new()
+                    };
+                    let order = [
+                        "side_data_type",
+                        "skip_samples",
+                        "discard_padding",
+                        "skip_reason",
+                        "discard_reason",
+                        "id",
+                        "displaymatrix",
+                        "rotation",
+                        "max_content",
+                        "max_average",
+                    ];
+                    for k in order {
+                        if let Some(v) = o.get(k) {
+                            emit(&prefix, k, v)?;
+                        }
+                    }
+                    for (k, v) in o {
+                        if k != "__type" && !order.contains(&k.as_str()) {
+                            emit(&prefix, k, v)?;
+                        }
+                    }
+                    if plain && !fmt.no_wrappers {
+                        emit("", "", &json!("[/SIDE_DATA]"))?;
+                    }
+                }
+            } else if let Value::Object(nested) = value {
                 let prefix = match (*key, plain) {
                     ("tags", true) => "TAG:",
                     ("tags", false) => "tag:",
@@ -599,7 +749,7 @@ fn audio_fields(
         "seek_preroll",
         match codec {
             "aac" => 1024,
-            "mp3" => 9120,
+            "mp3" => scan::mp3_preroll(audio.sample_rate.unwrap_or(0), channels == Some(1)),
             _ => 0,
         },
     );
@@ -989,14 +1139,7 @@ fn inspect_source(
             .or(duration);
     }
     let mut row = Row::default();
-    row.add(
-        "filename",
-        if opts.input == "-" {
-            "pipe:".into()
-        } else {
-            path.to_string_lossy().into_owned()
-        },
-    );
+    row.add("filename", opts.filename());
     row.add("nb_streams", reader.tracks().len());
     row.add("nb_programs", 0);
     row.add("nb_stream_groups", 0);
@@ -1118,6 +1261,43 @@ mod tests {
                 .map(OsString::from)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn explicit_input_formats_validate_related_options() {
+        let opts=options("-f rawvideo -video_size 5x3 -framerate 30000/1001 -pixel_format yuv420p -print_filename view.raw original.raw").unwrap();
+        assert_eq!(opts.raw.size, Some((5, 3)));
+        assert_eq!(opts.raw.fps, Some((30000, 1001)));
+        assert_eq!(opts.input, "original.raw");
+        assert_eq!(opts.filename(), "view.raw");
+        for bad in [
+            "-f rawvideo -ar 48000 in.raw",
+            "-f wav -video_size 1x1 x.wav",
+            "-f bogus x.raw",
+            "-seek_flags junk x.mp3",
+            "-f rawvideo -framerate 0 x.raw",
+        ] {
+            assert!(options(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn odd_planar_input_reports_packet_offsets_and_exact_ticks() {
+        let mut opts=options("-f rawvideo -video_size 5x3 -framerate 30000/1001 -of compact -show_entries packet=pts,duration,pos,size:stream=codec_name,r_frame_rate,nb_read_packets -count_packets in.raw").unwrap();
+        let path = std::env::temp_dir().join(format!("ffprobe-odd-{}.raw", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        // 5×3 的 4:2:0 平面长度为 15 + 6 + 6。
+        file.write_all(&[0; 54]).unwrap();
+        drop(file);
+        opts.input = path.clone().into_os_string();
+        let mut out = Vec::new();
+        let result = scan::process(&opts, &mut out);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "packet|pts=0|duration=1|size=27|pos=0\npacket|pts=1|duration=1|size=27|pos=27\nstream|codec_name=rawvideo|r_frame_rate=30000/1001|nb_read_packets=2\n"
+        );
     }
 
     fn wave(opts: &Options) -> String {
