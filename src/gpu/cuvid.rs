@@ -13,11 +13,21 @@ use std::{
     ptr::null_mut,
 };
 
+pub(super) const DEVICE_HINT: &str = "请检查 GPU 是否可见且支持视频编解码，容器需开放 NVIDIA_DRIVER_CAPABILITIES=compute,utility,video 和对应驱动库";
+
+fn driver_error(call: &str, rc: i32) -> String {
+    if rc == 100 {
+        format!("{call} 失败 CUDA_ERROR_NO_DEVICE (100)，{DEVICE_HINT}")
+    } else {
+        format!("{call} 失败 CUDA 错误 {rc}")
+    }
+}
+
 fn check(result: CUresult) -> rff_core::Result<()> {
     if result.0 == 0 {
         Ok(())
     } else {
-        Err(Error::invalid(format!("CUDA/NVDEC 驱动错误 {}", result.0)))
+        Err(Error::invalid(driver_error("CUDA/NVDEC", result.0)))
     }
 }
 pub(crate) struct Device {
@@ -74,6 +84,32 @@ impl Drop for Device {
         }
     }
 }
+fn validate_caps(caps: &CUVIDDECODECAPS) -> rff_core::Result<()> {
+    if caps.bIsSupported == 0 || caps.nOutputFormatMask & 1 == 0 {
+        return Err(Error::unsupported(format!(
+            "NVDEC 不支持 {:?} 的 8 位 YUV420/NV12 输出，{DEVICE_HINT}",
+            caps.eCodecType
+        )));
+    }
+    Ok(())
+}
+
+// 仅加载 libnvcuvid 或创建解析器不能证明容器开放了硬件视频引擎。
+// 在调用方选择解码器时检查，便于 -hwaccel auto 在读取第一个包之前回退。
+fn query_caps(video: &CuvidApi, codec: cudaVideoCodec) -> rff_core::Result<CUVIDDECODECAPS> {
+    // SAFETY: 结构仅包含整数和透明整数新类型，保留字段按驱动要求清零。
+    let mut caps: CUVIDDECODECAPS = unsafe { std::mem::zeroed() };
+    caps.eCodecType = codec;
+    caps.eChromaFormat = cudaVideoChromaFormat::YUV420;
+    // SAFETY: 当前线程已压入目标 CUDA 上下文，驱动在调用期间写入结果。
+    let rc = unsafe { (video.cuvidGetDecoderCaps)(&mut caps) }.0;
+    if rc != 0 {
+        return Err(Error::unsupported(driver_error("cuvidGetDecoderCaps", rc)));
+    }
+    validate_caps(&caps)?;
+    Ok(caps)
+}
+
 struct State {
     cu: &'static DriverApi,
     video: &'static CuvidApi,
@@ -81,6 +117,7 @@ struct State {
     width: usize,
     height: usize,
     codec: cudaVideoCodec,
+    caps: CUVIDDECODECAPS,
     frames: VecDeque<Frame>,
     surfaces: u8,
     budget: Option<VideoBudget>,
@@ -104,8 +141,14 @@ impl State {
         let (cw, ch) = (f.coded_width, f.coded_height);
         if cw == 0
             || ch == 0
+            || cw < u32::from(self.caps.nMinWidth)
+            || ch < u32::from(self.caps.nMinHeight)
+            || cw > self.caps.nMaxWidth
+            || ch > self.caps.nMaxHeight
             || cw > 16384
             || ch > 16384
+            || (self.caps.nMaxMBCount != 0
+                && cw.div_ceil(16) * ch.div_ceil(16) > self.caps.nMaxMBCount)
             || a.left < 0
             || a.top < 0
             || a.right <= a.left
@@ -176,7 +219,8 @@ impl State {
         let rc = unsafe { (self.video.cuvidCreateDecoder)(&mut handle, &mut info) }.0;
         if rc != 0 {
             return self.fail(format!(
-                "cuvidCreateDecoder 失败 {rc}，编码 {cw}x{ch}，显示 {w}x{h}，表面 {count}"
+                "{}，编码 {cw}x{ch}，显示 {w}x{h}，表面 {count}",
+                driver_error("cuvidCreateDecoder", rc)
             ));
         }
         if handle.is_null() {
@@ -218,7 +262,7 @@ impl State {
         }
         .0;
         if rc != 0 {
-            return self.fail(format!("cuvidMapVideoFrame64 失败 {rc}"));
+            return self.fail(driver_error("cuvidMapVideoFrame64", rc));
         }
         let _mapping = Surface(self.video, self.handle, addr);
         let pitch = pitch as usize;
@@ -240,7 +284,7 @@ impl State {
         // SAFETY: NV12 的 Y 和 UV 使用相同 pitch，高度为 h 和 h/2，目标长度正好为 n。
         let rc = unsafe { (self.cu.cuMemcpyDtoH_v2)(raw.as_mut_ptr().cast(), addr, n) }.0;
         if rc != 0 {
-            return self.fail(format!("NVDEC cuMemcpyDtoH_v2 失败 {rc}"));
+            return self.fail(driver_error("NVDEC cuMemcpyDtoH_v2", rc));
         }
         let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
         if y.try_reserve_exact(w * h).is_err()
@@ -283,50 +327,47 @@ impl Drop for Surface {
         }
     }
 }
-unsafe extern "C" fn sequence(data: *mut c_void, f: *mut CUVIDEOFORMAT) -> i32 {
-    if data.is_null() || f.is_null() {
-        return 0;
-    }
-    // SAFETY: 解析器同步回调，用户数据地址稳定，描述在回调返回前有效。
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        (&mut *data.cast::<State>()).configure(&*f)
-    }))
-    .unwrap_or(0)
-}
-unsafe extern "C" fn decode(data: *mut c_void, p: *mut CUVIDPICPARAMS) -> i32 {
-    if data.is_null() || p.is_null() {
-        return 0;
-    }
-    // SAFETY: 图像参数由同一驱动的解析器提供，只在本次回调交给解码器。
-    unsafe {
-        let s = &mut *data.cast::<State>();
-        if s.handle.is_null() {
-            return s.fail("NVDEC 未收到有效参数集");
-        }
-        let rc = (s.video.cuvidDecodePicture)(s.handle, p).0;
-        if rc != 0 {
-            return s.fail(format!("cuvidDecodePicture 失败 {rc}"));
-        }
-        s.decoded += 1;
-        1
-    }
-}
-unsafe extern "C" fn display(data: *mut c_void, f: *mut CUVIDPARSERDISPINFO) -> i32 {
-    if f.is_null() {
-        return 1;
-    }
+// 三种回调都由 cuvidParseVideoData 同步触发，异常不得越过驱动边界。
+// 首次失败后禁止在同次解析中继续提交解码任务或操作映射。
+unsafe fn callback(data: *mut c_void, work: impl FnOnce(&mut State) -> i32) -> i32 {
     if data.is_null() {
         return 0;
     }
-    // SAFETY: 同一解析器不会并发进入回调，遇到非法输入禁止异常展开越过 ABI。
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        let state = &mut *data.cast::<State>();
-        if state.display(&*f) == 0 {
-            return state.fail("NVDEC 映射参数异常或帧暂存区超出预算");
-        }
-        1
-    }))
-    .unwrap_or(0)
+    // SAFETY: 创建解析器前已固定 State 地址，销毁解析器后才释放。调用期间独占。
+    let state = unsafe { &mut *data.cast::<State>() };
+    if state.failure.is_some() {
+        return 0;
+    }
+    match catch_unwind(AssertUnwindSafe(|| work(state))) {
+        Ok(0) => state.fail("NVDEC 回调参数异常或帧暂存区超出预算"),
+        Ok(status) => status,
+        Err(_) => state.fail("NVDEC 回调处理异常"),
+    }
+}
+
+unsafe extern "C" fn sequence(data: *mut c_void, f: *mut CUVIDEOFORMAT) -> i32 {
+    // SAFETY: 驱动保证描述在同步回调期间可读。
+    unsafe { callback(data, |s| f.as_ref().map_or(0, |f| s.configure(f))) }
+}
+unsafe extern "C" fn decode(data: *mut c_void, p: *mut CUVIDPICPARAMS) -> i32 {
+    // SAFETY: 图像参数由同一驱动的解析器提供，只在本次回调交给解码器。
+    unsafe {
+        callback(data, |s| {
+            if s.handle.is_null() || p.is_null() {
+                return s.fail("NVDEC 未收到有效参数集或图像");
+            }
+            let rc = (s.video.cuvidDecodePicture)(s.handle, p).0;
+            if rc != 0 {
+                return s.fail(driver_error("cuvidDecodePicture", rc));
+            }
+            s.decoded += 1;
+            1
+        })
+    }
+}
+unsafe extern "C" fn display(data: *mut c_void, f: *mut CUVIDPARSERDISPINFO) -> i32 {
+    // SAFETY: 驱动在同步回调内提供显示信息，空指针代表流已结束。
+    unsafe { callback(data, |s| f.as_ref().map_or(1, |f| s.display(f))) }
 }
 struct Decode {
     device: Device,
@@ -361,8 +402,10 @@ pub(crate) fn decoder(id: CodecId, device: i32) -> Result<Box<dyn Decoder>> {
         _ => return Err("NVDEC 只支持 H.264 与 HEVC".into()),
     };
     let device = Device::new(device)?;
-    let video = mini_nvcodec::try_init_cuvid().ok_or("无法加载 libnvcuvid.so.1")?;
+    let video = mini_nvcodec::try_init_cuvid()
+        .ok_or_else(|| format!("无法加载 libnvcuvid.so.1，{DEVICE_HINT}"))?;
     let _guard = device.enter()?;
+    let caps = query_caps(video, codec)?;
     let state = Box::into_raw(Box::new(State {
         cu: device.api,
         video,
@@ -370,6 +413,7 @@ pub(crate) fn decoder(id: CodecId, device: i32) -> Result<Box<dyn Decoder>> {
         width: 0,
         height: 0,
         codec,
+        caps,
         frames: VecDeque::new(),
         surfaces: 0,
         budget: None,
@@ -517,5 +561,24 @@ impl Decoder for Decode {
             self.finished = true;
             self.error = self.parse(None).err()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn driver_capability_rejection_needs_no_gpu() {
+        // SAFETY: 模拟驱动返回的零能力整数结构，不创建 CUDA 对象。
+        let mut caps: CUVIDDECODECAPS = unsafe { std::mem::zeroed() };
+        assert!(validate_caps(&caps).is_err());
+        caps.bIsSupported = 1;
+        caps.nOutputFormatMask = 2;
+        assert!(validate_caps(&caps).is_err());
+        caps.nOutputFormatMask = 1;
+        assert!(validate_caps(&caps).is_ok());
+        let text = driver_error("cuvidCreateDecoder", 100);
+        assert!(text.contains("CUDA_ERROR_NO_DEVICE") && text.contains("video"));
+        assert!(!driver_error("cuvidCreateDecoder", 2).contains("NO_DEVICE"));
     }
 }

@@ -5,7 +5,18 @@ use rusty_nvenc as nv;
 use std::collections::VecDeque;
 
 fn error(e: nv::Error) -> Error {
-    Error::unsupported(format!("NVENC {e}"))
+    let unavailable = match &e {
+        nv::Error::Driver { status, .. } => matches!(status.code(), 1..=5),
+        nv::Error::Cuda { code: 100, .. }
+        | nv::Error::NoDriver { .. }
+        | nv::Error::NoCuda { .. } => true,
+        _ => false,
+    };
+    if unavailable {
+        Error::unsupported(format!("NVENC {e}，{}", super::cuvid::DEVICE_HINT))
+    } else {
+        Error::unsupported(format!("NVENC {e}"))
+    }
 }
 
 pub(crate) fn encoder(
@@ -161,4 +172,17 @@ impl Encoder for Encode {
             self.failed = self.finish().err()
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_device_mentions_container_video() {
+    let message = error(nv::Error::Driver {
+        call: "nvEncOpenEncodeSessionEx",
+        status: nv::Status(nv::abi::NV_ENC_ERR_UNSUPPORTED_DEVICE),
+        detail: String::new(),
+    })
+    .to_string();
+    assert!(message.contains("NV_ENC_ERR_UNSUPPORTED_DEVICE (2)") && message.contains("video"));
+    assert!(!error(nv::Error::QueueFull).to_string().contains("video"));
 }

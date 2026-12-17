@@ -150,6 +150,21 @@ fn verify_output(file: &str, codec: CodecId) {
     assert!(matches!(d.read_packet(), Err(rff_core::Error::Eof)));
 }
 
+// 在只有 CUDA 计算能力的容器中也要检验 auto 选择软件解码的实际输出。
+#[cfg(all(test, nvidia))]
+#[test]
+#[ignore = "需要独立目录与 75 帧合成输入"]
+fn cuda_auto_decode() {
+    let out = "auto.mp4";
+    assert!(!std::path::Path::new(out).exists());
+    let args = [
+        "-hwaccel", "auto", "-i", "src.mp4", "-an", "-c:v", "libx264", "-threads", "1", out,
+    ]
+    .map(std::ffi::OsString::from);
+    crate::media::run(&args).unwrap();
+    verify_output(out, CodecId::H264);
+}
+
 // 单独将主机帧送入 NVENC。硬解不可用时也能定位编码器和 MP4 封装问题。
 #[cfg(all(test, nvidia))]
 #[test]

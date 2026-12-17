@@ -69,10 +69,12 @@ mod hashes;
 mod tc_math;
 mod timecode;
 
+// 预链接调用方可能按原对象的长度执行 COPY 重定位，版本数据须与基准完全一致。
+// Rust 实现标记仍通过命令行和构建配置提供。
 macro_rules! ffversion {
     ($($name:ident),+) => {$(
         #[unsafe(no_mangle)]
-        pub static $name:[u8;b"FFmpeg version 9.1.git-ffmpeg-rs\0".len()]=*b"FFmpeg version 9.1.git-ffmpeg-rs\0";
+        pub static $name: [u8; 23] = *b"FFmpeg version 9.1.git\0";
     )+};
 }
 ffversion!(
