@@ -51,6 +51,10 @@ WebM 和 MKV 的 Opus 编码会写入起始延迟并排空末端音频。1 秒 V
 
 普通文件先写同目录临时文件，成功写尾并同步后发布。默认拒绝覆盖，`-y` 允许替换。Linux 优先用无覆盖重命名，文件系统不支持时尝试硬链接。强杀进程可能留下临时文件。HLS、DASH 每次使用独立片段目录，更新清单后须按业务保留期清理失效目录。不要把上传者提供的参数或播放列表直接作为可信命令执行。
 
+## HTTPS 依赖
+
+`rff-io 0.9.9` 依赖旧系列的 TLS 提供方。[本地兼容层](src/tls-provider/lib.rs)只重新导出 `rustls-rustcrypto 0.1.0-pre.0` 的 `provider()`。这是预发布版本，使用 `rsa 0.10.0` 和 `rustls-webpki 0.103.17`。根证书与服务器名称仍由原来的客户端配置验证。构建时保留仓库根目录的 Cargo 补丁及锁文件。[本地 HTTPS 回归](tests/tls_client.py)需要支持 TLS 1.3 的 Python 和 OpenSSL 命令，仅在回环地址监听。作为其他 Rust 工作区的路径依赖时，最外层工作区需采用相同的 Cargo 补丁，核对最终依赖树。
+
 ## 服务器限额
 
 在进程启动前设置环境变量。进程第一次读取资源配置后会缓存结果。Linux CLI 的默认目标为最多 2 个逻辑核和 1 GiB 地址空间。macOS 上的内部预算不能替代操作系统的硬限额。
@@ -127,6 +131,7 @@ cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsaf
 cargo test --locked --release
 python3 tests/probe_compare.py --reference /path/to/original/ffprobe --candidate target/release/ffprobe --generator /path/to/reference/ffmpeg
 python3 tests/stability.py --reference-probe /path/to/original/ffprobe --generator /path/to/reference/ffmpeg
+python3 tests/tls_client.py --probe target/release/ffprobe
 python3 tests/media_behavior.py --baseline /path/to/original --bin-dir target/release --rust-anything
 python3 tests/containers.py --reference /path/to/reference/ffmpeg --probe /path/to/reference/ffprobe
 ```

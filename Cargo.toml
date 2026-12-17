@@ -93,3 +93,7 @@ errno = "0.3"
 rusty_nvenc = "=0.6.0"
 mini-nvcodec = "=0.1.0"
 mini-cuda = "0.1"
+
+# rff-io 0.9.9 固定了旧系列。保留调用接口并切换实际 TLS 提供方。
+[patch.crates-io]
+rustls-rustcrypto = { path = "src/tls-provider" }

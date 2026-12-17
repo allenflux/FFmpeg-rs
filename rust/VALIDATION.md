@@ -34,6 +34,14 @@
 - [AAC/WAV 文件写出](../tests/abi_wav_aac.c)另测元数据、不可定位输出、缺少解码参数和 PCM 回归。开发期间对 12 对 AAC/WAV 产物做了逐字节比较，完整 142 包的文件为 36,600 字节。
 - 在 ARM64 上，YUV420P 直接转 GRAY8 的偶数高度图已对照标量与 NEON 路径。奇数高度使用不同的色度重建路径。开发期扩展比较中有 362/1,440 组奇数高度图像存在差异。该结果不能外推到所有色彩矩阵、滤镜链或平台。
 
+### HTTPS 客户端
+
+`rff-io 0.9.9` 的依赖约束使旧版 TLS 提供方同时引入 `rustls-webpki 0.102.8` 和 `rsa 0.9.10`。这两个版本在原始锁文件中触发了 5 条 Dependabot 告警，包括 [rustls-webpki 的 CRL 解析告警](https://github.com/advisories/GHSA-82j2-j2ch-gfr8)和 [RSA 告警](https://github.com/advisories/GHSA-c38w-74pg-36hr)。依赖版本命中并不能证明媒体服务实际执行了对应代码。
+
+[兼容层](../src/tls-provider/lib.rs)转发 `provider()` 到上游的 `rustls-rustcrypto 0.1.0-pre.0`。本仓库的锁文件只保留 `rustls-webpki 0.103.17` 与 `rsa 0.10.0`，构建中实际选用的 TLS 提供方仍为预发布版本。没有关闭证书检查或改用其他加密实现来跳过测试。
+
+[HTTPS 回归](../tests/tls_client.py)使用 OpenSSL 生成临时根证书与服务端证书，只在回环地址启动 Python 测试服务。macOS ARM64 和四个 Linux 程序（ARM64 与模拟执行的 x86_64，各含 GNU 和 musl）各通过 8 种组合，合计 40 项。覆盖 TLS 1.2 和 1.3 的受信任访问、默认禁网、未知根证书和目标地址不匹配。测试不改系统信任库。未覆盖系统代理、所有信任链、所有加密套件和实际外网服务。
+
 ## 媒体和资源
 
 - [媒体行为回放](../tests/media_behavior.py)覆盖 15 组 215 个场景。203 例核对各自指定的时间戳、包散列、分片或 PCM 等字段。另 12 例重编码核对时间和解码结果，不要求压缩字节相同。额外 30 组音频转换共比对 1,282,070 个 PCM 采样值，最大相差 1 个最低有效位。

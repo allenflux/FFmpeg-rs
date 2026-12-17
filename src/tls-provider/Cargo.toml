@@ -1,0 +1,12 @@
+[package]
+name = "rustls-rustcrypto"
+version = "0.0.2-alpha+ffmpeg-rs.1"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+upstream = { package = "rustls-rustcrypto", version = "=0.1.0-pre.0" }

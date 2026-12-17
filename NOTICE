@@ -20,3 +20,4 @@ libavutil/blowfish.c，Copyright (c) 2012 Samuel Pitoiset。
 像素描述表由 scripts/pixel_table.py 依据同一基准的 libavutil/pixdesc.c 生成，
 Copyright (c) 2009 Michael Niedermayer。
 日志兼容消息来自同一基准的 libavutil/log.c，Copyright (c) 2003 Michel Bardiaux。
+HTTPS 使用 rustls-rustcrypto 0.1.0-pre.0。src/tls-provider 仅向 rff-io 重新导出其 provider 函数。
