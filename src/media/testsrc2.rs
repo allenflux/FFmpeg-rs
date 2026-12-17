@@ -1,71 +1,118 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! testsrc2 的八位 YUV420P 路径。参考 FFmpeg vsrc_testsrc.c、drawutils.c。
+//! testsrc2 的 YUV420P、全分辨率平面与灰度路径。参考 FFmpeg vsrc_testsrc.c、drawutils.c。
 //! 所有位置都按帧号和有理数时间基直接计算，跳帧时也无需缓存历史画面。
 
-type Yuv = [u8; 3];
-
-// SMPTE 170M，按 drawutils 的顺序先归一化，再压缩到 MPEG 视频范围。
-fn yuv(rgb: u32) -> Yuv {
-    let [_, r, g, b] = rgb.to_be_bytes().map(|v| f64::from(v) / 255.);
-    let (kr, kg, kb) = (0.299, 0.587, 0.114);
-    let u = 0.5 / (kb - 1.);
-    let v = 0.5 / (kr - 1.);
-    let y = kr * r + kg * g + kb * b;
-    let cb = u * kr * r + u * kg * g + 0.5 * b;
-    let cr = 0.5 * r + v * kg * g + v * kb * b;
-    let limited =
-        |x: f64, span: f64, base: f64| ((x * (span / 255.) + base / 255.) * 255. + 0.5) as u8;
-    [
-        limited(y, 219., 16.),
-        limited(cb, 224., 128.),
-        limited(cr, 224., 128.),
-    ]
+#[derive(Clone, Copy)]
+struct Layout {
+    sx: usize,
+    sy: usize,
+    depth: u32,
+    gray: bool,
+    rgb: bool,
+    alpha: bool,
 }
 
-fn gradient(i: usize) -> Yuv {
+impl Layout {
+    fn color(self, rgb: u32) -> [u16; 3] {
+        // SMPTE 170M，按 drawutils 的顺序先归一化，再压缩到 MPEG 视频范围。
+
+        let [_, r, g, b] = rgb.to_be_bytes().map(|v| f64::from(v) / 255.);
+        let (kr, kg, kb) = (0.299, 0.587, 0.114);
+        let u = 0.5 / (kb - 1.);
+        let v = 0.5 / (kr - 1.);
+        let y = kr * r + kg * g + kb * b;
+        let cb = u * kr * r + u * kg * g + 0.5 * b;
+        let cr = 0.5 * r + v * kg * g + v * kb * b;
+        let max = ((1 << self.depth) - 1) as f64;
+        if self.rgb {
+            return [g, b, r].map(|x| (x * max + 0.5) as u16);
+        }
+        if self.gray {
+            return [(y * max + 0.5) as u16, 0, 0];
+        }
+        let limited =
+            |x: f64, span: f64, base: f64| ((x * (span / 255.) + base / 255.) * max + 0.5) as u16;
+        [
+            limited(y, 219., 16.),
+            limited(cb, 224., 128.),
+            limited(cr, 224., 128.),
+        ]
+    }
+}
+fn gradient(i: usize) -> u32 {
     let up = i as u32 & 255;
     let down = 255 - up;
-    yuv(match i >> 8 {
+    match i >> 8 {
         0 => 0xff0000 | (up << 8),
         1 => 0x00ff00 | (down << 16),
         2 => 0x00ff00 | up,
         3 => 0x0000ff | (down << 8),
         4 => 0x0000ff | (up << 16),
         _ => 0xff0000 | down,
-    })
+    }
 }
 
-struct Frame {
+trait Sample: Copy + Default + Into<u32> {
+    const SHIFT: u32;
+    const BIAS: u32;
+    const MASK: u32;
+    const CAPTION: u32;
+    fn from_word(x: u16) -> Self;
+}
+impl Sample for u8 {
+    const SHIFT: u32 = 24;
+    const BIAS: u32 = 0x01010101;
+    const MASK: u32 = 0x10203;
+    const CAPTION: u32 = 0x10203 * 192 + 2;
+    fn from_word(x: u16) -> Self {
+        x as u8
+    }
+}
+impl Sample for u16 {
+    const SHIFT: u32 = 16;
+    const BIAS: u32 = 0x10001;
+    const MASK: u32 = 256;
+    const CAPTION: u32 = 0x101 * 192 + 2;
+    fn from_word(x: u16) -> Self {
+        x
+    }
+}
+
+struct Frame<P> {
     w: usize,
     h: usize,
-    data: Vec<u8>,
+    layout: Layout,
+    data: Vec<P>,
 }
-
-fn blend(pixel: &mut u8, color: u8, alpha: u32) {
-    *pixel = (((0x01010101 - alpha) * u32::from(*pixel) + alpha * u32::from(color)) >> 24) as u8;
+fn blend<P: Sample>(pixel: &mut P, color: P, alpha: u32) {
+    *pixel = P::from_word(
+        (((P::BIAS - alpha) * (*pixel).into() + alpha * color.into()) >> P::SHIFT) as u16,
+    );
 }
-
-impl Frame {
-    fn planes(&mut self, color: Yuv, mut visit: impl FnMut(&mut [u8], usize, usize, u8)) {
+impl<P: Sample> Frame<P> {
+    fn planes(&mut self, rgb: u32, mut visit: impl FnMut(&mut [P], usize, usize, usize, P)) {
+        let color = self.layout.color(rgb).map(P::from_word);
         let n = self.w * self.h;
+        let (sx, sy) = (self.layout.sx, self.layout.sy);
         let (luma, chroma) = self.data.split_at_mut(n);
-        let (u, v) = chroma.split_at_mut(n / 4);
-        visit(luma, self.w, 1, color[0]);
-        visit(u, self.w / 2, 2, color[1]);
-        visit(v, self.w / 2, 2, color[2]);
+        visit(luma, self.w, 1, 1, color[0]);
+        if !self.layout.gray {
+            let (u, v) = chroma.split_at_mut(n / (sx * sy));
+            visit(u, self.w / sx, sx, sy, color[1]);
+            visit(v, self.w / sx, sx, sy, color[2]);
+        }
     }
-
     // 实色矩形均对齐到色度采样边界。
-    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: Yuv) {
+    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
         let end_x = self.w.min(x + w);
         let end_y = self.h.min(y + h);
         if x >= end_x || y >= end_y {
             return;
         }
-        self.planes(color, |plane, stride, sub, c| {
-            for row in y / sub..end_y / sub {
+        self.planes(color, |plane, stride, sx, sy, c| {
+            for row in y / sy..end_y / sy {
                 let p = row * stride;
-                plane[p + x / sub..p + end_x / sub].fill(c);
+                plane[p + x / sx..p + end_x / sx].fill(c);
             }
         });
     }
@@ -77,7 +124,7 @@ impl Frame {
         y: usize,
         w: usize,
         h: usize,
-        color: Yuv,
+        color: u32,
         coverage: impl Fn(usize, usize) -> u8,
     ) {
         let end_x = self.w.min(x + w);
@@ -85,19 +132,19 @@ impl Frame {
         if x >= end_x || y >= end_y {
             return;
         }
-        self.planes(color, |plane, stride, sub, c| {
-            for row in y / sub..end_y.div_ceil(sub) {
-                for col in x / sub..end_x.div_ceil(sub) {
+        self.planes(color, |plane, stride, sx, sy, c| {
+            for row in y / sy..end_y.div_ceil(sy) {
+                for col in x / sx..end_x.div_ceil(sx) {
                     let mut sum = 0u32;
-                    for j in y.max(row * sub)..end_y.min((row + 1) * sub) {
-                        for i in x.max(col * sub)..end_x.min((col + 1) * sub) {
+                    for j in y.max(row * sy)..end_y.min((row + 1) * sy) {
+                        for i in x.max(col * sx)..end_x.min((col + 1) * sx) {
                             sum += u32::from(coverage(i - x, j - y));
                         }
                     }
                     blend(
                         &mut plane[row * stride + col],
                         c,
-                        (sum / (sub * sub) as u32) * 0x10203,
+                        (sum / (sx * sy) as u32) * P::MASK,
                     );
                 }
             }
@@ -106,14 +153,14 @@ impl Frame {
 
     fn caption(&mut self, ms: usize, index: i64) {
         let (w, h) = (self.w.min(102), self.h.min(38));
-        self.planes(yuv(0), |plane, stride, sub, c| {
-            for row in 2 / sub..h / sub {
-                for col in 2 / sub..w / sub {
-                    blend(&mut plane[row * stride + col], c, 0x10203 * 192 + 2);
+        self.planes(0, |plane, stride, sx, sy, c| {
+            for row in 2 / sy..h / sy {
+                for col in 2 / sx..w / sx {
+                    blend(&mut plane[row * stride + col], c, P::CAPTION);
                 }
             }
         });
-        let color = yuv(0xff8000);
+        let color = 0xff8000;
         let time = format!(
             "{:02}:{:02}:{:02}.{:03}",
             ms / 3600000,
@@ -145,7 +192,7 @@ impl Frame {
         let xmax = (7 * self.w + 4) / 8;
         let ymin = (5 * self.h + 4) / 8;
         let ymax = (7 * self.h + 4) / 8;
-        let color = yuv(0x00ff80);
+        let color = 0x00ff80;
         for y in (ymin..ymax.saturating_sub(15)).step_by(16) {
             for x in (xmin..xmax.saturating_sub(15)).step_by(16) {
                 if (x ^ y) & 16 != 0 {
@@ -167,14 +214,126 @@ fn bounce(v: usize, length: usize) -> usize {
     phase.min(2 * length - phase)
 }
 
-fn even_up(x: usize) -> usize {
-    (x + 1) & !1
+fn layout(name: &str) -> Option<Layout> {
+    let rgb = name.starts_with("gbrp")
+        || name.starts_with("gbrap")
+        || matches!(name, "rgb24" | "bgr24" | "rgba" | "bgra");
+    let gray = name.starts_with("gray");
+    let alpha =
+        name.starts_with("yuva") || name.starts_with("gbrap") || matches!(name, "rgba" | "bgra");
+    let level = name
+        .strip_prefix("gray")
+        .or_else(|| name.strip_prefix("yuv444p"))
+        .or_else(|| name.strip_prefix("yuva444p"))
+        .or_else(|| name.strip_prefix("yuv422p"))
+        .or_else(|| name.strip_prefix("yuva422p"))
+        .or_else(|| name.strip_prefix("yuv420p"))
+        .or_else(|| name.strip_prefix("yuva420p"))
+        .or_else(|| name.strip_prefix("gbrap"))
+        .or_else(|| name.strip_prefix("gbrp"))
+        .or_else(|| rgb.then_some(""))?;
+    let depth = if level.is_empty() {
+        8
+    } else {
+        level.strip_suffix("le")?.parse::<u32>().ok()?
+    };
+    if !matches!(depth, 8..=16) {
+        return None;
+    }
+    Some(Layout {
+        sx: if name.contains("422") || name.contains("420") {
+            2
+        } else {
+            1
+        },
+        sy: if name.contains("420") { 2 } else { 1 },
+        depth,
+        gray,
+        rgb,
+        alpha,
+    })
 }
-
-pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64) -> Vec<u8> {
+pub(super) fn direct(name: &str, size: (usize, usize)) -> Option<(usize, usize)> {
+    let fmt = layout(name)?;
+    Some((size.0 & !(fmt.sx - 1), size.1 & !(fmt.sy - 1)))
+}
+pub(super) fn render_as(name: &str, size: (usize, usize), fps: (i32, i32), index: i64) -> Vec<u8> {
+    let Some(fmt) = layout(name) else {
+        return render(size, fps, index);
+    };
+    let mut data = if fmt.depth == 8 {
+        draw::<u8>(size, fps, index, fmt)
+    } else {
+        draw::<u16>(size, fps, index, fmt)
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    if matches!(name, "rgb24" | "bgr24" | "rgba" | "bgra") && !data.is_empty() {
+        let n = data.len() / 3;
+        let mut packed = Vec::new();
+        if packed
+            .try_reserve_exact(n * (3 + usize::from(fmt.alpha)))
+            .is_err()
+        {
+            return vec![];
+        }
+        for i in 0..n {
+            let mut color = [data[i + 2 * n], data[i], data[i + n]];
+            if name.starts_with('b') {
+                color.reverse();
+            }
+            packed.extend_from_slice(&color);
+            if fmt.alpha {
+                packed.push(255);
+            }
+        }
+        return packed;
+    }
+    if fmt.alpha && !data.is_empty() {
+        let len = size.0 * size.1 * if fmt.depth == 8 { 1 } else { 2 };
+        if data.try_reserve_exact(len).is_err() {
+            return Vec::new();
+        }
+        if fmt.depth == 8 {
+            data.resize(data.len() + len, 255);
+        } else {
+            let a = (((1u32 << fmt.depth) - 1) as u16).to_le_bytes();
+            for _ in 0..len / 2 {
+                data.extend_from_slice(&a);
+            }
+        }
+    }
+    data
+}
+pub(super) fn render(size: (usize, usize), fps: (i32, i32), index: i64) -> Vec<u8> {
+    draw(
+        size,
+        fps,
+        index,
+        Layout {
+            sx: 2,
+            sy: 2,
+            depth: 8,
+            gray: false,
+            rgb: false,
+            alpha: false,
+        },
+    )
+}
+fn draw<P: Sample>(
+    (w, h): (usize, usize),
+    (num, den): (i32, i32),
+    index: i64,
+    layout: Layout,
+) -> Vec<P> {
+    let align = layout.sx - 1;
+    let valign = layout.sy - 1;
+    let up_y = |y: usize| (y + valign) & !valign;
+    let even_up = |x: usize| (x + align) & !align;
     if w == 0
         || h == 0
-        || (w | h) & 1 != 0
+        || w & align != 0 || h&valign!=0
         || num <= 0
         || den <= 0
         || index < 0
@@ -184,15 +343,23 @@ pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64)
     {
         return Vec::new();
     }
-    let Some(n) = w.checked_mul(h).and_then(|p| p.checked_add(p / 2)) else {
+    let Some(n) = w.checked_mul(h).map(|p| {
+        if layout.gray {
+            p
+        } else {
+            p + 2 * (p / (layout.sx * layout.sy))
+        }
+    }) else {
         return Vec::new();
     };
     let mut data = Vec::new();
-    if n > crate::limits::memory_bytes() / 4 || data.try_reserve_exact(n).is_err() {
+    if n > crate::limits::memory_bytes() / 4 / std::mem::size_of::<P>()
+        || data.try_reserve_exact(n).is_err()
+    {
         return data;
     }
-    data.resize(n, 0);
-    let mut f = Frame { w, h, data };
+    data.resize(n, P::default());
+    let mut f = Frame { w, h, layout, data };
     // av_rescale_q 正时戳按最近值取整，中点向上，避免分数帧率累积误差。
     let ticks = |units: usize, period: usize| {
         let a = index as u128 * den as u128 * units as u128;
@@ -205,17 +372,17 @@ pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64)
         .enumerate()
     {
         let end = even_up(((i + 1) * w + 3) / 6);
-        f.fill(x, 0, end - x, h, yuv(rgb));
+        f.fill(x, 0, end - x, h, rgb);
         x = end;
     }
     if h >= 64 {
         let y0 = ticks(h - 16, 2) as u32;
         let g0 = ticks(128, 1) as u32;
-        for x in (0..w).step_by(2) {
+        for x in (0..w).step_by(layout.sx) {
             let g = g0.wrapping_add(((x * 1536 + w / 2) / w) as u32) % 1536;
             let row = ((x as u64 * (h / 2) as u64 + (w / 2) as u64) / w as u64) as u32;
-            let y = even_up(bounce(y0.wrapping_add(row) as usize, h - 16));
-            f.fill(x, y, 2, 16, gradient(g as usize));
+            let y = up_y(bounce(y0.wrapping_add(row) as usize, h - 16));
+            f.fill(x, y, layout.sx, 16, gradient(g as usize));
         }
     }
     if w.min(h) >= 64 {
@@ -223,7 +390,7 @@ pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64)
         let l = (w.min(h) - 32) / 2;
         let steps = 4.max(l / 32);
         for c in 0..3 {
-            let color = yuv(0xbbbbbb ^ (0xff << (8 * c)));
+            let color = 0xbbbbbb ^ (0xff << (8 * c));
             let pos = ticks(4 * l, 64 >> (2 * c)) % (4 * l);
             let (dx, dy) = match pos / l {
                 0 => (pos, 0),
@@ -232,12 +399,18 @@ pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64)
                 _ => (0, 4 * l - pos),
             };
             for i in 1..=steps {
-                let point = |center: usize, v: usize| {
+                let point = |center: usize, v: usize, align: usize| {
                     let delta = v as i64 - (l / 2) as i64;
                     let dist = (delta.abs() * i as i64 + (steps / 2) as i64) / steps as i64;
-                    (center as i64 + delta.signum() * dist) as usize & !1
+                    (center as i64 + delta.signum() * dist) as usize & !align
                 };
-                f.fill(point(w / 4 + w / 2, dx), point(h / 4, dy), 8, 8, color);
+                f.fill(
+                    point(w / 4 + w / 2, dx, align),
+                    point(h / 4, dy, valign),
+                    8,
+                    8,
+                    color,
+                );
             }
         }
         let l = (w.min(h) - 16) / 4;
@@ -246,15 +419,9 @@ pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64)
         let step = t / (2 * l);
         let (xc, yc) = (w / 4, h / 4 + h / 2);
         let mut bar = |dx: usize, dy: usize| {
-            let x = (xc - dx) & !1;
-            let y = (yc - dy) & !1;
-            f.fill(
-                x,
-                y,
-                even_up(xc + dx) - x,
-                even_up(yc + dy) - y,
-                yuv(0x808080),
-            );
+            let x = (xc - dx) & !align;
+            let y = (yc - dy) & !valign;
+            f.fill(x, y, even_up(xc + dx) - x, up_y(yc + dy) - y, 0x808080);
         };
         if matches!(step, 0 | 2) {
             bar(size, 8);
@@ -268,9 +435,9 @@ pub(super) fn render((w, h): (usize, usize), (num, den): (i32, i32), index: i64)
     }
     f.checker(index as u32);
     if w.min(h) >= 16 {
-        let x = bounce(ticks(55 * (w - 8), 233), w - 8) & !1;
-        let y = bounce(ticks(89 * (h - 8), 233), h - 8) & !1;
-        f.fill(x, y, 8, 8, yuv(0x8000ff));
+        let x = bounce(ticks(55 * (w - 8), 233), w - 8) & !align;
+        let y = bounce(ticks(89 * (h - 8), 233), h - 8) & !valign;
+        f.fill(x, y, 8, 8, 0x8000ff);
     }
     f.caption(ticks(1000, 1) % 86400000, index);
     f.data
@@ -318,6 +485,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn odd_full_resolution_formats() {
+        // 来自原版 testsrc2=s=65x49:r=1:d=1 直接协商格式的像素摘要。
+        for (name, expected) in [
+            ("gray", "1582f4c465fe30e8bf72472994f3bf11"),
+            ("yuva444p", "29700fcb58f5deb60c5e3f42d35414be"),
+            ("yuv444p10le", "4121ff7846297db30d5a3556ecc66150"),
+            ("rgb24", "610fcacc8631eb1a830dddf434c4884e"),
+            ("gbrp", "d07169973b6520293673334c05f97b86"),
+        ] {
+            let pixels = super::render_as(name, (65, 49), (1, 1), 0);
+            assert_eq!(format!("{:x}", Md5::digest(pixels)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn subsampled_alpha_is_full_resolution() {
+        for (name, expected) in [
+            ("yuva420p", "762d0dfcd387bfafaea9db283d73d2e9"),
+            ("yuva422p10le", "83bf7b116c2e97cea8150effa140e5d5"),
+        ] {
+            let frame = super::render_as(name, (64, 48), (1, 1), 0);
+            assert_eq!(format!("{:x}", Md5::digest(frame)), expected);
+        }
+    }
     #[test]
     fn invalid_and_extreme_inputs() {
         for size in [

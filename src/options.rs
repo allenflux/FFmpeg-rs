@@ -26,6 +26,7 @@ pub(crate) struct Job {
     pub extra_input: Option<PathBuf>,
     pub output: PathBuf,
     pub input_fmt: Option<String>,
+    pub exr_layer: Option<String>,
     pub raw: RawInput,
     pub output_fmt: Option<String>,
     pub bitexact: bool,
@@ -287,6 +288,9 @@ impl Job {
                 "-v" | "-loglevel" => {
                     job.quiet =
                         matches!(value()?, "quiet" | "error" | "fatal" | "panic" | "warning")
+                }
+                "-layer" if job.input.as_os_str().is_empty() => {
+                    job.exr_layer = Some(value()?.into())
                 }
                 "-f" if job.input.as_os_str().is_empty() => job.input_fmt = Some(value()?.into()),
                 "-f" => job.output_fmt = Some(value()?.into()),

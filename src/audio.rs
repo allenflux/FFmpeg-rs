@@ -1,4 +1,5 @@
 //! 按包转码音频，每次提交后立即取走可用的帧和包，避免攒下整条音轨。
+pub(crate) mod adpcm;
 
 use crate::convert::AudioResampler;
 use crate::filtergraph::AudioGraph;
@@ -135,6 +136,143 @@ pub(crate) fn register(registry: &mut CodecRegistry) {
     rff_codec_vorbis::register(registry);
 }
 
+// mp4a 的声道数字段常固定为 2。解码协商以 esds 中的 AudioSpecificConfig 为准，
+// 保留原始样本表的时间基，SBR/PS 只改变解码输出的采样率及声道数。
+pub(crate) fn aac_parameters(s: &mut Stream) {
+    if s.codec_id != CodecId::Aac || s.extradata.len() > 65536 {
+        return;
+    }
+    let Ok(config) = rusty_aac::config::parse(&s.extradata) else {
+        return;
+    };
+    let channels = config.channels();
+    if (1..=8).contains(&channels) {
+        // 单声道核在仅声明 SBR 时允许隐式参数立体声，显式单声道轨不扩展。
+        s.channels = if channels == 1 && (config.ps || (config.sbr && s.channels == 2)) {
+            2
+        } else {
+            channels as u16
+        };
+    }
+    let rate = if config.sbr && config.ext_sample_rate != 0 {
+        config.ext_sample_rate
+    } else {
+        config.sample_rate
+    };
+    if (1..=768000).contains(&rate) {
+        s.sample_rate = rate;
+    }
+}
+
+// 对低采样率且未明确标注 SBR 的音轨，最多读取三个有界小包。通过独立索引
+// 读取，不消耗解复用器的第一帧，避免影响后续的定位及时间戳。
+pub(crate) fn implicit_sbr(s: &mut Stream, index: &mut dyn rff_format::SampleIndex) {
+    if s.codec_id != CodecId::Aac || s.sample_rate > 24000 || s.extradata.len() > 65536 {
+        return;
+    }
+    let Ok(config) = rusty_aac::config::parse(&s.extradata) else {
+        return;
+    };
+    if config.sbr || config.sbr_explicitly_absent {
+        return;
+    }
+    let Ok(mut decoder) = rusty_aac::AacDecoder::with_config_bytes(&s.extradata) else {
+        return;
+    };
+    for n in 0..3 {
+        if index.sample_info(s.index, n).is_none_or(|p| p.size > 65536) {
+            return;
+        }
+        let Ok(packet) = index.read_sample(s.index, n) else {
+            return;
+        };
+        if let Ok(pcm) = decoder.decode(&packet.data, None)
+            && pcm.frames() == 2048
+            && Some(pcm.sample_rate) == s.sample_rate.checked_mul(2)
+            && (1..=8).contains(&pcm.channels)
+        {
+            s.sample_rate = pcm.sample_rate;
+            s.channels = pcm.channels;
+            return;
+        }
+    }
+}
+
+// AAC 的首个 FIL 元素可以声明编码器引入的一帧延迟。只读取有完整长度的填充元素，
+// 不能从任意音频载荷中查找字符串，否则普通采样也会被错误丢弃。
+fn faac_priming(data: &[u8]) -> bool {
+    let data = if let Ok(h) = rusty_aac::parse_adts(data) {
+        let Some(payload) = data.get(h.header_len..h.frame_length) else {
+            return false;
+        };
+        payload
+    } else {
+        data
+    };
+    let Some(&first) = data.first() else {
+        return false;
+    };
+    if first >> 5 != 6 {
+        return false;
+    }
+    let len = usize::from((first >> 1) & 15);
+    let (len, offset) = if len == 15 {
+        let Some(&v) = data.get(1) else { return false };
+        (14 + usize::from(((first & 1) << 7) | (v >> 1)), 2)
+    } else {
+        (len, 1)
+    };
+    let Some(body) = data.get(offset..offset + len) else {
+        return false;
+    };
+    if len < 11 || data[offset - 1] & 1 != 0 || body[0] >> 5 != 0 {
+        return false;
+    }
+    let Some(version) = body[2..].strip_prefix(b"libfaac ") else {
+        return false;
+    };
+    let digits = version.iter().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0
+        && version.get(digits) == Some(&b'.')
+        && version.get(digits + 1).is_some_and(u8::is_ascii_digit)
+}
+
+// AAC 的 QMF 分析/合成滤波器在双倍采样率下引入 962 个采样的延迟。
+// 参考原版 libavcodec/aac/aacdec.c。结束时给核解码器提交空谱系数，
+// 使 MDCT 重叠区和 QMF 中的真实信号继续通过原有解码状态输出。
+pub(crate) const SBR_DELAY: usize = 962;
+
+fn drain_spectrum(channels: u16) -> Option<&'static [u8]> {
+    // SCE 或 CPE，元素编号 0，单独的长窗口，max_sfb 为 0，以 ID_END 结束。
+    match channels {
+        1 => Some(&[0, 200, 0, 7]),
+        2 => Some(&[32, 100, 0, 1, 144, 0, 14]),
+        _ => None,
+    }
+}
+
+// 仿照 av_rescale_delta，容器时间基粒度粗于采样时钟时，以前一帧的结束
+// 位置作预测，在当前包允许的半个刻度内夹取。明显跳变则重新对时。
+// 在双倍刻度下用整数计算半格上下界，避免正负时间戳和舍入边界的歧义。
+fn predicted_sample(ts: i64, tb: Rational, rate: u32, previous: f64) -> Option<i64> {
+    let num = i128::from(tb.num) * i128::from(rate);
+    let den = i128::from(tb.den);
+    if num <= den || den <= 0 || previous == 0. {
+        return None;
+    }
+    let ts = i128::from(ts);
+    let prior = i128::from((previous * f64::from(rate)).round() as i64);
+    if ts > -(-prior * den).div_euclid(num) {
+        return None;
+    }
+    let low = ((2 * ts - 1) * num).div_euclid(2 * den);
+    let high = -(-(2 * ts + 1) * num).div_euclid(2 * den);
+    if prior < 2 * low - high || prior > 2 * high - low {
+        return None;
+    }
+    prior.clamp(low, high).try_into().ok()
+}
+
 pub struct Audio {
     decoder: Box<dyn Decoder>,
     raw_s32: Option<(u16, u32)>,
@@ -148,6 +286,9 @@ pub struct Audio {
     // 变采样时，输出侧裁剪必须等滤波器读到前后文再按输出采样索引执行。
     output_trim: Option<(u64, u64)>,
     input_codec: CodecId,
+    first_aac: bool,
+    aac_core: u16,
+    drain_sbr: bool,
     in_time_base: Rational,
     next_time: f64,
     index: usize,
@@ -219,7 +360,9 @@ impl Audio {
         let raw_s32 = (input.codec_id == CodecId::Pcm
             && input.sample_format == Some(SampleFormat::S32))
         .then_some((input.channels, input.sample_rate));
+        let adpcm = adpcm::decoder(input)?;
         let decoded_format = match (input.codec_id, input.sample_format) {
+            _ if adpcm.is_some() => SampleFormat::S16,
             (CodecId::Pcm, Some(SampleFormat::S32 | SampleFormat::S24)) => SampleFormat::S32,
             (CodecId::Flac, _) => {
                 // 解复用器将 FLAC 统一标作浮点，但解码器按 STREAMINFO 选择输出位深。
@@ -327,13 +470,24 @@ impl Audio {
 
         let mut registry = CodecRegistry::new();
         register(&mut registry);
-        let mut decoder = registry
-            .find_decoder(input.codec_id)
-            .map_err(|e| e.to_string())?;
+        let mut decoder = match adpcm {
+            Some(decoder) => decoder,
+            None => registry
+                .find_decoder(input.codec_id)
+                .map_err(|e| e.to_string())?,
+        };
         decoder
             .configure(&CodecParams {
                 codec_id: input.codec_id,
-                sample_rate: input.sample_rate,
+                // ADTS 报头携带核心频率；不能把 SBR 扩展后的输出频率传回核心解码器。
+                sample_rate: if input.codec_id == CodecId::Aac
+                    && input.extradata.is_empty()
+                    && input.time_base == Rational::new(1, 28_224_000)
+                {
+                    0
+                } else {
+                    input.sample_rate
+                },
                 channels: input.channels,
                 sample_format: input.sample_format,
                 extradata: input.extradata.clone(),
@@ -398,6 +552,18 @@ impl Audio {
                 window,
                 output_trim: None,
                 input_codec: input.codec_id,
+                first_aac: input.codec_id == CodecId::Aac,
+                aac_core: if input.codec_id == CodecId::Aac && input.extradata.len() <= 65536 {
+                    rusty_aac::config::parse(&input.extradata)
+                        .ok()
+                        .filter(|c| {
+                            c.sbr || c.sample_rate.checked_mul(2) == Some(input.sample_rate)
+                        })
+                        .map_or(0, |c| c.channels() as u16)
+                } else {
+                    0
+                },
+                drain_sbr: false,
                 in_time_base: input.time_base,
                 next_time: 0.0,
                 index: out_index,
@@ -492,6 +658,14 @@ impl Audio {
                 .send_packet(packet)
                 .map_err(|e| e.to_string())?;
         } else {
+            if !self.done
+                && self.drain_sbr
+                && let Some(spectrum) = drain_spectrum(self.aac_core)
+            {
+                self.decoder
+                    .send_packet(&Packet::from_data(0, spectrum.to_vec()))
+                    .map_err(|e| e.to_string())?;
+            }
             self.decoder.flush();
         }
         let mut packets = Vec::new();
@@ -499,6 +673,37 @@ impl Audio {
         while !self.done {
             match self.decoder.receive_frame() {
                 Ok(Frame::Audio(mut frame)) => {
+                    if std::mem::take(&mut self.first_aac)
+                        && packet.is_some_and(|p| faac_priming(&p.data))
+                    {
+                        continue;
+                    }
+                    if self.input_codec == CodecId::Aac {
+                        if let Some(packet) = packet {
+                            if self.in_time_base == Rational::new(1, 28_224_000)
+                                && let Ok(h) = rusty_aac::parse_adts(&packet.data)
+                            {
+                                self.aac_core =
+                                    if h.sample_rate.checked_mul(2) == Some(frame.sample_rate) {
+                                        h.channels
+                                    } else {
+                                        0
+                                    };
+                            }
+                            self.drain_sbr =
+                                frame.samples == 2048 && drain_spectrum(self.aac_core).is_some();
+                        } else if self.drain_sbr {
+                            frame.pts = None;
+                            frame.samples = frame.samples.min(SBR_DELAY);
+                            if let Some(plane) = frame.planes.first_mut() {
+                                plane.truncate(
+                                    frame.samples
+                                        * frame.format.bytes_per_sample()
+                                        * frame.channels as usize,
+                                );
+                            }
+                        }
+                    }
                     // 高位深 FLAC 和 S24 由解码器展开为归一化 F32。还原成左对齐
                     // 的整数后再进入滤镜和编码器，低位控制码和截位规则均得以保留。
                     if self.integer_decode && frame.format == SampleFormat::F32 {
@@ -594,9 +799,15 @@ impl Audio {
             .map(|p| p as f64 * self.in_time_base.as_f64())
             .filter(|t| t.is_finite())
             .unwrap_or(self.next_time);
-        let t = if self.input_codec == CodecId::Opus
+        let tick = self.in_time_base.as_f64();
+        let t = if self.input_codec == CodecId::Aac
+            && let Some(ts) = frame.pts
+            && let Some(n) = predicted_sample(ts, self.in_time_base, rate, self.next_time)
+        {
+            n as f64 / f64::from(rate)
+        } else if self.input_codec == CodecId::Opus
             && ((self.next_time == 0.0 && pts <= 0.0)
-                || (pts - self.next_time).abs() <= self.in_time_base.as_f64().max(0.001) + 1e-9)
+                || (self.window.0 == 0. && (pts - self.next_time).abs() <= tick.max(0.001) + 1e-9))
         {
             self.next_time
         } else {
@@ -1015,6 +1226,50 @@ mod tests {
 
     fn packet(samples: impl IntoIterator<Item = i16>) -> Packet {
         Packet::from_data(0, samples.into_iter().flat_map(i16::to_le_bytes).collect())
+    }
+
+    #[test]
+    fn aac_container_and_priming_metadata() {
+        let mut stream = Stream::new(0, CodecId::Aac);
+        stream.channels = 2;
+        stream.extradata = vec![0x12, 0x08];
+        aac_parameters(&mut stream);
+        assert_eq!((stream.channels, stream.sample_rate), (1, 44100));
+        stream.extradata = vec![0x13, 0x90, 0x56, 0xe5, 0xa0];
+        aac_parameters(&mut stream);
+        assert_eq!((stream.channels, stream.sample_rate), (2, 44100));
+        let payload = b"\xde\x04\0\0libfaac 1.28\0\0";
+        assert!(faac_priming(payload));
+        for i in 0..payload.len() {
+            assert!(!faac_priming(&payload[..i]));
+        }
+        assert!(!faac_priming(b"\xde\x04\0\0libfaac 1.xx\0\0"));
+        assert!(!faac_priming(b"\0\x04\0\0libfaac 1.28\0\0"));
+    }
+
+    #[test]
+    fn coarse_packet_clock_preserves_samples_and_resets_at_gaps() {
+        let ms = Rational::new(1, 1000);
+        let aligned = |ts, prev| predicted_sample(ts, ms, 48000, f64::from(prev) / 48000.);
+        assert_eq!(aligned(29, 1408), Some(1408));
+        assert_eq!(aligned(50, 2432), Some(2424));
+        assert_eq!(aligned(-50, -2432), Some(-2424));
+        assert_eq!(aligned(100, 2432), None);
+        assert_eq!(aligned(i64::MIN, 2432), None);
+        assert_eq!(aligned(i64::MAX, 2432), None);
+    }
+
+    #[test]
+    fn aac_draining_uses_a_valid_empty_core_block() {
+        // 空谱块只为取回前一帧重叠区，在干净的状态下应解成完整的零值核心帧。
+        for (channels, asc) in [(1, [0x12, 0x08]), (2, [0x12, 0x10])] {
+            let mut dec = rusty_aac::AacDecoder::with_config_bytes(&asc).unwrap();
+            let out = dec.decode(drain_spectrum(channels).unwrap(), None).unwrap();
+            assert_eq!((out.channels, out.frames()), (channels, 1024));
+            assert!(out.samples.iter().all(|v| *v == 0.));
+        }
+        assert_eq!(drain_spectrum(0), None);
+        assert_eq!(drain_spectrum(6), None);
     }
 
     #[test]

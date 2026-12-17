@@ -4,6 +4,7 @@ mod annexb;
 mod checksum;
 mod coded;
 mod concat;
+mod dds;
 mod file_size;
 mod frame_limit;
 mod hls;
@@ -11,10 +12,13 @@ pub(crate) mod inputs;
 mod movie;
 pub(crate) mod mux;
 mod nut;
+mod openexr;
 pub(crate) mod pixels;
+mod psd;
 pub(crate) mod raw;
 mod sine;
 mod staging;
+mod still;
 mod testsrc2;
 use staging::Staging;
 pub(crate) mod webm;
@@ -165,6 +169,13 @@ fn input_probed(
     if job.raw.fps.is_some() && job.input_fmt.as_deref() != Some("image2") {
         return Err("输入帧率只适用于裸视频和图片序列".into());
     }
+    if let Some(format) = crate::audio::adpcm::detect(job.input_fmt.as_deref(), &head[..n]) {
+        job.access.format(format)?;
+        return Ok((
+            crate::audio::adpcm::open(file, job, format, &head[..n])?,
+            false,
+        ));
+    }
     if matches!(job.input_fmt.as_deref(), None | Some("aac"))
         && let Some(offset) = audio_seek::adts_offset(&head[..n])
     {
@@ -184,9 +195,15 @@ fn input_probed(
         })
         .ok_or("无法识别输入格式")?;
     job.access.format(fmt)?;
-    if job.input_seek && (job.seek_flags != 0 || job.noaccurate_seek) {
+    if !matches!(fmt, "mov" | "mp4")
+        && job.input_seek
+        && (job.seek_flags != 0 || job.noaccurate_seek)
+    {
         let len = file.metadata()?.len();
         timing.init(fmt, &mut file, &head[..n], len)?;
+        if fmt == "flv" && job.noaccurate_seek {
+            timing.locate_flv(&mut file, &head[..n], len, job.start)?;
+        }
     }
     if fmt == "caf" && n >= 52 && head.starts_with(b"caff") && &head[28..32] == b"opus" {
         let len = file.metadata()?.len();
@@ -199,6 +216,10 @@ fn input_probed(
     let mp4 = matches!(fmt, "mp4" | "mov");
     if mp4 {
         crate::avformat::check_mp4_budget(&mut file, &job.access)?;
+        if !job.no_audio && job.audio.as_deref() != Some("copy") {
+            let len = file.metadata()?.len();
+            timing.init(fmt, &mut file, &head[..n], len)?;
+        }
     }
     // 对会把整个输入读入内存的容器实行额外限制。MP4 和 MKV 使用可寻址索引。
     if !matches!(
@@ -772,7 +793,13 @@ fn execute(mut job: Job) -> Result<()> {
     ) || matches!(ext.as_str(), "m4a" | "mka");
     let mut periods = vec![];
     let mut timing = Timing::default();
-    let (mut demux, mut mp4) = if pixels::accepts(&job, fmt) {
+    let image = still::detect(&job);
+    if image != Some("exr_pipe") && job.exr_layer.is_some() {
+        return Err("-layer 仅适用于 EXR 输入".into());
+    }
+    let (mut demux, mut mp4) = if let Some(image) = image {
+        still::open(&mut job, fmt, image)?
+    } else if pixels::accepts(&job, fmt) {
         pixels::open(&mut job, fmt)?
     } else if job.raw.pgmyuv
         || (job.raw.layout.is_some() && job.raw.format.is_none())
@@ -786,6 +813,43 @@ fn execute(mut job: Job) -> Result<()> {
     };
     let mut streams = demux.read_header()?;
     job.access.header(&streams)?;
+    if mp4
+        && !job.no_audio
+        && job.audio.as_deref() != Some("copy")
+        && let Some(index) = demux.sample_index()
+    {
+        for stream in &mut streams {
+            crate::audio::aac_parameters(stream);
+        }
+        if let Some(stream) = streams.iter_mut().find(|s| s.codec_id == CodecId::Aac) {
+            crate::audio::implicit_sbr(stream, index);
+        }
+        timing.select_aac(&streams, index);
+    }
+    // OpusHead 只记录送入编码器前的采样率，解码及 pre-skip 始终使用 48 kHz 时钟。
+    let mut opus_rates = Vec::new();
+    if !job.no_audio && job.audio.as_deref() != Some("copy") {
+        for stream in &mut streams {
+            if stream.codec_id == CodecId::Opus && stream.extradata.starts_with(b"OpusHead") {
+                if stream.sample_rate != 0 && stream.sample_rate != 48000 {
+                    opus_rates.push((stream.index, stream.sample_rate));
+                }
+                stream.sample_rate = 48000;
+            }
+        }
+    }
+    if timing.format == Some("matroska") && !job.no_audio && job.audio.as_deref() != Some("copy") {
+        if let Some(index) = demux.sample_index() {
+            if job.noaccurate_seek {
+                timing.locate_mkv(&streams, index, job.start);
+            }
+        } else {
+            // 畸形或不可寻址的输入只尝试扫描一次，不能逐包重建整份索引。
+            timing.format = None;
+        }
+    } else if timing.format == Some("matroska") {
+        timing.format = None;
+    }
     for s in &streams {
         if s.media_type == MediaType::Video && job.video.as_deref() != Some("copy") {
             job.access
@@ -1188,6 +1252,22 @@ fn execute(mut job: Job) -> Result<()> {
             Err(Error::Eof) => break,
             Err(e) => return Err(e.into()),
         };
+        if timing.format == Some("matroska")
+            && let Some(s) = streams.get(p.stream_index)
+            && s.codec_id == CodecId::Aac
+            && s.sample_rate > 0
+            && let Some(index) = demux.sample_index()
+        {
+            timing.correct_mkv(s, index, &mut p);
+        }
+        // Matroska 把 DiscardPadding 换算成轨道采样数，需再换算到解码时钟。
+        if p.discard_padding > 0
+            && let Some((_, rate)) = opus_rates.iter().find(|(id, _)| *id == p.stream_index)
+        {
+            let hz = u64::from(*rate);
+            p.discard_padding =
+                ((u64::from(p.discard_padding) * 48000 + hz / 2) / hz).try_into()?;
+        }
         if let Some(Some((pts, valid))) = tails.get(p.stream_index)
             && p.pts == Some(*pts)
         {
@@ -1262,7 +1342,11 @@ fn execute(mut job: Job) -> Result<()> {
         let signal_empty = job.input_fmt.as_deref() == Some("lavfi")
             && streams[ch.source].nb_frames == Some(0)
             && checksum::Kind::parse(fmt).is_some();
-        if ch.written == 0 && !raw_empty && !full && !empty_copy && !signal_empty {
+        // 多轨音效库可能在最后一条轨道的完整头部之后截断。允许已确认无包的空轨道。
+        let audio_empty = streams[ch.source].media_type == MediaType::Audio
+            && streams[ch.source].nb_frames == Some(0)
+            && streams[ch.source].duration == Some(0);
+        if ch.written == 0 && !raw_empty && !full && !empty_copy && !signal_empty && !audio_empty {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }
     }

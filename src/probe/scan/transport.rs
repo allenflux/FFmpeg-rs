@@ -4,13 +4,48 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(super) struct Program {
+pub(in crate::probe) struct Program {
     pub id: u16,
     pub pmt: u16,
     pub pcr: u16,
     pub service: Option<(String, String)>,
     pub pids: Vec<u16>,
+    latm: BTreeSet<u16>,
     pub opus: Option<(u16, u16)>,
+}
+
+impl Program {
+    pub(in crate::probe) fn adjust_codec(&self, pid: u16, row: &mut Row) {
+        if self.latm.contains(&pid) {
+            for (key, val) in &mut row.0 {
+                if *key == "codec_name" {
+                    *val = json!("aac_latm");
+                }
+            }
+        }
+    }
+}
+
+pub(in crate::probe) fn matches(
+    programs: &[Program],
+    pids: &[u16],
+    i: usize,
+    select: &Selection,
+    kind: &str,
+    ordinal: &mut usize,
+) -> bool {
+    select.program.is_none_or(|id| {
+        programs
+            .iter()
+            .any(|p| p.id == id && pids.get(i).is_some_and(|v| p.pids.contains(v)))
+    }) && select.matches_member(kind, ordinal)
+}
+
+// 录制起点可能在传输包中间，必须依据连续同步字节定位，避免把负载里的 0x47 识别为包头。
+pub(in crate::probe) fn sync(data: &[u8]) -> usize {
+    (0..188)
+        .find(|i| (0..3).all(|n| data.get(i + n * 188) == Some(&0x47)))
+        .unwrap_or(0)
 }
 
 fn pair(data: &[u8]) -> u16 {
@@ -74,6 +109,9 @@ fn parse(
             };
             while data.len() >= 5 && p.pids.len() < 256 {
                 let elementary = pid(&data[1..]);
+                if data[0] == 0x11 {
+                    p.latm.insert(elementary);
+                }
                 if !p.pids.contains(&elementary) {
                     p.pids.push(elementary);
                 }
@@ -105,14 +143,34 @@ fn parse(
 }
 
 pub(super) fn programs(file: &mut File) -> io::Result<(Vec<Program>, Vec<u16>)> {
-    let mut programs = BTreeMap::new();
-    let mut services = BTreeMap::new();
-    let mut pending = BTreeMap::<u16, Vec<u8>>::new();
     let mut data = Vec::new();
     file.rewind()?;
     file.take((crate::limits::memory_bytes() / 128).min(1 << 20) as u64)
         .read_to_end(&mut data)?;
-    for pkt in data.as_chunks::<188>().0 {
+    Ok(tables(&data))
+}
+
+pub(in crate::probe) fn has_epg(data: &[u8]) -> bool {
+    data[sync(data)..].as_chunks::<188>().0.iter().any(|pkt| {
+        if pkt[0] != 0x47 || pid(&pkt[1..]) != 18 || pkt[1] & 0xc0 != 0x40 || pkt[3] & 0x10 == 0 {
+            return false;
+        }
+        let offset = if pkt[3] & 0x20 != 0 {
+            5 + usize::from(pkt[4])
+        } else {
+            4
+        };
+        pkt.get(offset)
+            .and_then(|n| pkt.get(offset + 1 + usize::from(*n)))
+            .is_some_and(|id| (0x4e..=0x6f).contains(id))
+    })
+}
+
+pub(in crate::probe) fn tables(data: &[u8]) -> (Vec<Program>, Vec<u16>) {
+    let mut programs = BTreeMap::new();
+    let mut services = BTreeMap::new();
+    let mut pending = BTreeMap::<u16, Vec<u8>>::new();
+    for pkt in data[sync(data)..].as_chunks::<188>().0 {
         if pkt[0] != 0x47 || pkt[1] & 0x80 != 0 || pkt[3] & 0x10 == 0 {
             continue;
         }
@@ -161,12 +219,67 @@ pub(super) fn programs(file: &mut File) -> io::Result<(Vec<Program>, Vec<u16>)> 
             break;
         }
     }
+    // 有些广播流将 LATM 声明成普通 AAC，需结合 PES 起始载荷中的 LOAS 同步字识别。
+    let mut latm = BTreeSet::new();
+    for pkt in data[sync(data)..].as_chunks::<188>().0 {
+        if pkt[0] != 0x47 || pkt[1] & 0xc0 != 0x40 || pkt[3] & 0xd0 != 0x10 {
+            continue;
+        }
+        let offset = if pkt[3] & 0x20 != 0 {
+            5 + usize::from(pkt[4])
+        } else {
+            4
+        };
+        if let Some(pes) = pkt.get(offset..)
+            && pes.len() >= 9
+            && pes.starts_with(&[0, 0, 1])
+            && (0xc0..=0xdf).contains(&pes[3])
+            && let Some([0x56, b, ..]) = pes.get(9 + usize::from(pes[8])..)
+            && b & 0xe0 == 0xe0
+        {
+            latm.insert(pid(&pkt[1..]));
+        }
+    }
     let mut ids = Vec::new();
     for p in programs.values_mut() {
         p.service = services.remove(&p.id);
+        p.latm.extend(p.pids.iter().filter(|v| latm.contains(v)));
         ids.extend_from_slice(&p.pids);
     }
-    Ok((programs.into_values().collect(), ids))
+    (programs.into_values().collect(), ids)
+}
+
+// 读完节目表后回到首个完整传输包。只缓存原始 PAT 和 PMT，不复制之前的媒体负载。
+pub(super) fn replay(
+    mut file: File,
+    programs: &[Program],
+) -> io::Result<impl Read + Send + Sync + use<>> {
+    let mut head = [0; 564];
+    let n = file.read(&mut head)?;
+    let offset = sync(&head[..n]) as u64;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut headers = Vec::new();
+    if let Some(program) = programs.first() {
+        let mut reader = std::io::BufReader::new(&mut file);
+        let mut pkt = [0; 188];
+        for _ in 0..(crate::limits::memory_bytes() / 128).min(1 << 20) / 188 {
+            if reader.read_exact(&mut pkt).is_err() {
+                break;
+            }
+            if pkt[0] != 0x47 || pkt[1] & 0xc0 != 0x40 || pkt[3] & 0xd0 != 0x10 {
+                continue;
+            }
+            let id = pid(&pkt[1..]);
+            if id == 0 && headers.is_empty() {
+                headers.extend_from_slice(&pkt);
+            } else if id == program.pmt && !headers.is_empty() {
+                headers.extend_from_slice(&pkt);
+                break;
+            }
+        }
+    }
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    Ok(std::io::Cursor::new(headers).chain(std::io::BufReader::new(file)))
 }
 
 pub(super) use crate::media::adts::Adts;
@@ -186,11 +299,14 @@ pub(super) struct Timeline {
 impl Timeline {
     pub fn read(file: &mut File) -> io::Result<Self> {
         file.rewind()?;
+        let mut head = [0; 564];
+        let n = file.read(&mut head)?;
+        let mut pos = sync(&head[..n]) as u64;
+        file.seek(std::io::SeekFrom::Start(pos))?;
         let mut io = std::io::BufReader::new(file);
         let mut timeline = Self::default();
         let mut pkt = [0; 188];
         let mut left = (crate::limits::memory_bytes() / 2048).min(524288);
-        let mut pos = 0u64;
         while left != 0 {
             if let Err(err) = io.read_exact(&mut pkt) {
                 if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -425,5 +541,45 @@ impl rff_format::Demuxer for OpusTs {
         }
         self.next_pts = pts.saturating_add(pkt.duration);
         Ok(pkt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_selection_counts_members_before_applying_ordinal() {
+        let programs = [Program {
+            id: 42,
+            pids: vec![8, 9, 10],
+            ..Default::default()
+        }];
+        let selector = Selection::parse("p:0x2a:v:1").unwrap();
+        let mut ordinal = 0;
+        let pids = [7, 8, 9, 10];
+        for (i, kind) in ["video", "audio", "video", "video"].into_iter().enumerate() {
+            assert_eq!(
+                matches(&programs, &pids, i, &selector, kind, &mut ordinal),
+                i == 3
+            );
+        }
+        assert_eq!(ordinal, 2);
+        assert!(Selection::parse("p:bad:v").is_err());
+    }
+
+    #[test]
+    fn epg_needs_a_complete_eit_header_after_alignment() {
+        let mut data = vec![0xff; 3 * 188 + 17];
+        data[0] = 0x47;
+        for chunk in data[17..].as_chunks_mut::<188>().0 {
+            chunk[..6].copy_from_slice(&[0x47, 0x40, 0x12, 0x10, 0, 0x4e]);
+        }
+        assert_eq!(sync(&data), 17);
+        assert!(has_epg(&data));
+        for chunk in data[17..].as_chunks_mut::<188>().0 {
+            chunk[4] = 0xff;
+        }
+        assert!(!has_epg(&data));
     }
 }

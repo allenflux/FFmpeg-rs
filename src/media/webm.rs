@@ -2,7 +2,7 @@
 //! 从有界探测窗口提取原始精度，避免把 30000/1001 fps 误认为每帧正好 33 ms。
 use rff_core::Rational;
 
-fn number(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn number(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 8 {
         return None;
     }
@@ -11,7 +11,7 @@ fn number(bytes: &[u8]) -> Option<u64> {
 
 // EBML 元素 ID 保留长度标记，长度值去掉标记。标量缺损时放弃该字段，
 // 只有文件头外层的 Segment 才允许跨越探测边界或使用未知长度。
-fn elements(mut bytes: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+pub(crate) fn elements(mut bytes: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     std::iter::from_fn(move || {
         let n = bytes.first()?.leading_zeros() as usize + 1;
         if n > 4 {
@@ -34,7 +34,7 @@ fn elements(mut bytes: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     })
 }
 
-fn find(bytes: &[u8], key: u32) -> Option<&[u8]> {
+pub(crate) fn find(bytes: &[u8], key: u32) -> Option<&[u8]> {
     elements(bytes).find_map(|(id, b)| (id == key).then_some(b))
 }
 

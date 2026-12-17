@@ -32,7 +32,10 @@ pub(super) struct Track {
     default_duration: u32,
     pub bytes: Option<u64>,
     pub codec: Option<[u8; 4]>,
+    references: Vec<u32>,
+    pub extra_size: Option<u64>,
     pub layer_bytes: Option<u64>,
+    pub side_data: Vec<([u8; 4], Vec<u8>)>,
     pub handler: Option<String>,
 }
 
@@ -140,6 +143,120 @@ impl Index {
         Ok(index)
     }
 
+    pub(super) fn groups(
+        &self,
+        opts: &super::Options,
+        report: &mut super::Report,
+    ) -> io::Result<()> {
+        use super::{Map, Row};
+        if self.tracks.is_empty() {
+            return Ok(());
+        }
+        opts.access.count(self.order.len())?;
+        if !self.tracks.values().any(|t| !t.references.is_empty()) {
+            return Ok(());
+        }
+        if self.order.len() != self.tracks.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut pairs = Vec::<(u32, Vec<u32>)>::new();
+        let mut seen = BTreeMap::new();
+        for &id in &self.order {
+            let track = &self.tracks[&id];
+            for &target in &track.references {
+                let Some(other) = self.tracks.get(&target) else {
+                    continue;
+                };
+                if target == id {
+                    continue;
+                }
+                let pos = *seen.entry(target).or_insert_with(|| {
+                    pairs.push((target, vec![target]));
+                    pairs.len() - 1
+                });
+                let list = &mut pairs[pos].1;
+                // 数据轨道作为视频的附加描述，时间码引用则由视频指向时间码。
+                if !list.contains(&id) {
+                    if other.codec == Some(*b"tmcd") {
+                        list.insert(list.len() - 1, id);
+                    } else {
+                        list.push(id);
+                    }
+                }
+            }
+        }
+        if let Some(row) = &mut report.format {
+            for (key, val) in &mut row.0 {
+                match *key {
+                    "nb_stream_groups" => *val = pairs.len().into(),
+                    "nb_streams" if !pairs.is_empty() => *val = self.order.len().into(),
+                    _ => {}
+                }
+            }
+        }
+        if !opts.group.enabled() && !opts.group_stream.enabled() {
+            return Ok(());
+        }
+        let mut ordinal = 0;
+        let mut selected = BTreeMap::new();
+        for (idx, &id) in self.order.iter().enumerate() {
+            let track = &self.tracks[&id];
+            let (kind, codec) = match track.codec.as_ref() {
+                Some(b"av01") => ("video", "av1"),
+                Some(b"avc1" | b"avc3") => ("video", "h264"),
+                Some(b"hvc1" | b"hev1" | b"dvhe" | b"dvh1") => ("video", "hevc"),
+                Some(b"dvc " | b"dvcp" | b"dvpp" | b"dv5n" | b"dv5p") => ("video", "dvvideo"),
+                Some(b"it35") => ("data", "itut_t35"),
+                Some(b"tmcd") => ("data", "unknown"),
+                Some(b"mp4a") => ("audio", "aac"),
+                Some(b"sowt") => ("audio", "pcm_s16le"),
+                _ => ("unknown", "unknown"),
+            };
+            if opts.select.matches(kind, &mut ordinal) {
+                selected.insert(id, (idx, kind, codec));
+            }
+        }
+        let mut budget = crate::limits::memory_bytes() / 64;
+        for (idx, (id, members)) in pairs.into_iter().enumerate() {
+            budget = budget
+                .checked_sub((1 + members.len()) * 1024)
+                .ok_or(io::ErrorKind::OutOfMemory)?;
+            let mut row = Row::default();
+            row.add("index", idx);
+            row.add("id", format!("0x{id:x}"));
+            row.add("nb_streams", members.len());
+            row.add("type", "Track Reference");
+            row.finish(&opts.group, Map::new(), Map::new());
+            let mut rows = Vec::new();
+            if opts.group_stream.enabled() {
+                for member in members {
+                    let Some(&(index, kind, codec)) = selected.get(&member) else {
+                        continue;
+                    };
+                    let track = &self.tracks[&member];
+                    let mut item = Row::default();
+                    item.add("index", index);
+                    item.add("codec_name", codec);
+                    item.add("codec_type", kind);
+                    if let Some(tag) = track.codec {
+                        item.add(
+                            "codec_tag_string",
+                            String::from_utf8_lossy(&tag).into_owned(),
+                        );
+                    }
+                    item.add("id", format!("0x{member:x}"));
+                    if let Some(size) = track.extra_size {
+                        item.add("extradata_size", size);
+                    }
+                    item.finish(&opts.group_stream, Map::new(), Map::new());
+                    rows.push(item);
+                }
+            }
+            report.groups.push((row, rows));
+        }
+        Ok(())
+    }
+
     pub fn by_stream(&self, stream: &rff_format::Stream) -> Option<&Track> {
         let track = self.tracks.get(self.order.get(stream.index)?)?;
         // 解复用器可能跳过不支持的轨道，不能把前一轨的帧数套给下一轨。
@@ -206,11 +323,45 @@ impl Index {
                 b"moov" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"moof" if depth < 6 => {
                     self.scan(file, start, pos, depth + 1, track, budget)?;
                 }
+                b"tref" if depth == 2 => {
+                    // 每个引用子盒含一个或多个大端轨道 ID，必须在读完所有轨道后再解析引用。
+                    let mut offset = start;
+                    while pos - offset >= 8 && *budget > 0 {
+                        *budget -= 1;
+                        file.seek(SeekFrom::Start(offset))?;
+                        file.read_exact(&mut data[..8])?;
+                        let n = u64::from(number(&data, 0));
+                        if n < 8 || n > pos - offset || n % 4 != 0 {
+                            break;
+                        }
+                        if matches!(&data[4..8], b"tmcd" | b"cdsc" | b"rndr") {
+                            for _ in 0..(n - 8) / 4 {
+                                if track.references.len() >= 256 || *budget == 0 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::OutOfMemory,
+                                        "轨道引用超过探测预算",
+                                    ));
+                                }
+                                *budget -= 1;
+                                file.read_exact(&mut data[..4])?;
+                                track.references.push(number(&data, 0));
+                            }
+                        }
+                        offset += n;
+                    }
+                }
                 b"udta" if depth == 1 => {
                     self.scan(file, start, pos, depth + 1, track, budget)?;
                 }
                 b"meta" if depth == 2 && len >= 4 => {
-                    self.scan(file, start + 4, pos, depth + 1, track, budget)?;
+                    // QuickTime 的 meta 直接从 hdlr 盒开始，ISO 版本另有四字节版本与标记。
+                    file.read_exact(&mut data[..len])?;
+                    let skip = if len >= 8 && &data[4..8] == b"hdlr" {
+                        0
+                    } else {
+                        4
+                    };
+                    self.scan(file, start + skip, pos, depth + 1, track, budget)?;
                 }
                 b"ilst" if depth == 3 => {
                     self.scan(file, start, pos, depth + 1, track, budget)?;
@@ -418,8 +569,29 @@ impl Index {
                     track.codec = data[12..16].try_into().ok();
                     // 多层 HEVC 把附加的参数集存放在 lhvC。普通视频样本描述头是 86 字节。
                     let size = u64::from(number(&data, 8));
-                    if matches!(&data[12..16], b"hvc1" | b"hev1")
-                        && size >= 86
+                    if size <= pos - start - 8 {
+                        match &data[12..16] {
+                            b"it35" if size >= 17 => {
+                                file.read_exact(&mut data[16..25])?;
+                                if u64::from(data[24]) <= size - 17 {
+                                    track.extra_size = Some(u64::from(data[24]));
+                                }
+                            }
+                            b"tmcd" if size > 16 => track.extra_size = Some(size - 16),
+                            _ => {}
+                        }
+                    }
+                    if matches!(
+                        &data[12..16],
+                        b"hvc1"
+                            | b"hev1"
+                            | b"avc1"
+                            | b"avc3"
+                            | b"vp09"
+                            | b"av01"
+                            | b"dvh1"
+                            | b"dvhe"
+                    ) && size >= 86
                         && size <= pos - start - 8
                     {
                         let end = start + 8 + size;
@@ -434,7 +606,22 @@ impl Index {
                                 break;
                             }
                             match &data[4..8] {
-                                b"hvcC" if n >= 8 + 23 => base = true,
+                                b"hvcC" if n >= 8 + 23 => {
+                                    base = true;
+                                    track.extra_size = Some(n - 8);
+                                }
+                                b"av1C" | b"avcC" if n > 8 => track.extra_size = Some(n - 8),
+                                b"amve" | b"st3d" | b"sv3d" | b"dvcC" | b"dvvC" | b"dvwC"
+                                | b"hvcE"
+                                    if n <= 4104 =>
+                                {
+                                    let tag = [data[4], data[5], data[6], data[7]];
+                                    if !track.side_data.iter().any(|(t, _)| *t == tag) {
+                                        let mut payload = vec![0; (n - 8) as usize];
+                                        file.read_exact(&mut payload)?;
+                                        track.side_data.push((tag, payload));
+                                    }
+                                }
                                 // 只合并六字节配置头之后的数组，不重复计算头本身。
                                 b"lhvC" if base && n >= 8 + 6 => {
                                     track.layer_bytes =

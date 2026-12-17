@@ -86,6 +86,20 @@ impl Display {
 // 噪点等难压缩画面继续用原始数据。原始长度由解码器核对的行跨度和高度确定。
 fn pack(plane: &mut Vec<u8>) {
     let cap = plane.len() / 4;
+    // 每次像素值改变都至少需要一个输出字节。先分块统计这个下界，
+    // 让编译器向量化相邻字节比较，避免在高噪声平面逐字节试写再丢弃。
+    if plane.len() >= 16384 {
+        let mut changes = 0;
+        for block in plane.chunks(8192) {
+            changes += block
+                .windows(2)
+                .map(|pair| usize::from(pair[0] != pair[1]))
+                .sum::<usize>();
+            if changes > cap {
+                return;
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut start = 0;
     while start < plane.len() {
@@ -141,6 +155,25 @@ fn unpack(plane: &mut Vec<u8>, len: usize) -> MediaResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_planes_across_noise_cutoff() {
+        for len in [16383, 16384, 16385, 32771] {
+            for pattern in [1, 4, 16, 255, 8192] {
+                let input: Vec<_> = (0..len).map(|i| ((i / pattern) % 256) as u8).collect();
+                let mut data = input.clone();
+                pack(&mut data);
+                if pattern == 1 {
+                    assert_eq!(data, input);
+                }
+                if pattern >= 16 {
+                    assert!(data.len() <= len / 4);
+                }
+                unpack(&mut data, len).unwrap();
+                assert_eq!(data, input);
+            }
+        }
+    }
 
     #[test]
     fn runs_and_literals_roundtrip() {

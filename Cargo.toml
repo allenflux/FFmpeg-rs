@@ -24,6 +24,7 @@ path = "src/bin/ffprobe.rs"
 
 [dependencies]
 rustfft = "=6.4.1"
+exr = { version = "=1.74.3", default-features = false }
 aes = "0.8"
 camellia = "0.1"
 cast5 = "0.11"
@@ -44,7 +45,9 @@ rff-codec-h264 = { version = "=0.3.33", default-features = false }
 oxideav-h264 = "=0.2.1"
 oxideav-core = "=0.1.44"
 rusty_h264-decoder = { version = "=0.17.4", default-features = false, features = ["std"] }
-rusty_h264-encoder = { version = "=0.17.4", default-features = false, features = ["std"] }
+# 0.17.4 的 asm 是沿用的特性名。该版本的 accel 只使用 Rust 的架构内建函数，
+# 不调用汇编器或外部编解码库。其他架构保留标量实现。
+rusty_h264-encoder = { version = "=0.17.4", default-features = false, features = ["std", "asm"] }
 rusty_h264-common = { version = "=0.17.4", default-features = false, features = ["std"] }
 rff-codec-hevc = "=0.2.34"
 rusty_h265 = "=0.8.0"
@@ -105,3 +108,10 @@ mini-cuda = "0.1"
 # rff-io 0.9.9 固定了旧系列。保留调用接口并切换实际 TLS 提供方。
 [patch.crates-io]
 rustls-rustcrypto = { path = "src/tls-provider" }
+
+# 仅在发行构建中合并两个 H.264 热点库的代码生成单元，便于编译器跨模块内联。
+[profile.release.package.oxideav-h264]
+codegen-units = 1
+
+[profile.release.package.rusty_h264-encoder]
+codegen-units = 1

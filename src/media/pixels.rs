@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 把测试信号、PGMYUV 序列和裸图像按给定采样率送入现有的分发、校验和封装路径。
 use super::*;
-use crate::convert::pixels::{Format, Image, Size};
+use crate::convert::pixels::{Effect, Format, Image, Size, Window};
 use rff_core::Rational;
 mod cadence;
+mod graph;
 use cadence::Cadence;
 
 fn kernel(name: &str) -> bool {
@@ -14,6 +15,9 @@ fn kernel(name: &str) -> bool {
 }
 
 pub(crate) fn signal(spec: &str) -> bool {
+    if spec.starts_with("color=") && spec.contains(';') {
+        return true;
+    }
     matches!(
         spec.split(['=', ',']).next(),
         Some("rgbtestsrc" | "yuvtestsrc" | "testsrc2" | "nullsrc")
@@ -41,6 +45,7 @@ pub(super) fn accepts(job: &Job, fmt: &str) -> bool {
                     matches!(f, "" | "scale" | "pixdesctest")
                         || f.starts_with("removegrain=")
                         || f.starts_with("fillborders=")
+                        || Effect::accepts(f.split('=').next().unwrap_or_default())
                         || kernel(f.split('=').next().unwrap_or_default())
                         || f.starts_with("geq=")
                         || matches!(f, "swapuv" | "swapuv=")
@@ -53,8 +58,10 @@ pub(super) fn accepts(job: &Job, fmt: &str) -> bool {
 }
 
 enum Input {
+    Joined(Box<graph::Graph>),
     Pattern(Cadence, Option<usize>),
     Signal(Vec<u8>),
+    Bars(Box<Image>),
     Raw(File, usize),
     Sequence(String, Option<Vec<u8>>, usize),
 }
@@ -65,11 +72,16 @@ struct Pixels {
     src: Format,
     size: Size,
     steps: Vec<Step>,
+    window: Option<(Vec<Step>, Box<Window>)>,
 }
 enum Step {
+    Flip(bool),
+    Geometry(crate::convert::pixels::Geometry),
     Scale(Format, Size, bool, bool),
     PixDesc(Format, Size),
     SwapUv,
+    Effect(Box<Effect>, usize),
+    Window(Box<Window>),
     RemoveGrain(crate::filtergraph::grain::Grain),
     FillBorders(crate::convert::pixels::FillBorders),
     Geq(crate::convert::pixels::Geq),
@@ -98,15 +110,42 @@ fn chain(
 ) -> Result<(Format, Size)> {
     let mut ordered = true;
     let mut pending = false;
-    for filter in spec.split(',').filter(|v| !v.is_empty()) {
+    let mut limited = false;
+    for filter in spec
+        .replace("\\,", "\0")
+        .split(',')
+        .filter(|v| !v.is_empty())
+    {
+        let filter = filter.replace("\0", ",");
+        let filter = filter.as_str();
         if steps.len() >= 32 {
             return Err("像素滤镜过多".into());
         }
         let (name, args) = filter.split_once('=').unwrap_or((filter, ""));
         if kernel(name)
+            || Effect::accepts(name)
             || matches!(
                 name,
-                "pixdesctest" | "swapuv" | "removegrain" | "fillborders" | "geq" | "null" | "copy"
+                "tpad"
+                    | "untile"
+                    | "atadenoise"
+                    | "deflicker"
+                    | "amplify"
+                    | "setparams"
+                    | "hflip"
+                    | "vflip"
+                    | "pad"
+                    | "crop"
+                    | "swaprect"
+                    | "transpose"
+                    | "perms"
+                    | "pixdesctest"
+                    | "swapuv"
+                    | "removegrain"
+                    | "fillborders"
+                    | "geq"
+                    | "null"
+                    | "copy"
             )
         {
             if pending {
@@ -115,9 +154,51 @@ fn chain(
                 pending = false;
             }
             match (name, args) {
+                ("tpad" | "untile" | "atadenoise" | "deflicker" | "amplify", opts) => {
+                    let filter = Window::parse(name, opts, fmt, size)?;
+                    size = filter.output_size(size);
+                    steps.push(Step::Window(Box::new(filter)));
+                }
+                (name, opts) if Effect::accepts(name) => {
+                    let required = Effect::input_format(name, opts, fmt)?;
+                    if required.name() != fmt.name() {
+                        steps.push(Step::Scale(required, size, true, true));
+                        fmt = required;
+                    }
+                    let mut effect = Effect::parse(name, opts, fmt)?;
+                    if let Effect::Limit { limited: tag, .. } = &mut effect {
+                        *tag = limited;
+                    }
+                    // 历史帧实际保存的是解包后的 u16 分量。按整条链累计，避免重复滤镜绕过预算。
+                    let cache = if effect.keeps_frame() {
+                        fmt.bytes(size)?.checked_mul(2).ok_or("历史帧大小溢出")?
+                    } else {
+                        0
+                    };
+                    let cached = steps
+                        .iter()
+                        .map(|s| match s {
+                            Step::Effect(_, n) => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>();
+                    if cache > (crate::limits::memory_bytes() / 4).saturating_sub(cached) {
+                        return Err("背景帧缓存超出预算".into());
+                    }
+                    steps.push(Step::Effect(Box::new(effect), cache));
+                }
                 (name, opts) if kernel(name) => steps.push(Step::Kernel(Box::new(
                     crate::convert::pixels::Kernel::parse(name, opts)?,
                 ))),
+                ("setparams", "range=limited" | "range=tv" | "range=mpeg") => limited = true,
+                ("setparams", "range=full" | "range=pc" | "range=jpeg") => limited = false,
+                ("hflip" | "vflip", "") => steps.push(Step::Flip(name == "vflip")),
+                ("pad" | "crop" | "swaprect" | "transpose", opts) => {
+                    let (operation, dims) =
+                        crate::convert::pixels::Geometry::parse(name, opts, fmt, size)?;
+                    steps.push(Step::Geometry(operation));
+                    size = dims;
+                }
                 ("pixdesctest", "") => steps.push(Step::PixDesc(fmt, size)),
                 ("swapuv", "") => steps.push(Step::SwapUv),
                 ("geq", opts) => {
@@ -129,6 +210,8 @@ fn chain(
                 ("removegrain", opts) => steps.push(Step::RemoveGrain(
                     crate::filtergraph::grain::Grain::parse(opts)?,
                 )),
+                // perms 只调整 AVFrame 的写权限。这里的图像均由滤镜独占，像素值不变。
+                ("perms", "random" | "ro" | "rw" | "toggle" | "none" | "") => (),
                 ("null" | "copy", "") => (),
                 _ => return Err("无效的像素滤镜参数".into()),
             }
@@ -154,15 +237,25 @@ fn chain(
             {
                 let w = args.next().ok_or("缺少宽度")?;
                 let h = args.next().ok_or("缺少高度")?;
-                size = dimensions(&format!("{w}x{h}"))?;
+                size = fmt.scaled_size(size, w, h)?;
             }
+            let (mut width, mut height) = (None, None);
             for v in args {
                 match v {
+                    _ if v.starts_with("w=") || v.starts_with("width=") => {
+                        width = v.split_once('=').map(|s| s.1)
+                    }
+                    _ if v.starts_with("h=") || v.starts_with("height=") => {
+                        height = v.split_once('=').map(|s| s.1)
+                    }
                     "" | "sws_dither=auto" => (),
                     "sws_dither=none" => ordered = false,
                     _ if v.starts_with("flags=") => flags(&v[6..])?,
                     _ => return Err(format!("未实现的缩放参数 {v}").into()),
                 }
+            }
+            if width.is_some() || height.is_some() {
+                size = fmt.scaled_size(size, width.unwrap_or("iw"), height.unwrap_or("ih"))?;
             }
         } else {
             return Err(format!("未实现的裸像素滤镜 {filter}").into());
@@ -174,12 +267,19 @@ fn chain(
     Ok((fmt, size))
 }
 
-fn transform(mut image: Image, steps: &mut [Step], index: i64, time: f64) -> Result<Vec<u8>> {
+fn transform(image: Image, steps: &mut [Step], index: i64, time: f64) -> Result<Vec<u8>> {
+    execute(image, steps, index, time)?.pack()
+}
+fn execute(mut image: Image, steps: &mut [Step], index: i64, time: f64) -> Result<Image> {
     for step in steps {
         image = match *step {
             Step::Scale(fmt, size, dither, accurate) => image.scale(fmt, size, dither, accurate)?,
             // 通过实际的步长和分量位移往返读写，检测半平面、字节序和共享字的描述。
             Step::PixDesc(fmt, size) => Image::read(fmt, size, &image.pack()?)?,
+            Step::Effect(ref mut e, _) => image.effect(e, index, time)?,
+            Step::Window(_) => return Err("不支持嵌套时域滤镜".into()),
+            Step::Flip(vertical) => image.flip(vertical),
+            Step::Geometry(op) => image.geometry(op)?,
             Step::SwapUv => image.swap_uv()?,
             Step::Kernel(ref filter) => image.kernel(filter)?,
             Step::Geq(ref mut filter) => image.geq(filter, index, time)?,
@@ -187,7 +287,7 @@ fn transform(mut image: Image, steps: &mut [Step], index: i64, time: f64) -> Res
             Step::RemoveGrain(grain) => image.remove_grain(grain)?,
         };
     }
-    image.pack()
+    Ok(image)
 }
 
 fn path(template: &str, n: usize) -> Result<PathBuf> {
@@ -263,6 +363,15 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     let mut steps = vec![];
     let mut input = None;
     let (src, size, mut dst, mut dims) = match job.input_fmt.as_deref() {
+        Some("lavfi") if job.input.to_string_lossy().contains(';') => {
+            let (graph, dst, dims) =
+                graph::Graph::parse(job, job.input.to_str().ok_or("无效的信号源")?, &mut steps)?;
+            count = Some(graph.length.try_into()?);
+            fps = graph.rate;
+            let (src, size) = graph.layout;
+            input = Some(Input::Joined(Box::new(graph)));
+            (src, size, dst, dims)
+        }
         Some("lavfi") => {
             let spec = job.input.to_str().ok_or("无效的信号源")?;
             let combined;
@@ -278,30 +387,26 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
             let mut filters = spec.split(',');
             let head = filters.next().ok_or("缺少信号源")?;
             let rgb = head.starts_with("rgb");
-            let mut size = (320, 240);
-            for field in head.split_once('=').map_or("", |v| v.1).split(':') {
-                match field.split_once('=') {
-                    Some(("s" | "size", v)) => size = dimensions(v)?,
-                    Some(("r" | "rate", v)) => fps = crate::options::frame_rate(v)?,
-                    Some(("d" | "duration", v)) => duration = Some(crate::options::seconds(v)?),
-                    None if field.is_empty() => (),
-                    None => size = dimensions(field)?,
-                    _ => return Err(format!("未实现的信号源参数 {field}").into()),
-                }
-            }
+            let source = graph::source(head, fps)?;
+            fps = source.fps;
+            duration = source.duration;
+            let size = source.size;
             let mut rest = filters.peekable();
             let null = head.split('=').next() == Some("nullsrc");
             if null || head.split('=').next() == Some("testsrc2") {
-                let size = if null {
-                    size
+                let (src, size) = if !null
+                    && rest.peek().is_none()
+                    && let Some(fmt) = job
+                        .output_pixel_format
+                        .as_deref()
+                        .map(Format::parse)
+                        .transpose()?
+                    && let Some(size) = testsrc2::direct(fmt.name(), size)
+                {
+                    (fmt, size)
                 } else {
-                    (size.0 & !1, size.1 & !1)
+                    graph::layout(null, size, &mut rest)?
                 };
-                let mut src = Format::parse("yuv420p")?;
-                if null && let Some(name) = rest.peek().and_then(|f| f.strip_prefix("format=")) {
-                    src = Format::parse(name.strip_prefix("pix_fmts=").unwrap_or(name))?;
-                    rest.next();
-                }
                 job.access
                     .dimensions(size.0.try_into()?, size.1.try_into()?)?;
                 let bytes = src.bytes(size)?;
@@ -394,6 +499,17 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
             .as_deref()
             .is_some_and(|s| s.contains("accurate_rnd")),
     ));
+    let mut step_rate = fps;
+    for step in &mut steps {
+        match step {
+            Step::Effect(e, _) => e.set_rate(step_rate.0 as f64 / step_rate.1 as f64),
+            Step::Window(w) => {
+                count = Some(w.negotiate(count.ok_or("时域窗口要求指定帧数")?, &mut step_rate)?);
+            }
+            _ => (),
+        }
+    }
+    fps = step_rate;
     let input = if let Some(input) = input {
         input
     } else {
@@ -406,10 +522,31 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
             return Err("测试信号源需要指定时长或帧数".into());
         }
         // 和原版的 draw_once 一样，静态测试图只生成一次，每帧重新赋予时间戳。
-        if steps.iter().any(|step| matches!(step, Step::Geq(_))) {
-            return Err("静态色条暂不支持逐帧表达式".into());
+        let bars = Image::bars(src, size)?;
+        if steps
+            .iter()
+            .any(|s| matches!(s, Step::Geq(_) | Step::Effect(..)))
+        {
+            Input::Bars(Box::new(bars))
+        } else {
+            Input::Signal(transform(bars, &mut steps, 0, 0.)?)
         }
-        Input::Signal(transform(Image::bars(src, size)?, &mut steps, 0, 0.)?)
+    };
+    let window = if let Some(pos) = steps.iter().position(|s| matches!(s, Step::Window(_))) {
+        if !matches!(input, Input::Pattern(..))
+            || steps[pos + 1..]
+                .iter()
+                .any(|s| matches!(s, Step::Window(_)))
+        {
+            return Err("输入不支持此时域滤镜链".into());
+        }
+        let after = steps.split_off(pos + 1);
+        let Some(Step::Window(window)) = steps.pop() else {
+            unreachable!()
+        };
+        Some((std::mem::replace(&mut steps, after), window))
+    } else {
+        None
     };
     let mut stream = Stream::new(0, CodecId::RawVideo);
     stream.width = dims.0 as u32;
@@ -419,7 +556,10 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     stream.duration = count.map(i64::try_from).transpose()?;
     stream.pixel_format = rff_core::PixelFormat::from_name(dst.name());
     job.output_pixel_format = Some(dst.name().to_owned());
-    if matches!(input, Input::Signal(_) | Input::Pattern(..)) {
+    if matches!(
+        input,
+        Input::Signal(_) | Input::Pattern(..) | Input::Joined(_) | Input::Bars(_)
+    ) {
         stream.pixel_aspect = Some((1, 1));
     }
     job.video_filter.clear();
@@ -430,6 +570,7 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     }
     Ok((
         Box::new(Pixels {
+            window,
             stream,
             input,
             pts: 0,
@@ -450,21 +591,64 @@ impl Demuxer for Pixels {
             return Err(Error::Eof);
         }
         let mut pts = self.pts;
+        let mut intermediate = None;
         let raw = match &mut self.input {
             Input::Pattern(cadence, blank) => {
                 pts += cadence.first;
-                let index = cadence
-                    .index(pts)
-                    .map_err(|_| Error::invalid("测试信号时间戳无效"))?;
-                let frame = if let Some(n) = blank {
-                    vec![0; *n]
+                if let Some((before, window)) = &mut self.window {
+                    let tb = cadence.rate.1 as f64 / cadence.rate.0 as f64;
+                    intermediate = Some(
+                        window
+                            .process(self.pts, cadence.length, |n| {
+                                let ts = n + cadence.first;
+                                let frame = if let Some(bytes) = blank {
+                                    vec![0; *bytes]
+                                } else {
+                                    testsrc2::render_as(
+                                        self.src.name(),
+                                        self.size,
+                                        cadence.source,
+                                        cadence.index(ts)?,
+                                    )
+                                };
+                                execute(
+                                    Image::read(self.src, self.size, &frame)?,
+                                    before,
+                                    n,
+                                    ts as f64 * tb,
+                                )
+                            })
+                            .map_err(|_| Error::invalid("时域滤镜处理失败"))?,
+                    );
+                    pts += window.offset();
+                    Vec::new()
                 } else {
-                    testsrc2::render(self.size, cadence.source, index)
-                };
-                if frame.is_empty() {
-                    return Err(Error::invalid("测试信号尺寸或内存预算无效"));
+                    let index = cadence
+                        .index(pts)
+                        .map_err(|_| Error::invalid("测试信号时间戳无效"))?;
+                    let frame = if let Some(n) = blank {
+                        vec![0; *n]
+                    } else {
+                        testsrc2::render_as(self.src.name(), self.size, cadence.source, index)
+                    };
+                    if frame.is_empty() {
+                        return Err(Error::invalid("测试信号尺寸或内存预算无效"));
+                    }
+                    frame
                 }
-                frame
+            }
+            Input::Joined(graph) => {
+                pts += graph.first;
+                intermediate = Some(
+                    graph
+                        .frame(self.pts)
+                        .map_err(|_| Error::invalid("多输入图执行失败"))?,
+                );
+                Vec::new()
+            }
+            Input::Bars(data) => {
+                intermediate = Some(data.as_ref().clone());
+                Vec::new()
             }
             Input::Signal(data) => data.clone(),
             Input::Raw(file, bytes) => {
@@ -495,7 +679,15 @@ impl Demuxer for Pixels {
                 }
             }
         };
-        let bytes = if matches!(self.input, Input::Signal(_))
+        let bytes = if let Some(img) = intermediate {
+            transform(
+                img,
+                &mut self.steps,
+                self.pts,
+                pts as f64 * self.stream.time_base.as_f64(),
+            )
+            .map_err(|_| Error::invalid("像素转换失败"))?
+        } else if matches!(self.input, Input::Signal(_))
             || (matches!(self.input, Input::Pattern(..))
                 && matches!(&self.steps[..],[Step::Scale(dst,size,..)] if dst.name()==self.src.name() && *size==self.size))
         {

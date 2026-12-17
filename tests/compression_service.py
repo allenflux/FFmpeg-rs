@@ -56,7 +56,7 @@ def count(ref, path):
     return int(invoke(ref / "ffprobe", [*fields, path], True))
 
 
-def compress(args, path, info, frames):
+def parameters(path, info):
     size = path.stat().st_size
     budget = size * 30 // 100
     video, audio = stream(info, "video"), stream(info, "audio")
@@ -82,6 +82,14 @@ def compress(args, path, info, frames):
         tail += ["-c:a", "aac", "-ac", str(min(audio["channels"], 2)), "-b:a", f"{audio_k}k"]
     tail += ["-frames:v", "864001", "-t", "7201", "-fs", str(size),
              "-movflags", "+faststart", "-f", "mp4"]
+    return prefix, tail, target, budget
+
+
+def compress(args, path, info, frames):
+    prefix, tail, target, budget = parameters(path, info)
+    size = path.stat().st_size
+    video, audio = stream(info, "video"), stream(info, "audio")
+    ms = round(float(info["format"]["duration"]) * 1000)
     begin = time.monotonic()
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "result.mp4"

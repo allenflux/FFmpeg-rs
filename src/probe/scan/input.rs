@@ -12,6 +12,7 @@ pub(super) struct Source {
     opus_pts: Option<i64>,
     opus_pages: Vec<(i64, u64)>,
     pub flv: Option<flv::Metadata>,
+    pub ebml: Vec<u8>,
     pub programs: Vec<transport::Program>,
     pub pids: Vec<u16>,
     adts: Option<transport::Adts>,
@@ -32,13 +33,31 @@ pub(super) struct Source {
     mp3_offset: Option<u64>,
 }
 // Matroska 中同一块多帧必须分摊整个块舍入后的时间长度，不能逐帧截断。
-struct Lace {
+pub(crate) struct Lace {
     first: u64,
     count: u64,
     start: i64,
     duration: i64,
 }
 impl Lace {
+    pub(crate) fn correct(
+        state: &mut Option<Self>,
+        index: &dyn rff_format::SampleIndex,
+        s: &Stream,
+        n: u64,
+        packet: &mut Packet,
+    ) {
+        if state
+            .as_ref()
+            .is_none_or(|l| n < l.first || n - l.first >= l.count)
+        {
+            *state = Self::read(index, s.index, n, s);
+        }
+        if let Some(lace) = state {
+            lace.apply(n, packet);
+        }
+    }
+
     fn read(index: &dyn rff_format::SampleIndex, i: usize, n: u64, s: &Stream) -> Option<Self> {
         let first = index.sample_info(i, n)?;
         let mut end = first.offset.checked_add(u64::from(first.size))?;
@@ -175,7 +194,7 @@ impl Source {
             .forced
             .or(detected_adts.then_some("aac"))
             .or_else(|| {
-                reg.probe(&head[..n])
+                reg.probe(&head[transport::sync(&head[..n])..n])
                     .or_else(|| {
                         path.extension()
                             .and_then(|e| e.to_str())
@@ -197,6 +216,16 @@ impl Source {
                 io::ErrorKind::OutOfMemory,
                 "容器超出安全缓冲预算",
             ));
+        }
+        let mut ebml = Vec::new();
+        if matches!(fmt, "matroska" | "webm")
+            && (opts.chapter.enabled() || opts.stream.side.enabled())
+        {
+            let cap = (crate::limits::memory_bytes() / 1024)
+                .min(65536)
+                .min(opts.access.alloc.unwrap_or(usize::MAX));
+            file.rewind()?;
+            (&mut file).take(cap as u64).read_to_end(&mut ebml)?;
         }
         let flv = if fmt == "flv" {
             Some(flv::Metadata::read(&mut file, metadata.len())?)
@@ -257,6 +286,9 @@ impl Source {
             && let Some((pid, channels)) = programs.iter().find_map(|p| p.opus)
         {
             Box::new(transport::OpusTs::new(file, pid, channels))
+        } else if fmt == "mpegts" && !programs.is_empty() {
+            reg.open_demuxer(fmt, Box::new(transport::replay(file, &programs)?))
+                .map_err(invalid)?
         } else if fmt == "caf"
             && n >= 52
             && head.starts_with(b"caff")
@@ -320,9 +352,14 @@ impl Source {
             {
                 return Err(invalid("轨道索引或时间基无效"));
             }
-            let keep = opts
-                .select
-                .matches(&stream.media_type.to_string(), &mut ordinal);
+            let keep = transport::matches(
+                &programs,
+                &pids,
+                i,
+                &opts.select,
+                &stream.media_type.to_string(),
+                &mut ordinal,
+            );
             if keep {
                 selected.push(i);
             }
@@ -343,15 +380,29 @@ impl Source {
         let mut preroll = Vec::with_capacity(streams.len());
         for s in &mut streams {
             let mut delay = audio_timing::padding(s);
+            // CAF 的预卷量是 32 位，OpusHead 的 16 位字段只能记录其饱和值。
+            if fmt == "caf" && s.codec_id == CodecId::Opus {
+                delay = delay.max(
+                    ((u128::from(s.codec_delay_ns) * u128::from(s.sample_rate) + 500_000_000)
+                        / 1_000_000_000) as u64,
+                );
+            }
             if fmt == "mp3" && delay == 0 && trim.is_none() {
                 delay = u64::from(audio_timing::mp3_padding(&head[..n]).unwrap_or(0));
             }
-            padding.push(delay);
             let mut sbr = adts_sbr;
+            if s.codec_id == CodecId::Aac
+                && let Some(rate) =
+                    rff_format::aac::asc_sbr_rate(&s.extradata).filter(|&v| v > 0 && v <= 192000)
+            {
+                s.sample_rate = rate;
+                sbr = true;
+            }
             if s.codec_id == CodecId::Aac
                 && (opts.preroll
                     || opts.stream.entries.contains("sample_rate")
                     || opts.stream.entries.contains("seek_preroll"))
+                && !sbr
                 && s.sample_rate <= 24000
                 && selected.contains(&s.index)
                 && let Some(index) = demux.sample_index()
@@ -366,6 +417,21 @@ impl Source {
                 });
                 sbr = audio_timing::detect_sbr(s, frames);
             }
+            if s.codec_id == CodecId::Aac
+                && matches!(fmt, "mov" | "mp4")
+                && let Some(index) = demux.sample_index()
+                && let Some(first) = index.sample_info(s.index, 0)
+                && first.pts < 0
+            {
+                // AAC 预卷按最终采样率换算。跳过的样本数可跨越多个压缩包。
+                delay = crate::av_rescale(
+                    first.pts.saturating_neg(),
+                    i64::from(s.sample_rate) * i64::from(s.time_base.num),
+                    i64::from(s.time_base.den),
+                )
+                .max(0) as u64;
+            }
+            padding.push(delay);
             preroll.push(audio_timing::preroll(s, fmt, sbr));
         }
         let opus_pts = if fmt == "ogg" && streams.len() == 1 && streams[0].codec_id == CodecId::Opus
@@ -382,6 +448,7 @@ impl Source {
             opus_pts,
             opus_pages,
             flv,
+            ebml,
             programs,
             pids,
             adts: None,
@@ -520,16 +587,7 @@ impl Source {
                 let mut packet = index.read_sample(i, n).map_err(invalid)?;
                 self.position[i] = n.saturating_add(1);
                 if self.streams[i].codec_id == CodecId::Aac && self.streams[i].sample_rate > 0 {
-                    let lace = &mut self.laces[i];
-                    if lace
-                        .as_ref()
-                        .is_none_or(|l| n < l.first || n - l.first >= l.count)
-                    {
-                        *lace = Lace::read(index, i, n, &self.streams[i]);
-                    }
-                    if let Some(l) = lace {
-                        l.apply(n, &mut packet);
-                    }
+                    Lace::correct(&mut self.laces[i], index, &self.streams[i], n, &mut packet);
                 }
                 if let Some(next) = index.sample_info(i, self.position[i]) {
                     self.blocks.insert((next.offset, i));
@@ -696,15 +754,28 @@ impl Source {
                 info.discard = false;
                 info.skip = 0;
             }
+            if matches!(self.fmt, "mp4" | "mov")
+                && stream.codec_id == CodecId::Aac
+                && self.padding[i] > 0
+            {
+                // Skip Samples 只附在第一个包上。后续预卷包仍保留丢弃标记。
+                info.skip = 0;
+                info.discard = packet
+                    .pts
+                    .is_some_and(|t| t.saturating_add(packet.duration) <= 0);
+            }
             info.stream_id = self.ts.as_ref().and_then(|ts| ts.ids.get(&i).copied());
             if matches!(self.fmt, "mp4" | "mov")
                 && stream.codec_id == CodecId::Aac
                 && stream.time_base.den == stream.sample_rate as i32
                 && stream.time_base.num == 1
-                && (1..1024).contains(&info.duration)
                 && stream.nb_frames == Some(self.position[i])
             {
-                info.padding = (1024 - info.duration) as u64;
+                let frame =
+                    audio_timing::AacConfig::parse(&stream.extradata).map_or(1024, |v| v.frame());
+                if info.duration > 0 {
+                    info.padding = frame.saturating_sub(info.duration as u64);
+                }
             }
             if let Some((skip, length)) = self.trim
                 && let Some(ts) = packet.pts

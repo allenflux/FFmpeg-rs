@@ -2,7 +2,7 @@
 
 **当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
 
-[非硬件 FATE 对照](rust/FATE.md)已纳入 6,891 项。原版全部通过。本轮有 2,791 项通过纯 Rust 路径，其中命令行 2,614 项、公开 API 161 项、两者共同参与 16 项。仍有 4,100 项未通过或未独立验证。[逐项结果](rust/fate-results.tsv)区分了 Rust 命令行、链接 Rust 动态库的上游 API 程序和原生辅助程序。
+[非硬件 FATE 对照](rust/FATE.md)已纳入 6,891 项。原版全部通过。本轮有 3,252 项通过纯 Rust 路径，其中命令行 3,075 项、公开 API 161 项、两者共同参与 16 项。仍有 3,639 项未通过或未独立验证。[逐项结果](rust/fate-results.tsv)区分了 Rust 命令行、链接 Rust 动态库的上游 API 程序和原生辅助程序。
 
 **固定 Linux 基准的同名导出已达 1,140/1,140。** 两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 66 个 C ABI 客户端和 8 个原版示例的运行检查，其中 64 组客户端做了 rust-anything 录制回放。Linux ARM64 加入私有设备测试后，65 组程序先链接原版，再切换到 Rust 库运行，直接引用 1,128 个不同名称。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
 
@@ -12,7 +12,7 @@
 
 [WAV 封装接口](src/avformat/output/wave_aac.rs)增加了通过 libavformat 写入单轨 AAC 的路径，支持文件和自定义 AVIO。当前范围限 32 位 RIFF 文件长度。这个扩展不包括命令行的 AAC→WAV 流复制、RF64 或该格式的 AAC 读回。
 
-[服务压缩回归](rust/SERVICE.md)覆盖 10 个输入、HEVC 帧率、4K 内存预算、强杀清理和 60 FPS 码率。使用 `-fs` 时仍须检查最终文件大小和时长。
+[服务压缩回归](rust/SERVICE.md)覆盖 10 个输入、HEVC 帧率、4K 内存预算、强杀清理和 60 FPS 码率。[多路 4K 压测](rust/UHD.md)记录了 60 秒时限内的成功和超时。使用 `-fs` 时仍须检查最终文件大小和时长。
 
 ## 快速试用
 
@@ -87,6 +87,8 @@ target/release/ffmpeg -v error -i tests/fixtures/av.mp4 -i tests/fixtures/av.mp4
 | `FFMPEG_RS_GPU` | 0 | x86_64 GNU CLI 设为 1 时强制核对整组上限，保留已有 RLIMIT_AS，允许 CUDA 预留虚拟地址。显存需单独监控 |
 | `FFMPEG_RS_NETWORK` | 0 | 只有受信来源才应启用网络，需自行设置出站访问控制。没有通用的 URL 安全过滤 |
 | `FFMPEG_RS_SPOOL_MB` | 256 | 标准输入、网络输入及 TS 列表的临时文件上限，1 到 65536 MiB，也受临时卷容量限制 |
+
+单核 Linux CLI 会在上层允许的 CPU 中优先选择不同的核，使用同一网络命名空间内的抽象 Unix 套接字名称协调，不收发消息。套接字不可用或所有核均忙时退回系统选核。该选择不改变已有的单核绑定，也不能协调不同网络命名空间的容器。
 
 **并发部署时要限制整个工作进程组。** 动态库保留宿主的 CPU 亲和性与地址空间设置。库内的分配器、队列、索引与帧检查只覆盖部分内存，不能约束宿主及所有依赖。容器或 [systemd slice](deploy/ffmpeg.slice) 提供聚合上限。建议将解码器放在可重启的专用进程中，设置任务超时、并发上限与磁盘配额。资源耗尽时进程可能被内核终止。多个副本还需要共同的父组预算。可参考 [systemd 覆盖文件](deploy/service-override.conf)。
 

@@ -1,0 +1,292 @@
+{
+  "input_sha256": "c516dcd03de38212c78d1b071d83d346bd7e501df6a95de655fcac060a61947a",
+  "output_sha256": "41dcbd0fa2692f4ba1f411565983e751818d5f0ec725cc3f9057fc3dbfb4df77",
+  "old2": {
+    "frames": 72,
+    "target_kbps": 100000,
+    "ffmpeg": "f9af12654203885ee7b7ef5074d6d8a933a2566782c6bc668cfda1fd800de19c",
+    "ffprobe": "a68b8fc458e3c9945b57e580722ac2d6f35e538f478d1120500619d71eb7fa6a",
+    "workers": 2,
+    "deadline": 60,
+    "quota": 200000,
+    "period": 100000,
+    "memory_max": 1073741824,
+    "pin": true,
+    "elapsed": 60.118,
+    "passed": 1,
+    "timeouts": 1,
+    "memory_peak": 726851584,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "worst": 50.218,
+    "p95": 50.218,
+    "rounds": [
+      {"seconds": [60.112, 50.218], "timeout": [true, false]}
+    ]
+  },
+  "tuned2": {
+    "frames": 72,
+    "target_kbps": 100000,
+    "ffmpeg": "f36cf34bcb07c9816126a030b24fe2cf3364b3d8b6b1295ba5ca4d31295dbd01",
+    "ffprobe": "88fcfb037546f0ce119a0c87c198addd14599fd70483e091717819aec503d12c",
+    "workers": 2,
+    "deadline": 60,
+    "quota": 200000,
+    "period": 100000,
+    "memory_max": 1073741824,
+    "pin": true,
+    "elapsed": 929.222,
+    "passed": 30,
+    "timeouts": 4,
+    "memory_peak": 810434560,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "worst": 56.695,
+    "p95": 56.335,
+    "rounds": [
+      {"seconds": [60.112, 42.608], "timeout": [true, false]},
+      {"seconds": [60.095, 37.658], "timeout": [true, false]},
+      {"seconds": [60.101, 40.975], "timeout": [true, false]},
+      {"seconds": [56.335, 46.486]},
+      {"seconds": [55.2, 40.507]},
+      {"seconds": [51.341, 40.698]},
+      {"seconds": [37.43, 37.246]},
+      {"seconds": [43.254, 42.297]},
+      {"seconds": [48.872, 48.098]},
+      {"seconds": [41.426, 40.324]},
+      {"seconds": [40.105, 39.627]},
+      {"seconds": [47.864, 46.053]},
+      {"seconds": [56.695, 46.565]},
+      {"seconds": [60.074, 45.88], "timeout": [true, false]},
+      {"seconds": [49.188, 48.291]},
+      {"seconds": [47.893, 47.317]},
+      {"seconds": [54.241, 53.573]}
+    ]
+  },
+  "pool2": {
+    "frames": 72,
+    "target_kbps": 100000,
+    "ffmpeg": "f36cf34bcb07c9816126a030b24fe2cf3364b3d8b6b1295ba5ca4d31295dbd01",
+    "ffprobe": "88fcfb037546f0ce119a0c87c198addd14599fd70483e091717819aec503d12c",
+    "workers": 2,
+    "deadline": 60,
+    "quota": 200000,
+    "period": 100000,
+    "memory_max": 1073741824,
+    "pin": false,
+    "elapsed": 736.417,
+    "passed": 18,
+    "timeouts": 10,
+    "memory_peak": 735358976,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "worst": 48.447,
+    "p95": 48.447,
+    "rounds": [
+      {"seconds": [44.51, 44.51], "cpus": [[10], [11]], "cpu_seconds": [44.03, 44.04]},
+      {"seconds": [40.647, 40.646], "cpus": [[11], [14]], "cpu_seconds": [39.94, 39.89]},
+      {"seconds": [60.021, 60.021], "timeout": [true, true], "cpus": [[2], [2]], "cpu_seconds": [30.02, 29.88]},
+      {"seconds": [60.025, 60.024], "timeout": [true, true], "cpus": [[2], [2]], "cpu_seconds": [29.92, 29.98]},
+      {"seconds": [60.026, 60.025], "timeout": [true, true], "cpus": [[2], [2]], "cpu_seconds": [29.97, 29.83]},
+      {"seconds": [39.585, 39.579], "cpus": [[4], [2]], "cpu_seconds": [39.31, 38.92]},
+      {"seconds": [42.782, 42.619], "cpus": [[12], [13]], "cpu_seconds": [42.36, 41.77]},
+      {"seconds": [42.347, 41.927], "cpus": [[13], [11]], "cpu_seconds": [41.72, 41.1]},
+      {"seconds": [48.447, 48.446], "cpus": [[4], [9]], "cpu_seconds": [47.25, 47.18]},
+      {"seconds": [46.475, 46.361], "cpus": [[10], [13]], "cpu_seconds": [45.69, 45.87]},
+      {"seconds": [46.604, 46.604], "cpus": [[2], [14]], "cpu_seconds": [45.61, 45.58]},
+      {"seconds": [60.069, 60.072], "timeout": [true, true], "cpus": [[2], [2]], "cpu_seconds": [29.9, 29.95]},
+      {"seconds": [47.133, 47.094], "cpus": [[4], [3]], "cpu_seconds": [46.19, 46.26]},
+      {"seconds": [60.051, 60.052], "timeout": [true, true], "cpus": [[2], [2]], "cpu_seconds": [30.12, 29.69]}
+    ]
+  },
+  "slots": {
+    "frames": 72,
+    "target_kbps": 100000,
+    "ffmpeg": "5d8532032ee8fbd4e2beb837fc8a2473161eb77e65c85eb26a00aba2cffb7fdf",
+    "ffprobe": "54340cf530dddd1f9009c0b849b51b77b8ba2f74e91d1d491bee9db440d55313",
+    "workers": 3,
+    "deadline": 60,
+    "quota": 300000,
+    "period": 100000,
+    "memory_max": 1610612736,
+    "pin": false,
+    "elapsed": 916.778,
+    "passed": 54,
+    "timeouts": 0,
+    "memory_peak": 1175330816,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "worst": 58.958,
+    "p95": 58.73,
+    "rounds": [
+      {"seconds": [46.54, 46.617, 46.64], "cpus": [[12], [11], [13]], "cpu_seconds": [45.85, 45.87, 46.05]},
+      {"seconds": [41.722, 41.589, 41.802], "cpus": [[15], [11], [8]], "cpu_seconds": [41.28, 40.79, 41.06]},
+      {"seconds": [39.757, 39.983, 39.658], "cpus": [[8], [6], [14]], "cpu_seconds": [39.06, 39.36, 39.4]},
+      {"seconds": [46.803, 46.403, 46.933], "cpus": [[12], [7], [14]], "cpu_seconds": [45.51, 45.24, 45.64]},
+      {"seconds": [46.586, 47.376, 47.165], "cpus": [[6], [12], [16]], "cpu_seconds": [45.62, 46.22, 46.04]},
+      {"seconds": [46.428, 46.203, 46.147], "cpus": [[16], [15], [6]], "cpu_seconds": [45.64, 45.6, 44.99]},
+      {"seconds": [46.237, 46.211, 46.331], "cpus": [[6], [12], [13]], "cpu_seconds": [45.59, 45.54, 45.96]},
+      {"seconds": [48.324, 48.269, 48.441], "cpus": [[17], [7], [11]], "cpu_seconds": [47.9, 47.79, 48.09]},
+      {"seconds": [48.88, 48.933, 49.256], "cpus": [[6], [9], [8]], "cpu_seconds": [48.1, 48.34, 48.83]},
+      {"seconds": [58.731, 58.958, 58.73], "cpus": [[6], [9], [8]], "cpu_seconds": [57.7, 57.65, 57.55]},
+      {"seconds": [53.464, 53.481, 53.719], "cpus": [[16], [7], [6]], "cpu_seconds": [52.73, 52.62, 53.16]},
+      {"seconds": [47.833, 47.924, 48.046], "cpus": [[7], [14], [6]], "cpu_seconds": [47.46, 47.29, 47.32]},
+      {"seconds": [46.657, 46.61, 46.96], "cpus": [[9], [6], [7]], "cpu_seconds": [45.9, 45.84, 46.02]},
+      {"seconds": [43.314, 43.313, 43.31], "cpus": [[7], [16], [6]], "cpu_seconds": [42.8, 42.88, 42.83]},
+      {"seconds": [44.67, 45.184, 44.675], "cpus": [[17], [6], [9]], "cpu_seconds": [44.27, 44.71, 44.32]},
+      {"seconds": [41.498, 41.452, 41.447], "cpus": [[8], [6], [7]], "cpu_seconds": [40.82, 40.72, 40.86]},
+      {"seconds": [44.084, 44.059, 44.082], "cpus": [[6], [7], [11]], "cpu_seconds": [43.82, 43.29, 43.47]},
+      {"seconds": [41.343, 41.374, 41.385], "cpus": [[6], [7], [15]], "cpu_seconds": [40.83, 40.89, 40.88]}
+    ]
+  },
+  "pinnedFinal": {
+    "frames": 72,
+    "target_kbps": 100000,
+    "ffmpeg": "76bce8747266b9826ab4aecc60472db8bbf8187ef5f8302fc9024afa707e04f7",
+    "ffprobe": "65c30a201ed5956c00d60e56b34c24b243a8378c32b103d3b5029f80d7dc3284",
+    "workers": 2,
+    "deadline": 60,
+    "quota": 200000,
+    "period": 100000,
+    "memory_max": 1073741824,
+    "pin": true,
+    "elapsed": 56.394,
+    "passed": 2,
+    "timeouts": 0,
+    "memory_peak": 739770368,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "worst": 52.594,
+    "p95": 52.594,
+    "rounds": [
+      {"seconds": [52.594, 41.232], "cpus": [[0], [1]], "cpu_seconds": [44.0, 40.9]}
+    ]
+  },
+  "checkedFinal": {
+    "frames": 72,
+    "target_kbps": 100000,
+    "ffmpeg": "76bce8747266b9826ab4aecc60472db8bbf8187ef5f8302fc9024afa707e04f7",
+    "ffprobe": "65c30a201ed5956c00d60e56b34c24b243a8378c32b103d3b5029f80d7dc3284",
+    "workers": 3,
+    "deadline": 60,
+    "quota": 300000,
+    "period": 100000,
+    "memory_max": 1610612736,
+    "pin": false,
+    "elapsed": 157.566,
+    "passed": 12,
+    "timeouts": 0,
+    "memory_peak": 1176064000,
+    "events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0
+    },
+    "worst": 37.264,
+    "p95": 37.264,
+    "rounds": [
+      {"seconds": [37.264, 37.114, 37.168], "cpus": [[6], [7], [12]], "cpu_seconds": [36.87, 36.84, 36.88]},
+      {"seconds": [35.561, 35.561, 35.591], "cpus": [[14], [6], [7]], "cpu_seconds": [35.39, 35.03, 35.36]},
+      {"seconds": [34.741, 34.743, 34.715], "cpus": [[8], [7], [6]], "cpu_seconds": [34.4, 34.12, 34.36]},
+      {"seconds": [34.731, 34.658, 34.653], "cpus": [[6], [7], [16]], "cpu_seconds": [34.16, 34.17, 34.37]}
+    ]
+  },
+  "input_bytes": 131691435,
+  "uhdarm": {
+    "ffmpeg": "76bce8747266b9826ab4aecc60472db8bbf8187ef5f8302fc9024afa707e04f7",
+    "ffprobe": "65c30a201ed5956c00d60e56b34c24b243a8378c32b103d3b5029f80d7dc3284",
+    "initial_memory_peak": 194588672,
+    "memory_peak": 462680064,
+    "passed": 10
+  },
+  "uhdamd": {
+    "ffmpeg": "bb979c61fd3028731ebb047d5af76519928616b189e8e7c8fa3b30a35e2b9051",
+    "ffprobe": "18d79bd5d78915ca607e056c1468451b0b69dec9c3ac6eefc77df8dbcbf7c667",
+    "initial_memory_peak": 201998336,
+    "memory_peak": 465899520,
+    "passed": 10
+  },
+  "output_bytes": 37866610,
+  "service": [
+    {
+      "input": "dci.mp4",
+      "frames": 24,
+      "sha256": "27e096a5b8f09a5b5f23562605ed27b19267d10d5742cc1c60c4861df65f51b9",
+      "seconds": 8.699
+    },
+    {
+      "input": "hevc-faststart.mp4",
+      "frames": 90,
+      "sha256": "a052faf203ce05617f8f3fcc60eee3c6064d0baac6478c8ecb8718cb811ee5a7",
+      "seconds": 1.181
+    },
+    {
+      "input": "hevc-noaudio.mp4",
+      "frames": 90,
+      "sha256": "9cfe7e0300abdb3b3b04cf6cbec166904f55f909be4c42f76536d91ba16c2571",
+      "seconds": 0.725
+    },
+    {
+      "input": "hevc.mp4",
+      "frames": 90,
+      "sha256": "a052faf203ce05617f8f3fcc60eee3c6064d0baac6478c8ecb8718cb811ee5a7",
+      "seconds": 0.62
+    },
+    {
+      "input": "silent.mkv",
+      "frames": 180,
+      "sha256": "086d930607f13ce012f4eec030ec309c762f7d27e66c5222a3ed6d49d5d8ad3f",
+      "seconds": 2.069
+    },
+    {
+      "input": "sixty.mp4",
+      "frames": 240,
+      "sha256": "0dab220a828613130d968f3f5587a2f20c07529fe7d4535798bd102049091a8d",
+      "seconds": 1.919
+    },
+    {
+      "input": "source.mp4",
+      "frames": 180,
+      "sha256": "613d6692d38cebe9765854c7d7da3dfc437cee899304b6d5d684f7e67061f4ee",
+      "seconds": 1.486
+    },
+    {
+      "input": "tenbit.mp4",
+      "frames": 48,
+      "sha256": "eeceb45b7196ebcb65e41dffc8a2c3f2370ba35be7bcfe431d9f10bee509ee3b",
+      "seconds": 0.591
+    },
+    {
+      "input": "thirty.mp4",
+      "frames": 120,
+      "sha256": "b1d112d57d46d6c70141223fa99ee429805e6a08452410c149a0c9217f94fc76",
+      "seconds": 0.776
+    },
+    {
+      "input": "upload",
+      "frames": 180,
+      "sha256": "613d6692d38cebe9765854c7d7da3dfc437cee899304b6d5d684f7e67061f4ee",
+      "seconds": 1.113
+    }
+  ],
+  "macos_arm64": {
+    "ffmpeg": "97b1a00ac4572039481382d1b6cfc4956dad380782666a9003e9b365f7edeb19",
+    "ffprobe": "92ce5303a5f184c75dbc896176d97e2f148817e052bc3c8feb3ca88327425350",
+    "libffmpeg_rs.dylib": "d26ced98b9a66788015853c79cc9c31a570a3aff595a747cce0dcf710a7ea19b"
+  }
+}

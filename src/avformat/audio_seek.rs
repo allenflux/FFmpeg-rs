@@ -27,6 +27,11 @@ pub(crate) fn parse(text: &str, old: i32) -> Result<i32, &'static str> {
 #[derive(Default)]
 pub(crate) struct Timing {
     origin: u32,
+    trim: Option<(u32, u32, u64)>,
+    aac_track: Option<usize>,
+    edit_end: Option<f64>,
+    landing: Option<(Option<usize>, f64)>,
+    laces: std::collections::BTreeMap<usize, (u64, Option<crate::probe::Lace>)>,
     frame: u32,
     pages: Vec<(i64, u64)>,
     pub format: Option<&'static str>,
@@ -43,10 +48,15 @@ impl Timing {
     ) -> io::Result<()> {
         self.format = match fmt {
             "mov" | "mp4" => {
-                self.origin = crate::probe::itunes_delay(file, len).unwrap_or(0);
+                self.trim = crate::probe::itunes_trim(file, len);
                 file.rewind()?;
                 Some("mov")
             }
+            // 只有定位才需要扫描块索引。较大的文件保留原本的顺序读包路径。
+            "matroska" | "webm" if len <= (crate::limits::memory_bytes() / 8) as u64 => {
+                Some("matroska")
+            }
+            "flv" => Some("flv"),
             "mp3" => {
                 self.origin = crate::probe::mp3_padding(head).unwrap_or(0);
                 Some("mp3")
@@ -79,12 +89,177 @@ impl Timing {
         Ok(())
     }
 
+    // iTunes 只描述首条 AAC 轨。已有编辑列表时，解复用器已将预卷映射为负时间戳。
+    pub(crate) fn select_aac(&mut self, streams: &[Stream], index: &dyn rff_format::SampleIndex) {
+        if let Some(s) = streams.iter().find(|s| s.codec_id == CodecId::Aac) {
+            self.sbr = s.time_base.num == 1
+                && s.time_base.den > 0
+                && s.sample_rate == 2 * s.time_base.den as u32;
+            match index.edit_list(s.index) {
+                [] => self.aac_track = Some(s.index),
+                [edit]
+                    if self.sbr
+                        && edit.media_time > 0
+                        && edit.media_rate == 65536
+                        && edit.segment_duration > 0 =>
+                {
+                    if let Some(scale) = index.movie_timescale().filter(|v| *v > 0) {
+                        self.aac_track = Some(s.index);
+                        self.trim = None;
+                        self.edit_end = Some(edit.segment_duration as f64 / f64::from(scale));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Matroska 多帧块的位置由整个块的时长计算。沿用 ffprobe 对相邻帧的
+    // 索引判断，避免分摊单个时间刻度时逐帧丢失余数。
+    pub(crate) fn correct_mkv(
+        &mut self,
+        stream: &Stream,
+        index: &dyn rff_format::SampleIndex,
+        packet: &mut rff_core::Packet,
+    ) {
+        let (position, lace) = self.laces.entry(stream.index).or_default();
+        crate::probe::Lace::correct(lace, index, stream, *position, packet);
+        *position = position.saturating_add(1);
+    }
+
+    // 输入端 -ss 在选择输出轨道之前定位。视频输入从同步包开始，
+    // 纯音频则取目标之前的最后一个音频包。保留实际包时间而非毫秒取整后的帧长。
+    pub(crate) fn locate_mkv(
+        &mut self,
+        streams: &[Stream],
+        index: &dyn rff_format::SampleIndex,
+        start: f64,
+    ) {
+        let Some(a) = streams
+            .iter()
+            .find(|s| matches!(s.codec_id, CodecId::Aac | CodecId::Opus))
+        else {
+            return;
+        };
+        let primary = streams
+            .iter()
+            .find(|s| s.media_type == MediaType::Video)
+            .unwrap_or(a);
+        let tick = primary.time_base.as_f64();
+        let Some(key) = index
+            .sync_at_or_before(primary.index, (start / tick).round() as i64)
+            .and_then(|n| index.sample_info(primary.index, n))
+        else {
+            return;
+        };
+        let mut at = key.pts as f64 * tick;
+        if primary.index != a.index {
+            let tb = a.time_base.as_f64();
+            let mut low = 0;
+            let mut high = index.sample_count(a.index);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let Some(frame) = index.sample_info(a.index, mid) else {
+                    return;
+                };
+                if frame.pts as f64 * tb < at {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            let Some(frame) = index.sample_info(a.index, low) else {
+                return;
+            };
+            at = frame.pts as f64 * tb;
+        }
+        self.landing = Some((Some(a.index), at.max(0.)));
+    }
+    // FLV 的时间戳以毫秒为单位。跳过每个标签的媒体载荷，只读标签头、
+    // 视频帧类型和 AAC 包类型。遇到新关键帧时重置候选音频位置。
+    pub(crate) fn locate_flv(
+        &mut self,
+        file: &mut File,
+        head: &[u8],
+        len: u64,
+        start: f64,
+    ) -> io::Result<()> {
+        let Some(offset) = head.get(5..9).and_then(|s| s.try_into().ok()) else {
+            return Ok(());
+        };
+        let mut pos = u64::from(u32::from_be_bytes(offset)) + 4;
+        let video = head[4] & 1 != 0;
+        let target = (start * 1000.).round() as u32;
+        let mut audio = None;
+        let mut h = [0; 13];
+        while pos + 13 <= len {
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut h)?;
+            let size = u32::from_be_bytes([0, h[1], h[2], h[3]]);
+            let ts = u32::from_be_bytes([h[7], h[4], h[5], h[6]]);
+            pos += 15 + u64::from(size);
+            if pos > len {
+                break;
+            }
+            if h[0] == 9 && size >= 2 && h[11] >> 4 == 1 && (h[11] & 15 != 7 || h[12] == 1) {
+                if ts > target {
+                    break;
+                }
+                audio = None;
+            }
+            if h[0] == 8 && size >= 2 && (h[11] >> 4 != 10 || h[12] == 1) {
+                if !video && ts > target {
+                    break;
+                }
+                if !video || audio.is_none() {
+                    audio = Some(ts);
+                }
+                if video && ts > target {
+                    break;
+                }
+            }
+        }
+        file.rewind()?;
+        self.landing = audio.map(|ts| (None, f64::from(ts) / 1000.));
+        Ok(())
+    }
+
     pub(crate) fn adjust(
         &self,
         job: &Job,
         stream: &Stream,
         window: &mut (f64, Option<f64>),
     ) -> crate::media::Result<i64> {
+        if self.aac_track == Some(stream.index)
+            && stream.codec_id == CodecId::Aac
+            && let Some((delay, padding, samples)) = self.trim
+            && stream.time_base.num > 0
+            && stream.time_base.den > 0
+        {
+            let tb = stream.time_base.as_f64();
+            let delay = f64::from(delay) * tb;
+            window.0 += delay;
+            window.1 = window.1.map(|end| end + delay);
+            if padding > 0
+                && let Some(duration) = stream.duration
+                && duration > i64::from(padding)
+                && (duration as u64) > samples
+            {
+                let end = (duration - i64::from(padding)) as f64 * tb;
+                window.1 = Some(window.1.map_or(end, |t| t.min(end)));
+            }
+        }
+        if self.aac_track == Some(stream.index)
+            && self.sbr
+            && (self.trim.is_some_and(|t| t.0 > 0) || self.edit_end.is_some())
+        {
+            // 按轨道时间基剪去预卷后，还需要补偿双采样率滤波器的延迟。
+            if let Some(end) = self.edit_end {
+                window.1 = Some(window.1.map_or(end, |t| t.min(end)));
+            }
+            let delay = crate::audio::SBR_DELAY as f64 / f64::from(stream.sample_rate);
+            window.0 += delay;
+            window.1 = window.1.map(|end| end + delay);
+        }
         if !job.input_seek || (job.seek_flags == 0 && !job.noaccurate_seek) {
             return Ok(0);
         }
@@ -93,16 +268,28 @@ impl Timing {
             return Err("定位需要有效采样率".into());
         }
         let hz = rate as f64;
-        if matches!(self.format, Some("mov" | "mp3" | "caf"))
-            && self.origin != 0
-            && window.0 == job.start
-        {
+        if matches!(self.format, Some("mp3" | "caf")) && self.origin != 0 && window.0 == job.start {
             let delay = f64::from(self.origin) / hz;
             window.0 += delay;
             window.1 = window.1.map(|n| n + delay);
         }
+        if self.aac_track == Some(stream.index) && self.sbr {
+            // 输入端定位先落到容器时间基，再进入扩展后的采样时钟。
+            let tb = stream.time_base.as_f64();
+            let delta = (job.start / tb).round() * tb - job.start;
+            window.0 += delta;
+            window.1 = window.1.map(|end| end + delta);
+        }
         if !job.noaccurate_seek {
             return Ok(0);
+        }
+        if let Some((track, at)) = self.landing
+            && track.is_none_or(|id| id == stream.index)
+            && matches!(stream.codec_id, CodecId::Aac | CodecId::Opus)
+        {
+            window.1 = window.1.map(|end| end - window.0 + at);
+            window.0 = at;
+            return Ok(((at - job.start) * hz).round() as i64);
         }
         let first = (window.0 * hz).round() as i64;
         let skip = (first - (job.start * hz).round() as i64).max(0);

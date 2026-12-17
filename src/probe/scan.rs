@@ -71,9 +71,12 @@ mod flv;
 mod frame;
 mod input;
 mod raw;
-mod transport;
+mod sdp;
+mod signature;
+pub(super) mod transport;
 mod vui;
 use frame::{Info, Reader};
+pub(crate) use input::Lace;
 use input::Source;
 use rff_core::{CodecId, Error, MediaType, Packet};
 use rff_format::Stream;
@@ -177,6 +180,44 @@ impl<'a, W: Write> Events<'a, W> {
         }
         self.out.write_all(b"}\n")
     }
+}
+
+// 每行 16 字节，十六进制部分按两个字节成组，右栏只输出可打印的 ASCII。
+fn dump(data: &[u8], opts: &Options) -> io::Result<String> {
+    use std::fmt::Write;
+    let max = (crate::limits::memory_bytes() / 16).min(opts.access.alloc.unwrap_or(usize::MAX));
+    let size = data.len().div_ceil(16).saturating_mul(68).saturating_add(1);
+    if size > max {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "十六进制输出超过探测预算",
+        ));
+    }
+    let mut out = String::with_capacity(size);
+    out.push('\n');
+    for (i, line) in data.chunks(16).enumerate() {
+        let _ = write!(out, "{:08x}:", i * 16);
+        for j in 0..16 {
+            if j % 2 == 0 {
+                out.push(' ');
+            }
+            if let Some(b) = line.get(j) {
+                let _ = write!(out, "{b:02x}");
+            } else {
+                out.push_str("  ");
+            }
+        }
+        out.push_str("  ");
+        out.extend(line.iter().map(|&v| {
+            if (32..127).contains(&v) {
+                v as char
+            } else {
+                '.'
+            }
+        }));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn side(row: &mut Row, fields: &Fields, opts: &Options, mut value: Value) {
@@ -310,7 +351,11 @@ fn scan(
             counts[i].packets = counts[i].packets.saturating_add(1);
         }
         if opts.packet.enabled() {
-            events.emit(info.serial, "packet", info.packet(s, opts))?;
+            let mut row = info.packet(s, opts);
+            if opts.show_data && opts.packet.entries.contains("data") {
+                row.add("data", dump(&packet.data, opts)?);
+            }
+            events.emit(info.serial, "packet", row)?;
         }
         if let Some(dec) = &mut readers[i] {
             if discard[i] > 0 && s.media_type == MediaType::Audio {
@@ -339,6 +384,14 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         Ok(e) => *e,
         Err(e) => io::Error::other(e.to_string()),
     })?;
+    if opts.forced == Some("sdp") {
+        sdp::inspect(file, opts)?.write(opts, out)?;
+        return Ok(0);
+    }
+    if let Some(report) = signature::inspect(&mut file, opts)? {
+        report.write(opts, out)?;
+        return Ok(0);
+    }
     // 必须在两条探测路径分流之前验证，不得经由备用读取器绕过白名单。
     if opts.access.restricted_format() && opts.forced.is_none() {
         let mut head = [0; 16384];
@@ -346,7 +399,7 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         file.rewind()?;
         let reg = crate::media::formats();
         let fmt = reg
-            .probe(&head[..n])
+            .probe(&head[transport::sync(&head[..n])..n])
             .ok_or_else(|| io::Error::from_raw_os_error(22))?;
         opts.access.format(fmt.name)?;
     }
@@ -364,7 +417,8 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         original?.write(opts, out)?;
         return Ok(0);
     }
-    let wants_audio = opts.stream.entries.contains("initial_padding")
+    let wants_audio = opts.stream.entries.contains("profile")
+        || opts.stream.entries.contains("initial_padding")
         || opts.stream.entries.contains("seek_preroll")
         || opts.stream.entries.contains("sample_rate");
     let wants_colors = opts.stream.side.enabled()
@@ -381,6 +435,7 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         .iter()
         .any(|key| opts.stream.entries.contains(key));
     if opts.forced.is_none()
+        && !opts.show_data
         && !wants_audio
         && !packets
         && !details
@@ -390,10 +445,9 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         original?.write(opts, out)?;
         return Ok(0);
     }
-    if original
-        .as_ref()
-        .is_err_and(|e| e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(22))
-    {
+    if original.as_ref().is_err_and(|e| {
+        e.kind() == io::ErrorKind::OutOfMemory || matches!(e.raw_os_error(), Some(12 | 22))
+    }) {
         return original.map(|_| 0);
     }
     let mut source = match Source::open(opts, file) {
@@ -418,10 +472,17 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     let mut report = if opts.raw_format() {
         raw::report(&source, opts)
     } else {
-        original.unwrap_or_else(|_| details::fallback(&mut source, opts, &movie))
+        match original {
+            Ok(report) => report,
+            Err(_) => {
+                let mut report = details::fallback(&mut source, opts, &movie);
+                movie.groups(opts, &mut report)?;
+                report
+            }
+        }
     };
     let mut counts = vec![Counts::default(); source.streams.len()];
-    details::metadata(&mut source, opts, &mut report)?;
+    details::metadata(&mut source, opts, &mut report, &movie)?;
     let mut events = Events::new(opts, out)?;
     let mut status = 0;
     if packets {

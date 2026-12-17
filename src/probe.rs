@@ -1,16 +1,30 @@
 //! 纯 Rust 的 ffprobe 命令入口。普通查询只读容器描述，只有请求帧信息或帧计数时才解码。
 
+mod ape;
+mod chapters;
+mod id3;
 mod mp4;
 mod scan;
 mod transport;
 pub(crate) use scan::{
-    AdtsReader, CafReader, id3_len, mp3_padding, mp3_preroll, ogg_pages, opus_samples,
+    AdtsReader, CafReader, Lace, id3_len, mp3_padding, mp3_preroll, ogg_pages, opus_samples,
 };
 
 pub(crate) fn itunes_delay(file: &mut (impl Read + Seek), len: u64) -> Option<u32> {
     let index = mp4::Index::read(file, len).ok()?;
     let value = index.tags.get("iTunSMPB")?;
     scan::itunes_padding(value.as_bytes())
+}
+
+// iTunSMPB 的三个长度都使用文件内样本表的时钟，HE-AAC 输出采样率可能翻倍。
+pub(crate) fn itunes_trim(file: &mut (impl Read + Seek), len: u64) -> Option<(u32, u32, u64)> {
+    let index = mp4::Index::read(file, len).ok()?;
+    let mut values = index.tags.get("iTunSMPB")?.split_ascii_whitespace();
+    u32::from_str_radix(values.next()?, 16).ok()?;
+    let delay = u32::from_str_radix(values.next()?, 16).ok()?;
+    let padding = u32::from_str_radix(values.next()?, 16).ok()?;
+    let samples = u64::from_str_radix(values.next()?, 16).ok()?;
+    Some((if delay < 16384 { delay } else { 0 }, padding, samples))
 }
 
 use serde_json::{Map, Value, json};
@@ -28,7 +42,7 @@ use symphonia::core::{
     units::TimeBase,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Fields {
     all: bool,
     names: BTreeSet<String>,
@@ -57,7 +71,7 @@ impl Fields {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Section {
     entries: Fields,
     tags: Fields,
@@ -83,12 +97,30 @@ impl Section {
 
 #[derive(Default)]
 struct Selection {
+    program: Option<u16>,
     kind: Option<&'static str>,
     index: Option<usize>,
 }
 
 impl Selection {
     fn parse(s: &str) -> Result<Self, String> {
+        let (program, s) = if let Some(spec) = s.strip_prefix("p:") {
+            let (id, tail) = spec.split_once(':').unwrap_or((spec, ""));
+            let number = match id.strip_prefix("0x") {
+                Some(hex) => u16::from_str_radix(hex, 16),
+                None => id.parse(),
+            }
+            .map_err(|_| format!("无效的节目选择器 {s}"))?;
+            if tail.is_empty() {
+                return Ok(Self {
+                    program: Some(number),
+                    ..Default::default()
+                });
+            }
+            (Some(number), tail)
+        } else {
+            (None, s)
+        };
         let (kind, index) = s.split_once(':').map_or((s, None), |(k, i)| (k, Some(i)));
         let (kind, index) = match kind {
             "a" => (Some("audio"), index),
@@ -101,11 +133,20 @@ impl Selection {
             .map(str::parse)
             .transpose()
             .map_err(|_| format!("无效的流选择器 {s}"))?;
-        Ok(Self { kind, index })
+        Ok(Self {
+            program,
+            kind,
+            index,
+        })
     }
 
     // v:0 是第一个视频流，0 是整个文件中序号为零的流。
     fn matches(&self, kind: &str, ordinal: &mut usize) -> bool {
+        self.program.is_none() && self.matches_member(kind, ordinal)
+    }
+
+    // 指定节目时，仅在属于该节目的流中计算媒体类型序号。
+    fn matches_member(&self, kind: &str, ordinal: &mut usize) -> bool {
         if self.kind.is_some_and(|requested| kind != requested) {
             return false;
         }
@@ -190,13 +231,21 @@ struct Options {
     forced: Option<&'static str>,
     raw: crate::options::RawInput,
     preroll: bool,
+    custom_io: bool,
+    show_data: bool,
+    probe_size: Option<usize>,
+    analyze_duration: Option<u64>,
     format: Section,
     stream: Section,
     packet: Section,
     frame: Section,
     chapter: Section,
     program: Section,
+    program_explicit: bool,
     program_stream: Section,
+    group: Section,
+    group_explicit: bool,
+    group_stream: Section,
     count_packets: bool,
     count_frames: bool,
     intervals: Vec<scan::Interval>,
@@ -232,12 +281,30 @@ impl Options {
                 "packet" if fields.is_none() => self.packet.show_all(),
                 "frame" if fields.is_none() => self.frame.show_all(),
                 "chapter" if fields.is_none() => self.chapter.show_all(),
+                "stream_group" if fields.is_none() => self.group.show_all(),
+                "stream_group" => {
+                    self.group_explicit = true;
+                    self.group.entries.add(fields);
+                }
+                "stream_group_tags" => self.group.tags.add(fields),
+                "stream_group_disposition" => self.group.disposition.add(fields),
+                "stream_group_components" if fields == Some("") => {}
+                "stream_group_stream" if fields.is_none() => self.group_stream.show_all(),
+                "stream_group_stream" => self.group_stream.entries.add(fields),
+                "stream_group_stream_tags" => self.group_stream.tags.add(fields),
+                "stream_group_stream_disposition" => self.group_stream.disposition.add(fields),
+                "stream_group_stream_side_data" => self.group_stream.side.add(fields),
                 "program" if fields.is_none() => self.program.show_all(),
                 "program_stream" if fields.is_none() => self.program_stream.show_all(),
                 "packet" => self.packet.entries.add(fields),
                 "frame" => self.frame.entries.add(fields),
                 "chapter" => self.chapter.entries.add(fields),
-                "program" => self.program.entries.add(fields),
+                "program" => {
+                    self.program_explicit = true;
+                    self.program.entries.add(fields)
+                }
+                "program_stream_tags" => self.program_stream.tags.add(fields),
+                "program_stream_disposition" => self.program_stream.disposition.add(fields),
                 "program_stream" => self.program_stream.entries.add(fields),
                 "chapter_tags" => self.chapter.tags.add(fields),
                 "program_tags" => self.program.tags.add(fields),
@@ -309,6 +376,7 @@ impl Options {
                             "avi",
                             "flv",
                             "mpegts",
+                            "sdp",
                             "caf",
                             "yuv4mpegpipe",
                         ]
@@ -362,6 +430,30 @@ impl Options {
                     let d = crate::av_gcd(i64::from(fps.num), i64::from(fps.den)) as i32;
                     opts.raw.fps = Some((fps.num / d, fps.den / d));
                 }
+                "-sdp_flags" => {
+                    if !matches!(next()?.to_str(), Some("custom_io" | "+custom_io")) {
+                        return Err("只支持 SDP custom_io 模式".into());
+                    }
+                    opts.custom_io = true;
+                }
+                "-probesize" => {
+                    opts.probe_size = Some(
+                        next()?
+                            .to_string_lossy()
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n >= 32)
+                            .ok_or("无效的探测字节数")?,
+                    )
+                }
+                "-analyzeduration" => {
+                    opts.analyze_duration = Some(
+                        next()?
+                            .to_string_lossy()
+                            .parse::<u64>()
+                            .map_err(|_| "无效的探测时长")?,
+                    )
+                }
                 "-seek_flags" => {
                     opts.preroll = match next()?.to_string_lossy().as_ref() {
                         "preroll" | "+preroll" | "16" | "0x10" => true,
@@ -371,6 +463,7 @@ impl Options {
                 }
                 // 本实现没有原版构建字符串和按线程改变的探测结果，线程数仍受预算限制。
                 "-bitexact" => {}
+                "-show_data" => opts.show_data = true,
                 "-threads" => {
                     let n = next()?
                         .to_string_lossy()
@@ -383,8 +476,13 @@ impl Options {
                 "-loglevel" | "-v" => {
                     opts.quiet = matches!(next()?.to_string_lossy().as_ref(), "quiet" | "-8")
                 }
-                "-show_streams" | "-show_format" | "-show_packets" | "-show_frames"
-                | "-show_chapters" | "-show_programs" => {
+                "-show_streams"
+                | "-show_format"
+                | "-show_packets"
+                | "-show_frames"
+                | "-show_chapters"
+                | "-show_programs"
+                | "-show_stream_groups" => {
                     requested.insert(name.into_owned());
                 }
                 "-count_packets" => opts.count_packets = true,
@@ -401,6 +499,11 @@ impl Options {
                 _ => return Err(format!("不支持的 ffprobe 选项 {name}")),
             }
         }
+        if opts.custom_io != (opts.forced == Some("sdp"))
+            || (opts.analyze_duration.is_some() || opts.probe_size.is_some()) && !opts.custom_io
+        {
+            return Err("SDP 元数据探测需要同时指定 -f sdp 和 -sdp_flags custom_io".into());
+        }
         if opts.input.is_empty() {
             return Err("未指定输入文件".into());
         }
@@ -415,6 +518,24 @@ impl Options {
             return Err("像素格式、尺寸和帧率需要显式指定裸视频输入格式".into());
         }
         // -show_entries 对指定段的字段选择优先于 -show_*，且与两者的前后顺序无关。
+        if requested.contains("-show_stream_groups") {
+            if !opts.group_explicit && !opts.group.enabled() {
+                opts.group.show_all();
+            }
+            if !opts.group_stream.enabled() && opts.stream.enabled() {
+                opts.group_stream = opts.stream.clone();
+            }
+        }
+        if opts.group.entries.all && !opts.group_stream.enabled() {
+            opts.group_stream.show_all();
+        }
+        if requested.contains("-show_programs") && !opts.program_stream.enabled() {
+            if opts.stream.enabled() {
+                opts.program_stream = opts.stream.clone();
+            } else {
+                opts.program_stream.show_all();
+            }
+        }
         for (flag, section) in [
             ("-show_streams", &mut opts.stream),
             ("-show_format", &mut opts.format),
@@ -423,7 +544,10 @@ impl Options {
             ("-show_chapters", &mut opts.chapter),
             ("-show_programs", &mut opts.program),
         ] {
-            if requested.contains(flag) && !section.enabled() {
+            if requested.contains(flag)
+                && !section.enabled()
+                && !(flag == "-show_programs" && opts.program_explicit)
+            {
                 section.show_all();
             }
         }
@@ -469,6 +593,16 @@ impl Row {
     }
 
     fn write(&self, out: &mut impl Write, name: &str, fmt: &Output) -> io::Result<()> {
+        self.write_members(out, name, fmt, &[])
+    }
+
+    fn write_members(
+        &self,
+        out: &mut impl Write,
+        name: &str,
+        fmt: &Output,
+        members: &[Row],
+    ) -> io::Result<()> {
         let plain = matches!(fmt.style, Style::Default);
         if !fmt.no_wrappers {
             if plain {
@@ -488,6 +622,14 @@ impl Row {
             }
             let text = match value {
                 Value::String(s) => s.clone(),
+                Value::Null
+                    if matches!(
+                        key,
+                        "color_space" | "color_transfer" | "color_primaries" | "color_range"
+                    ) =>
+                {
+                    "unknown".into()
+                }
                 Value::Null => "N/A".into(),
                 _ => value.to_string(),
             };
@@ -532,6 +674,34 @@ impl Row {
                         "rotation",
                         "max_content",
                         "max_average",
+                        "ambient_illuminance",
+                        "ambient_light_x",
+                        "ambient_light_y",
+                        "dv_version_major",
+                        "dv_version_minor",
+                        "dv_profile",
+                        "dv_level",
+                        "rpu_present_flag",
+                        "el_present_flag",
+                        "bl_present_flag",
+                        "dv_bl_signal_compatibility_id",
+                        "dv_md_compression",
+                        "type",
+                        "inverted",
+                        "view",
+                        "primary_eye",
+                        "baseline",
+                        "horizontal_disparity_adjustment",
+                        "horizontal_field_of_view",
+                        "projection",
+                        "bound_left",
+                        "bound_top",
+                        "bound_right",
+                        "bound_bottom",
+                        "padding",
+                        "yaw",
+                        "pitch",
+                        "roll",
                     ];
                     for k in order {
                         if let Some(v) = o.get(k) {
@@ -563,7 +733,11 @@ impl Row {
         }
         if !plain {
             writeln!(out)?;
-        } else if !fmt.no_wrappers {
+        }
+        for member in members {
+            member.write(out, "stream", fmt)?;
+        }
+        if plain && !fmt.no_wrappers {
             writeln!(out, "[/{}]", name.to_ascii_uppercase())?;
         }
         Ok(())
@@ -573,7 +747,8 @@ impl Row {
 #[derive(Default)]
 struct Report {
     streams: Vec<Row>,
-    programs: Vec<Row>,
+    programs: Vec<(Row, Vec<Row>)>,
+    groups: Vec<(Row, Vec<Row>)>,
     chapters: Vec<Row>,
     format: Option<Row>,
     error: Option<Row>,
@@ -583,11 +758,29 @@ impl Report {
     fn json(self, opts: &Options) -> Map<String, Value> {
         let mut root = Map::new();
         let ok = self.format.is_some();
+        let nested = |rows: Vec<(Row, Vec<Row>)>, section: &Section| -> Vec<Row> {
+            rows.into_iter()
+                .map(|(mut row, members)| {
+                    if section.enabled() {
+                        row.add(
+                            "streams",
+                            Value::Array(members.into_iter().map(Row::into_json).collect()),
+                        );
+                    }
+                    row
+                })
+                .collect()
+        };
         for (name, enabled, rows) in [
             (
                 "programs",
                 opts.program.enabled() || opts.program_stream.enabled(),
-                self.programs,
+                nested(self.programs, &opts.program_stream),
+            ),
+            (
+                "stream_groups",
+                opts.group.enabled() || opts.group_stream.enabled(),
+                nested(self.groups, &opts.group_stream),
             ),
             ("streams", opts.stream.enabled(), self.streams),
             ("chapters", opts.chapter.enabled(), self.chapters),
@@ -619,8 +812,11 @@ impl Report {
             }
             return writeln!(out);
         }
-        for row in self.programs {
-            row.write(out, "program", fmt)?;
+        for (row, members) in self.programs {
+            row.write_members(out, "program", fmt, &members)?;
+        }
+        for (row, members) in self.groups {
+            row.write_members(out, "stream_group", fmt, &members)?;
         }
         for row in self.streams.into_iter().filter(|_| opts.stream.enabled()) {
             row.write(out, "stream", fmt)?;
@@ -839,6 +1035,22 @@ impl Clock {
     }
 }
 
+fn track_names(
+    track: &Track,
+    mp4: Option<&mp4::Track>,
+) -> (&'static str, &'static str, &'static str) {
+    match mp4.and_then(|t| t.codec).as_ref() {
+        Some(b"dvc " | b"dvcp" | b"dvpp" | b"dv5n" | b"dv5p") => {
+            ("video", "dvvideo", "DV (Digital Video)")
+        }
+        Some(b"av01") => ("video", "av1", "Alliance for Open Media AV1"),
+        Some(b"tmcd") => ("data", "unknown", "unknown"),
+        Some(b"it35") => ("data", "itut_t35", "ITU-T T.35"),
+        Some(b"text") if track.codec_params.is_none() => ("data", "bin_data", "binary data"),
+        _ => codec_names(track.codec_params.as_ref()),
+    }
+}
+
 fn stream_row(
     index: usize,
     track: &Track,
@@ -848,12 +1060,7 @@ fn stream_row(
     first_packet: Option<(i64, u64)>,
     period: Option<rff_core::Rational>,
 ) -> Row {
-    let (kind, name, long) =
-        if mp4.is_some_and(|t| t.codec == Some(*b"text")) && track.codec_params.is_none() {
-            ("data", "bin_data", "binary data")
-        } else {
-            codec_names(track.codec_params.as_ref())
-        };
+    let (kind, name, long) = track_names(track, mp4);
     let mut row = Row::default();
     row.add("index", index);
     row.add("codec_name", name);
@@ -1020,7 +1227,10 @@ fn stream_row(
     row.add("duration", seconds.map(|s| format!("{s:.6}")));
     row.add("bit_rate", bit_rate);
     row.add("nb_frames", count.map(|n| n.to_string()));
-    if let Some(size) = extra_size.filter(|&n| n > 0) {
+    if let Some(size) = extra_size
+        .or_else(|| mp4?.extra_size.map(|n| n as usize))
+        .filter(|&n| n > 0)
+    {
         row.add(
             "extradata_size",
             size as u64 + mp4.and_then(|t| t.layer_bytes).unwrap_or_default(),
@@ -1083,13 +1293,14 @@ impl MediaSource for ProbeSource {
 fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result<Report> {
     let len = file.metadata()?.len();
     let mut periods = Vec::new();
-    let mut head = [0u8; 377];
+    let mut head = [0u8; 564];
     let n = len.min(head.len() as u64) as usize;
     file.rewind()?;
     file.read_exact(&mut head[..n])?;
     file.rewind()?;
     let registry = crate::media::formats();
-    if let Some(fmt) = registry.probe(&head[..n]) {
+    let alignment = scan::transport::sync(&head[..n]);
+    if let Some(fmt) = registry.probe(&head[alignment..n]) {
         match fmt.name {
             "mpegts" | "yuv4mpegpipe" => {
                 return transport::inspect(&mut file, len, opts, &registry, fmt);
@@ -1126,13 +1337,43 @@ fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result
         }
     }
     let piped = matches!(opts.input.to_str(), Some("-" | "pipe:0" | "pipe:"));
-    inspect_source(
+    let wave = if opts.chapter.enabled() && head.starts_with(b"RIFF") && &head[8..12] == b"WAVE" {
+        chapters::wave(&mut file, len, opts)?
+    } else {
+        Vec::new()
+    };
+    let ape = if head.starts_with(b"wvpk") {
+        ape::read(&mut file, len, opts)?
+    } else {
+        None
+    };
+    let private = id3::private(&mut file, &head[..n], opts)?;
+    let mut report = inspect_source(
         opts,
         Box::new(file),
         (!piped).then_some(len),
         index,
         &periods,
-    )
+    )?;
+    index.groups(opts, &mut report)?;
+    if !wave.is_empty() {
+        report.chapters = wave;
+    }
+    if let Some(row) = &mut report.format {
+        if ape.is_some() {
+            row.0.retain(|(key, _)| *key != "tags");
+        }
+        for (key, value) in ape.into_iter().flatten().chain(private) {
+            if matches!(opts.output.style, Style::Json)
+                && let Some((_, Value::Object(tags))) = row.0.iter_mut().find(|t| t.0 == "tags")
+            {
+                tags.entry(key).or_insert(json!(value));
+            } else {
+                row.add("tags", json!({(key):value}));
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn inspect_source(
@@ -1211,7 +1452,7 @@ fn inspect_source(
         }
         let mut ordinal = 0;
         for (i, track) in reader.tracks().iter().enumerate() {
-            let (kind, _, _) = codec_names(track.codec_params.as_ref());
+            let (kind, _, _) = track_names(track, index.tracks.get(&track.id));
             if opts.select.matches(kind, &mut ordinal) {
                 let mut row = stream_row(
                     i,
@@ -1251,6 +1492,12 @@ fn inspect_source(
         .zip(info.time_base)
         .and_then(|(d, tb)| tb.calc_duration(d))
         .map(|d| d.as_secs_f64());
+    if opts.chapter.enabled()
+        && format == "ogg"
+        && let Some(group) = reader.chapters()
+    {
+        report.chapters = chapters::vorbis(group, duration.unwrap_or(0.), opts)?;
+    }
     let start = info
         .time_base
         .filter(|_| format != "wave")

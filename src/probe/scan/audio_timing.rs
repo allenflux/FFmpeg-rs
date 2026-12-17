@@ -40,14 +40,97 @@ pub(crate) fn opus_samples(data: &[u8]) -> Option<i64> {
     (1..=5760).contains(&n).then_some(n)
 }
 
+// AudioSpecificConfig 中的帧长标记紧跟采样频率和声道配置。
+// 频率可以直接用 24 位表示，扩展对象类型还会占用额外的 6 位。
+#[derive(Clone, Copy)]
+pub(super) struct AacConfig {
+    object: u32,
+    short: bool,
+    core: u32,
+    pub rate: Option<u32>,
+}
+
+impl AacConfig {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let mut read = |count: usize| -> Option<u32> {
+            let mut v = 0;
+            for _ in 0..count {
+                v = v * 2 + u32::from((data.get(pos / 8)? >> (7 - pos % 8)) & 1);
+                pos += 1;
+            }
+            Some(v)
+        };
+        let mut object = read(5)?;
+        if object == 31 {
+            object = 32 + read(6)?;
+        }
+        if read(4)? == 15 {
+            read(24)?;
+        }
+        read(4)?;
+        if matches!(object, 5 | 29) {
+            if read(4)? == 15 {
+                read(24)?;
+            }
+            read(5)?;
+        }
+        Some(Self {
+            object,
+            short: read(1)? != 0,
+            core: rff_format::aac::asc_sample_rate(data)?,
+            rate: rff_format::aac::asc_sbr_rate(data),
+        })
+    }
+
+    pub fn profile(self, implicit: bool) -> Option<&'static str> {
+        if self.object == 29 {
+            return Some("HE-AACv2");
+        }
+        if implicit || self.rate.is_some() {
+            return Some("HE-AAC");
+        }
+        match self.object {
+            1 => Some("Main"),
+            2 => Some("LC"),
+            3 => Some("SSR"),
+            4 => Some("LTP"),
+            23 => Some("LD"),
+            39 => Some("ELD"),
+            42 => Some("xHE-AAC"),
+            _ => None,
+        }
+    }
+
+    pub fn frame(self) -> u64 {
+        let normal = match (self.object, self.short) {
+            (42, true) => 768,
+            (_, true) => 960,
+            _ => 1024,
+        };
+        if matches!(self.object, 23 | 39) {
+            normal / 2
+        } else {
+            normal
+        }
+    }
+
+    fn preroll(self, implicit: bool) -> u64 {
+        let sbr = implicit || self.rate.is_some();
+        let double = self.rate.map_or(implicit, |r| r > self.core);
+        let frames = 1 + u64::from(sbr) + 2 * u64::from(self.object == 39);
+        (self.frame() * frames) << u32::from(double)
+    }
+}
+
 pub(super) fn preroll(s: &Stream, fmt: &str, sbr: bool) -> u64 {
     let declared = (s.seek_preroll_ns as u128 * u128::from(s.sample_rate) / 1_000_000_000)
         .min(u128::from(u32::MAX)) as u64;
     declared.max(match s.codec_id {
         CodecId::Mp3 => u64::from(mp3_preroll(s.sample_rate, s.channels == 1)),
         CodecId::Opus if fmt == "ogg" => 3840,
-        CodecId::Aac if sbr => 4096,
-        CodecId::Aac => 1024,
+        CodecId::Aac => AacConfig::parse(&s.extradata)
+            .map_or(if sbr { 4096 } else { 1024 }, |cfg| cfg.preroll(sbr)),
         _ => 0,
     })
 }
@@ -308,10 +391,10 @@ impl CafReader {
         file.read_exact(&mut pakt)?;
         let n = u64::from_be_bytes(pakt[..8].try_into().map_err(invalid)?);
         let delay = i64::from(u32_at(&pakt, 16));
-        if s.codec_id == CodecId::Opus && channels <= 2 && delay <= i64::from(u16::MAX) {
+        if s.codec_id == CodecId::Opus && channels <= 2 {
             let mut head = b"OpusHead".to_vec();
             head.extend([1, channels as u8]);
-            head.extend((delay as u16).to_le_bytes());
+            head.extend((delay.min(i64::from(u16::MAX)) as u16).to_le_bytes());
             head.extend(s.sample_rate.to_le_bytes());
             head.extend([0; 3]);
             s.extradata = head;
@@ -425,6 +508,21 @@ pub(crate) fn ogg_pages(file: &mut File, len: u64) -> io::Result<Vec<(i64, u64)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aac_frame_length_and_sbr_rate_control_preroll() {
+        for (data, name, preroll) in [
+            (&[0x11, 0x84][..], "LC", 960),
+            (&[0xf8, 0xe6, 0x40, 0], "ELD", 1536),
+            (&[0x13, 0x10, 0x56, 0xe5, 0x98], "HE-AAC", 4096),
+            (&[0x11, 0x90, 0x56, 0xe5, 0x98], "HE-AAC", 2048),
+        ] {
+            let cfg = AacConfig::parse(data).unwrap();
+            assert_eq!(cfg.profile(false), Some(name));
+            assert_eq!(cfg.preroll(false), preroll);
+        }
+        assert!(AacConfig::parse(&[0xf8, 0xe6]).is_none());
+    }
 
     #[test]
     fn reservoir_and_preskip_depend_on_stream_parameters() {

@@ -1,5 +1,6 @@
 //! 直接从 Y4M 头或 MPEG-TS 的首尾时间戳获取视频信息，无需解码画面。
 
+use super::scan::transport as psi;
 use super::{Map, Options, Report, Row, Value, rate};
 use rff_core::{CodecId, MediaType, PixelFormat};
 use rff_format::{Stream, avc, hvc};
@@ -218,10 +219,18 @@ pub(super) fn inspect(
         }
         end + 1
     };
+    let (programs, pids) = if ts {
+        psi::tables(&data)
+    } else {
+        Default::default()
+    };
+    let epg = ts && psi::has_epg(&data);
     let mut demux = registry
         .open_demuxer(fmt.name, Box::new(Cursor::new(data)))
         .map_err(invalid)?;
     let mut streams = demux.read_header().map_err(invalid)?;
+    opts.access.header(&streams)?;
+    opts.access.count(streams.len() + usize::from(epg))?;
     let mut timing = vec![Timing::default(); streams.len()];
     if ts {
         loop {
@@ -252,18 +261,42 @@ pub(super) fn inspect(
             end = Some(end.map_or(t, |s| s.max(t)));
         }
         if opts.stream.enabled()
-            && opts
-                .select
-                .matches(&stream.media_type.to_string(), &mut ordinal)
+            && psi::matches(
+                &programs,
+                &pids,
+                stream.index,
+                &opts.select,
+                &stream.media_type.to_string(),
+                &mut ordinal,
+            )
         {
-            report.streams.push(stream_row(stream, times, opts));
+            let mut row = stream_row(stream, times, opts);
+            if let Some(&pid) = pids.get(stream.index) {
+                for p in &programs {
+                    p.adjust_codec(pid, &mut row);
+                }
+                if opts.stream.entries.contains("id") {
+                    row.add("id", format!("0x{pid:x}"));
+                }
+            }
+            report.streams.push(row);
         }
+    }
+    if epg && opts.stream.enabled() && opts.select.matches("data", &mut ordinal) {
+        let mut row = Row::default();
+        row.add("index", streams.len());
+        row.add("codec_name", "epg");
+        row.add("codec_type", "data");
+        row.add("id", "0x12");
+        row.add("time_base", "1/90000");
+        row.finish(&opts.stream, Map::new(), Map::new());
+        report.streams.push(row);
     }
     let duration = start.zip(end).map(|(s, e)| e - s);
     let mut row = Row::default();
     row.add("filename", opts.filename());
-    row.add("nb_streams", streams.len());
-    row.add("nb_programs", u8::from(ts));
+    row.add("nb_streams", streams.len() + usize::from(epg));
+    row.add("nb_programs", programs.len());
     row.add("nb_stream_groups", 0);
     row.add("format_name", fmt.name);
     row.add(

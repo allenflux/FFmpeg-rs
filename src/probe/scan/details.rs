@@ -1,6 +1,7 @@
 //! 只有容器明确给出的色彩、显示矩阵和 HDR 数据才作为元数据输出。
 //! 普通的文件信息仍由已有的容器探测器负责，以下逻辑也为更多 RFF 容器提供回退。
 mod mov;
+mod spatial;
 use super::*;
 use rff_core::ColorRange;
 use std::fmt::Write as _;
@@ -48,8 +49,8 @@ pub(super) fn colors(row: &mut Row, s: &Stream) {
     row.add("color_range", range);
     for (key, id) in [
         ("color_space", s.color.matrix),
-        ("color_primaries", s.color.primaries),
         ("color_transfer", s.color.transfer),
+        ("color_primaries", s.color.primaries),
     ] {
         row.add(key, color_name(id, key));
     }
@@ -352,10 +353,19 @@ pub(super) fn fallback(source: &mut Source, opts: &Options, movie: &mp4::Index) 
     report
 }
 
-pub(super) fn metadata(source: &mut Source, opts: &Options, report: &mut Report) -> io::Result<()> {
+pub(super) fn metadata(
+    source: &mut Source,
+    opts: &Options,
+    report: &mut Report,
+    movie: &mp4::Index,
+) -> io::Result<()> {
     let mut budget = (crate::limits::memory_bytes() / 32).min(16 << 20);
-    if opts.chapter.enabled() {
+    if opts.chapter.enabled() && report.chapters.is_empty() {
+        let hidden = spatial::hidden_chapters(&source.ebml);
         for c in source.demux.chapters() {
+            if hidden.contains(&c.id) {
+                continue;
+            }
             let mut row = Row::default();
             row.add("id", c.id);
             row.add("time_base", c.time_base.to_string());
@@ -385,6 +395,23 @@ pub(super) fn metadata(source: &mut Source, opts: &Options, report: &mut Report)
     }
     for (&i, row) in source.selected.iter().zip(&mut report.streams) {
         let s = &source.streams[i];
+        if opts.show_data && opts.stream.entries.contains("extradata") {
+            let text = dump(&s.extradata, opts)?;
+            budget = budget
+                .checked_sub(text.len())
+                .ok_or_else(|| invalid("流附加数据超过预算"))?;
+            let pos = row
+                .0
+                .iter()
+                .position(|(key, _)| {
+                    matches!(
+                        *key,
+                        "extradata_size" | "tags" | "side_data_list" | "disposition"
+                    )
+                })
+                .unwrap_or(row.0.len());
+            row.0.insert(pos, ("extradata", json!(text)));
+        }
         let want_mime = opts.stream.entries.contains("mime_codec_string");
         let want_delay = s.media_type == MediaType::Video
             && matches!(source.fmt, "mp4" | "mov")
@@ -452,6 +479,13 @@ pub(super) fn metadata(source: &mut Source, opts: &Options, report: &mut Report)
             let s = &source.streams[i];
             for (key, value) in &mut row.0 {
                 match *key {
+                    "profile" if s.codec_id == CodecId::Aac => {
+                        if let Some(name) = audio_timing::AacConfig::parse(&s.extradata)
+                            .and_then(|cfg| cfg.profile(source.preroll[i] == 4096))
+                        {
+                            *value = json!(name);
+                        }
+                    }
                     "initial_padding" if source.padding[i] != 0 => {
                         *value = json!(source.padding[i])
                     }
@@ -468,6 +502,20 @@ pub(super) fn metadata(source: &mut Source, opts: &Options, report: &mut Report)
         }
         if source.streams[i].media_type == MediaType::Video && !opts.raw_format() {
             display(row, &source.streams[i], opts);
+            if opts.stream.side.enabled() {
+                for datum in spatial::mkv(&source.ebml, s) {
+                    side(row, &opts.stream.side, opts, datum);
+                }
+            }
+            if opts.stream.side.enabled()
+                && let Some(track) = movie.by_stream(s)
+            {
+                for (tag, data) in &track.side_data {
+                    if let Some(datum) = spatial::datum(tag, data, s) {
+                        side(row, &opts.stream.side, opts, datum);
+                    }
+                }
+            }
         }
     }
     if !opts.program.enabled() && !opts.program_stream.enabled() {
@@ -492,18 +540,19 @@ pub(super) fn metadata(source: &mut Source, opts: &Options, report: &mut Report)
         row.finish(&opts.program, tags, Map::new());
         let mut streams = Vec::new();
         for &i in &source.selected {
-            if let Some(&pid) = source.pids.get(i)
+            if opts.program_stream.enabled()
+                && let Some(&pid) = source.pids.get(i)
                 && p.pids.contains(&pid)
             {
                 let mut member = stream(&source.streams[i], &opts.program_stream, None);
                 if opts.program_stream.entries.contains("id") {
                     member.add("id", format!("0x{pid:x}"));
                 }
-                streams.push(member.into_json());
+                p.adjust_codec(pid, &mut member);
+                streams.push(member);
             }
         }
-        row.add("streams", streams);
-        report.programs.push(row);
+        report.programs.push((row, streams));
     }
     Ok(())
 }

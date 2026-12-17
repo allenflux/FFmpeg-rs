@@ -122,6 +122,57 @@ pub extern "C" fn av_cpu_force_count(n: i32) {
     FORCED.store(n, Ordering::Relaxed);
 }
 
+// 从 Linux 为新进程调度的 CPU 起向后选取，绕过掩码里的空洞。
+// 每个任务都从最小 CPU 编号开始会让并发转码挤到同一核。
+#[cfg(any(target_os = "linux", test))]
+fn allowed_cores(
+    current: usize,
+    max: usize,
+    limit: usize,
+    allowed: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = usize> {
+    let first = if current < max { current } else { 0 };
+    (first..max)
+        .chain(0..first)
+        .filter(move |&id| allowed(id))
+        .take(limit)
+}
+
+/// 同一个 Linux 网络命名空间内的单核 CLI 优先错开运行。只占用本地抽象名称，
+/// 不收发消息，不创建文件。被强杀时内核也会释放名称。沙箱禁用 Unix 套接字、
+/// 或所有核都被占用时退回原调度结果，始终不扩大调用方允许的 CPU 集合。
+#[cfg(target_os = "linux")]
+fn preferred_core(cpus: &rustix::thread::CpuSet, limit: usize) -> usize {
+    use std::io::ErrorKind;
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+    static SLOT: OnceLock<(usize, UnixDatagram)> = OnceLock::new();
+    let current = rustix::thread::sched_getcpu();
+    if limit != 1 {
+        return current;
+    }
+    if let Some((id, _)) = SLOT.get() {
+        return *id;
+    }
+    for id in allowed_cores(
+        current,
+        rustix::thread::CpuSet::MAX_CPU,
+        cpus.count() as usize,
+        |id| cpus.is_set(id),
+    ) {
+        let slot = SocketAddr::from_abstract_name(format!("ffmpeg-rs.cpu.{id}"))
+            .and_then(|addr| UnixDatagram::bind_addr(&addr));
+        match slot {
+            Ok(socket) => return SLOT.get_or_init(|| (id, socket)).0,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
+            Err(_) => break,
+        }
+    }
+    current
+}
+
 /// 只在 CLI 启动、创建任何工作线程之前调用，后续线程继承该限制。
 pub fn initialize() -> Result<(), String> {
     let limits = config()?;
@@ -132,10 +183,12 @@ pub fn initialize() -> Result<(), String> {
         let cpus = sched_getaffinity(None).map_err(|e| format!("无法读取 CPU 集合 {e}"))?;
         if cpus.count() as usize > limits.cores {
             let mut subset = CpuSet::new();
-            for id in (0..CpuSet::MAX_CPU)
-                .filter(|&id| cpus.is_set(id))
-                .take(limits.cores)
-            {
+            for id in allowed_cores(
+                preferred_core(&cpus, limits.cores),
+                CpuSet::MAX_CPU,
+                limits.cores,
+                |id| cpus.is_set(id),
+            ) {
                 subset.set(id);
             }
             sched_setaffinity(None, &subset).map_err(|e| format!("CPU 限制失败 {e}"))?;
@@ -168,6 +221,16 @@ pub fn initialize() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn affinity_keeps_the_scheduled_cpu_and_respects_sparse_masks() {
+        let select = |start, n| {
+            allowed_cores(start, 10, n, |id| [2, 5, 9].contains(&id)).collect::<Vec<_>>()
+        };
+        assert_eq!(select(5, 1), [5]);
+        assert_eq!(select(9, 2), [9, 2]);
+        assert_eq!(select(6, 1), [9]);
+        assert_eq!(select(11, 4), [2, 5, 9]);
+    }
     #[test]
     fn nested_quotas() {
         let path = env::temp_dir().join(format!("ffmpeg-rs-group-{}", std::process::id()));

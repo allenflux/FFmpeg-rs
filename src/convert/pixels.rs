@@ -2,6 +2,15 @@
 //! 软件像素转换。用分量描述符解释位移、字节序和半平面布局，
 //! 每个分量独立计算行宽，避免奇数高、奇数宽时吃掉最后一个色度样本。
 mod borders;
+mod combine;
+mod effects;
+mod geometry;
+pub(crate) use combine::Combine;
+pub(crate) use geometry::Geometry;
+mod unsharp;
+mod window;
+pub(crate) use effects::Effect;
+pub(crate) use window::Window;
 mod geq;
 mod kernel;
 use super::image::{self, Descriptor, RGB};
@@ -26,7 +35,7 @@ impl Format {
         let supported = matches!(d.count, 1..=4)
             && d.flags & !(1 | 16 | 32 | 128 | 512) == 0
             && (if floating {
-                d.comp[0].depth == 32
+                matches!(d.comp[0].depth, 16 | 32)
             } else {
                 matches!(d.comp[0].depth, 8..=16)
             })
@@ -54,6 +63,7 @@ impl Format {
     pub fn same_float_layout(self, other: Self) -> bool {
         self.float()
             && other.float()
+            && self.0.comp[0].depth == other.0.comp[0].depth
             && self.0.count == other.0.count
             && self.0.planes() == other.0.planes()
     }
@@ -111,6 +121,7 @@ impl Format {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Image {
     fmt: Format,
     size: Size,
@@ -124,11 +135,12 @@ impl Image {
             return Err("浮点像素布局不兼容".into());
         }
         let mut out = vec![0; raw.len()];
+        let bytes = (fmt.0.comp[0].depth / 8) as usize;
         let swap = (fmt.0.flags ^ dst.0.flags) & 1 != 0;
         Self::samples(fmt, size, |_, _, p, _, _| {
-            out[p..p + 4].copy_from_slice(&raw[p..p + 4]);
+            out[p..p + bytes].copy_from_slice(&raw[p..p + bytes]);
             if swap {
-                out[p..p + 4].reverse();
+                out[p..p + bytes].reverse();
             }
         })?;
         Ok(out)
@@ -280,6 +292,16 @@ impl Image {
         }
         let mask = ((1u32 << fmt.depth()) - 1) as u16;
         Self::samples(fmt, size, |i, k, p, s, wide| {
+            if fmt.float() && fmt.0.comp[0].depth == 16 {
+                let bytes = [data[p], data[p + 1]];
+                let f = if fmt.0.flags & 1 != 0 {
+                    exr::prelude::f16::from_be_bytes(bytes)
+                } else {
+                    exr::prelude::f16::from_le_bytes(bytes)
+                };
+                planes[i][k] = (f.to_f32() * 65535.0).round_ties_even() as u16;
+                return;
+            }
             if fmt.float() {
                 let bytes = [data[p], data[p + 1], data[p + 2], data[p + 3]];
                 let f = if fmt.0.flags & 1 != 0 {
@@ -350,6 +372,16 @@ impl Image {
             if self.fmt.float() {
                 // 与 output.c 一样先将定点转换结果乘以单精度倒数，再按目标字节序写出。
                 let f = f32::from(self.planes[i][k]) * (1.0 / 65535.0);
+                if self.fmt.0.comp[0].depth == 16 {
+                    let v = exr::prelude::f16::from_f32(f);
+                    let bytes = if self.fmt.0.flags & 1 != 0 {
+                        v.to_be_bytes()
+                    } else {
+                        v.to_le_bytes()
+                    };
+                    data[p..p + 2].copy_from_slice(&bytes);
+                    return;
+                }
                 let bytes = if self.fmt.0.flags & 1 != 0 {
                     f.to_be_bytes()
                 } else {
@@ -521,7 +553,10 @@ impl Image {
         }
         let (from, to) = (src.depth(), fmt.depth());
         let mut planes = std::array::from_fn(|_| Vec::new());
-        let direct = (from == to && !fmt.low_rgb())
+        // 半精度 RGB 转换到单精度时，原版经过定点 YUV 矩阵。
+        let direct = (from == to
+            && !fmt.low_rgb()
+            && !(src.float() && fmt.float() && src.0.comp[0].depth != fmt.0.comp[0].depth))
             || (from >= 10
                 && to >= 10
                 && (fmt.0.planes() == 1 || src.0.planes() == 1)
