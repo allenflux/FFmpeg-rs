@@ -131,6 +131,44 @@ fn overlaps_surface(start: usize, end: usize) -> bool {
 
 mod vulkan;
 
+// 对照合成样片逐包检查排空和时间戳，防止只有文件头或漏写尾帧时误报通过。
+#[cfg(all(test, nvidia))]
+fn verify_output(file: &str, codec: CodecId) {
+    let mut d = crate::media::formats()
+        .open_demuxer_seekable("mp4", Box::new(std::fs::File::open(file).unwrap()))
+        .unwrap();
+    let streams = d.read_header().unwrap();
+    assert_eq!(streams.len(), 1);
+    let s = &streams[0];
+    assert_eq!((s.width, s.height, s.codec_id), (640, 360, codec));
+    for i in 0..75 {
+        let packet = d.read_packet().expect("编码器未写出完整的 75 帧");
+        assert!(!packet.data.is_empty());
+        let t = packet.pts.expect("缺少显示时间戳") as f64 * s.time_base.as_f64();
+        assert!((t - i as f64 / 25.).abs() < 0.0001, "第 {i} 帧时间 {t}");
+    }
+    assert!(matches!(d.read_packet(), Err(rff_core::Error::Eof)));
+}
+
+// 单独将主机帧送入 NVENC。硬解不可用时也能定位编码器和 MP4 封装问题。
+#[cfg(all(test, nvidia))]
+#[test]
+#[ignore = "需要 NVIDIA 显卡和 75 帧合成输入"]
+fn cuda_encoder_only() {
+    for (name, codec, out) in [
+        ("h264_nvenc", CodecId::H264, "enc-h264.mp4"),
+        ("hevc_nvenc", CodecId::Hevc, "enc-hevc.mp4"),
+    ] {
+        assert!(!std::path::Path::new(out).exists());
+        let args = [
+            "-hwaccel", "none", "-i", "src.mp4", "-an", "-c:v", name, "-b:v", "2M", "-g", "25", out,
+        ]
+        .map(std::ffi::OsString::from);
+        crate::media::run(&args).unwrap_or_else(|e| panic!("{name} 编码失败，{e}"));
+        verify_output(out, codec);
+    }
+}
+
 // 只在集成测试里调用库入口。业务 CLI 仍然必须通过 cgroup v2 硬限制检查。
 // 输入固定为 75 帧的合成 H.264。要求调用者在独立目录中准备样本，禁止覆盖已有文件。
 #[cfg(all(test, nvidia))]
@@ -168,6 +206,14 @@ fn cuda_transcode_synthetic() {
         crate::media::run(&args).unwrap_or_else(|e| panic!("{input} -> {codec} 失败，{e}"));
         let size = std::fs::metadata(out).unwrap().len();
         assert!(size > 0);
+        verify_output(
+            out,
+            if codec == "h264_nvenc" {
+                CodecId::H264
+            } else {
+                CodecId::Hevc
+            },
+        );
         println!("{input} -> {codec} {out} {size}");
         input = out;
     }

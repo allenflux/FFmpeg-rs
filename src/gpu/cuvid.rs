@@ -85,9 +85,21 @@ struct State {
     surfaces: u8,
     budget: Option<VideoBudget>,
     coded: (u32, u32, i32, i32),
+    // cuvidParseVideoData 可能吞掉回调返回的 0，须保留首次失败。
+    failure: Option<Error>,
+    decoded: u64,
+    displayed: u64,
 }
 impl State {
+    fn fail(&mut self, reason: impl Into<String>) -> i32 {
+        if self.failure.is_none() {
+            self.failure = Some(Error::invalid(reason.into()));
+        }
+        0
+    }
     fn configure(&mut self, f: &CUVIDEOFORMAT) -> i32 {
+        #[cfg(test)]
+        eprintln!("NVDEC 序列 {f:?}");
         let a = &f.display_area;
         let (cw, ch) = (f.coded_width, f.coded_height);
         if cw == 0
@@ -106,7 +118,7 @@ impl State {
             || f.chroma_format != cudaVideoChromaFormat::YUV420
             || f.progressive_sequence == 0
         {
-            return 0;
+            return self.fail(format!("NVDEC 不支持此视频序列 {f:?}"));
         }
         let (w, h) = ((a.right - a.left) as usize, (a.bottom - a.top) as usize);
         let count = f.min_num_decode_surfaces.max(2);
@@ -114,7 +126,9 @@ impl State {
             || count > 32
             || cw as usize * ch as usize * 64 > crate::limits::memory_bytes()
         {
-            return 0;
+            return self.fail(format!(
+                "NVDEC 非法尺寸或解码表面超出内存预算 {w}x{h}, {count}"
+            ));
         }
         if !self.handle.is_null() {
             return if (self.width, self.height) == (w, h)
@@ -123,13 +137,13 @@ impl State {
             {
                 i32::from(self.surfaces)
             } else {
-                0
+                self.fail("NVDEC 不允许解码会话中途改变格式")
             };
         }
         let Ok(budget) =
             VideoBudget::surfaces(self.cu, cw as usize, ch as usize, count as usize + 2)
         else {
-            return 0;
+            return self.fail("NVDEC 解码表面超出显存预算");
         };
         // SAFETY: 所有保留字段必须置零，其他字段为整数、可空句柄或整数新类型。
         let mut info: CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
@@ -137,6 +151,8 @@ impl State {
         info.ChromaFormat = f.chroma_format;
         info.ulWidth = cw.into();
         info.ulHeight = ch.into();
+        info.ulMaxWidth = cw.into();
+        info.ulMaxHeight = ch.into();
         info.ulTargetWidth = w as u64;
         info.ulTargetHeight = h as u64;
         info.ulNumDecodeSurfaces = count.into();
@@ -157,11 +173,14 @@ impl State {
         };
         let mut handle = null_mut();
         // SAFETY: 已核对编码尺寸、显示区域和位深，当前线程持有 CUDA 上下文。
-        if unsafe { (self.video.cuvidCreateDecoder)(&mut handle, &mut info) }.0 != 0 {
-            return 0;
+        let rc = unsafe { (self.video.cuvidCreateDecoder)(&mut handle, &mut info) }.0;
+        if rc != 0 {
+            return self.fail(format!(
+                "cuvidCreateDecoder 失败 {rc}，编码 {cw}x{ch}，显示 {w}x{h}，表面 {count}"
+            ));
         }
         if handle.is_null() {
-            return 0;
+            return self.fail("cuvidCreateDecoder 返回空句柄");
         }
         self.budget = Some(budget);
         self.coded = (cw, ch, a.left, a.top);
@@ -188,7 +207,7 @@ impl State {
         params.top_field_first = info.top_field_first;
         let (mut addr, mut pitch) = (0, 0);
         // SAFETY: 解码句柄和画面编号属于同一会话，输出映射在守卫析构前有效。
-        if unsafe {
+        let rc = unsafe {
             (self.video.cuvidMapVideoFrame64)(
                 self.handle,
                 info.picture_index,
@@ -197,9 +216,9 @@ impl State {
                 &mut params,
             )
         }
-        .0 != 0
-        {
-            return 0;
+        .0;
+        if rc != 0 {
+            return self.fail(format!("cuvidMapVideoFrame64 失败 {rc}"));
         }
         let _mapping = Surface(self.video, self.handle, addr);
         let pitch = pitch as usize;
@@ -219,8 +238,9 @@ impl State {
         }
         raw.resize(n, 0);
         // SAFETY: NV12 的 Y 和 UV 使用相同 pitch，高度为 h 和 h/2，目标长度正好为 n。
-        if unsafe { (self.cu.cuMemcpyDtoH_v2)(raw.as_mut_ptr().cast(), addr, n) }.0 != 0 {
-            return 0;
+        let rc = unsafe { (self.cu.cuMemcpyDtoH_v2)(raw.as_mut_ptr().cast(), addr, n) }.0;
+        if rc != 0 {
+            return self.fail(format!("NVDEC cuMemcpyDtoH_v2 失败 {rc}"));
         }
         let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
         if y.try_reserve_exact(w * h).is_err()
@@ -238,6 +258,11 @@ impl State {
                 v.push(b)
             }
         }
+        #[cfg(test)]
+        if self.displayed < 3 {
+            eprintln!("NVDEC 输出 {info:?}，pitch={pitch}");
+        }
+        self.displayed += 1;
         self.frames.push_back(Frame::Video(VideoFrame {
             width: w as u32,
             height: h as u32,
@@ -274,8 +299,16 @@ unsafe extern "C" fn decode(data: *mut c_void, p: *mut CUVIDPICPARAMS) -> i32 {
     }
     // SAFETY: 图像参数由同一驱动的解析器提供，只在本次回调交给解码器。
     unsafe {
-        let s = &*data.cast::<State>();
-        i32::from(!s.handle.is_null() && (s.video.cuvidDecodePicture)(s.handle, p).0 == 0)
+        let s = &mut *data.cast::<State>();
+        if s.handle.is_null() {
+            return s.fail("NVDEC 未收到有效参数集");
+        }
+        let rc = (s.video.cuvidDecodePicture)(s.handle, p).0;
+        if rc != 0 {
+            return s.fail(format!("cuvidDecodePicture 失败 {rc}"));
+        }
+        s.decoded += 1;
+        1
     }
 }
 unsafe extern "C" fn display(data: *mut c_void, f: *mut CUVIDPARSERDISPINFO) -> i32 {
@@ -287,7 +320,11 @@ unsafe extern "C" fn display(data: *mut c_void, f: *mut CUVIDPARSERDISPINFO) -> 
     }
     // SAFETY: 同一解析器不会并发进入回调，遇到非法输入禁止异常展开越过 ABI。
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        (&mut *data.cast::<State>()).display(&*f)
+        let state = &mut *data.cast::<State>();
+        if state.display(&*f) == 0 {
+            return state.fail("NVDEC 映射参数异常或帧暂存区超出预算");
+        }
+        1
     }))
     .unwrap_or(0)
 }
@@ -298,6 +335,7 @@ struct Decode {
     video: &'static CuvidApi,
     finished: bool,
     error: Option<Error>,
+    inputs: u64,
 }
 // SAFETY: 状态与驱动对象独占，每次调用都在当前线程压入对应 CUDA 上下文。
 unsafe impl Send for Decode {}
@@ -336,6 +374,9 @@ pub(crate) fn decoder(id: CodecId, device: i32) -> Result<Box<dyn Decoder>> {
         surfaces: 0,
         budget: None,
         coded: (0, 0, 0, 0),
+        failure: None,
+        decoded: 0,
+        displayed: 0,
     }));
     let mut session = Decode {
         device,
@@ -344,6 +385,7 @@ pub(crate) fn decoder(id: CodecId, device: i32) -> Result<Box<dyn Decoder>> {
         video,
         finished: false,
         error: None,
+        inputs: 0,
     };
     // SAFETY: 参数只包含可为零的整数、句柄与回调指针。
     let mut params: CUVIDPARSERPARAMS = unsafe { std::mem::zeroed() };
@@ -385,10 +427,61 @@ impl Decode {
             },
         };
         // SAFETY: 同步解析时源切片没有移动，调用结束后驱动不再读取它。
-        unsafe { check((self.video.cuvidParseVideoData)(self.parser, &mut packet)) }
+        let rc = unsafe { (self.video.cuvidParseVideoData)(self.parser, &mut packet) };
+        // SAFETY: 解析调用已结束，同步回调不会与读取状态重叠。
+        let state = unsafe { &mut *self.state };
+        if let Some(err) = state.failure.take() {
+            return Err(err);
+        }
+        check(rc)?;
+        if p.is_none() && self.inputs != 0 {
+            #[cfg(test)]
+            eprintln!(
+                "NVDEC 包 {} 解码 {} 显示 {}",
+                self.inputs, state.decoded, state.displayed
+            );
+            if state.displayed == 0 {
+                return Err(Error::invalid(format!(
+                    "NVDEC 排空无输出，输入 {} 包，解码 {} 帧，序列已配置 {}",
+                    self.inputs,
+                    state.decoded,
+                    !state.handle.is_null()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 impl Decoder for Decode {
+    fn configure(&mut self, params: &rff_codec::CodecParams) -> rff_core::Result<()> {
+        // MP4 解复用器默认输出 Annex B，但容器参数集也应单独送入解析器，
+        // 以覆盖片段、非关键帧起始、参数集只存于 avcC/hvcC 等情况。
+        let extra = &params.extradata;
+        if extra.is_empty() {
+            return Ok(());
+        }
+        if extra.len() > crate::limits::memory_bytes() / 64 {
+            return Err(Error::invalid("NVDEC 视频参数集超出内存预算"));
+        }
+        let bytes = match (params.codec_id, extra[0]) {
+            (CodecId::H264, 1) => {
+                rff_format::avc::parse_avcc(extra)
+                    .ok_or_else(|| Error::invalid("NVDEC 无效 avcC"))?
+                    .headers_annexb
+            }
+            (CodecId::Hevc, 1) => {
+                rff_format::hvc::parse_hvcc(extra)
+                    .ok_or_else(|| Error::invalid("NVDEC 无效 hvcC"))?
+                    .headers_annexb
+            }
+            _ => extra.clone(),
+        };
+        if !bytes.is_empty() {
+            self.parse(Some(&Packet::from_data(0, bytes)))?;
+        }
+        Ok(())
+    }
+
     fn send_packet(&mut self, p: &Packet) -> rff_core::Result<()> {
         if self.finished {
             return Err(Error::Eof);
@@ -396,6 +489,16 @@ impl Decoder for Decode {
         if p.data.len() > crate::limits::memory_bytes() / 8 {
             return Err(Error::invalid("NVDEC 输入包超出内存预算"));
         }
+        #[cfg(test)]
+        if self.inputs == 0 {
+            eprintln!(
+                "NVDEC 首包 {} 字节 {:?}，pts={:?}",
+                p.data.len(),
+                &p.data[..p.data.len().min(12)],
+                p.pts
+            );
+        }
+        self.inputs += 1;
         self.parse(Some(p))
     }
     fn receive_frame(&mut self) -> rff_core::Result<Frame> {

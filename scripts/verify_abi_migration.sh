@@ -10,7 +10,7 @@ mkdir -p target
 work=$(mktemp -d "$root/target/abi-migration.XXXXXXXX")
 echo "临时对照目录 $work"
 if [[ $# == 0 ]]; then
-    set -- bsf_graph codec_catalog codec_misc codec_platform codec_private convert_extra dct dirac dv eval exif exif_tags format_extra format_transport graph hdr iamf integrity metadata options queues subtitle tx workers
+    set -- bsf_graph codec_catalog codec_misc codec_platform codec_private convert_extra dct dirac dv eval exif exif_tags format_extra format_transport foundation graph hdr iamf integrity metadata options queues subtitle tx workers
 fi
 for test in "$@"; do
     here="$work/$test"

@@ -325,12 +325,22 @@ unsafe extern "C" fn av_match_name(name: Str, names: Str) -> i32 {
     }
     // SAFETY: 在原输入上按逗号切片，不保留任何指针。
     let (s, list) = unsafe { (bytes(name), bytes(names)) };
-    for part in list.split(|&b| b == b',').filter(|s| !s.is_empty()) {
-        let neg = part.starts_with(b"-");
-        let key = &part[usize::from(neg)..];
-        if key == b"ALL" || s.eq_ignore_ascii_case(key) {
+    let mut rest = list;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|&b| b == b',').unwrap_or(rest.len());
+        let neg = rest.starts_with(b"-");
+        let key = &rest[usize::from(neg)..];
+        let size = end - usize::from(neg);
+        // 原接口按两者中较长的一方比较，名称本身也可含逗号。末尾分隔符不产生新项。
+        if (size == 3 && key.starts_with(b"ALL"))
+            || (size <= s.len()
+                && key
+                    .get(..s.len())
+                    .is_some_and(|v| s.eq_ignore_ascii_case(v)))
+        {
             return i32::from(!neg);
         }
+        rest = rest.get(end + 1..).unwrap_or_default();
     }
     0
 }
@@ -338,11 +348,26 @@ unsafe extern "C" fn av_match_name(name: Str, names: Str) -> i32 {
 unsafe extern "C" fn av_match_list(name: Str, list: Str, sep: c_char) -> i32 {
     // SAFETY: 在调用方提供的两个零结尾列表上进行区分大小写的匹配。
     let (a, b) = unsafe { (bytes(name), bytes(list)) };
-    let split = |&x: &u8| x == sep as u8;
-    i32::from(
-        a.split(split)
-            .any(|x| !x.is_empty() && b.split(split).any(|y| x == y)),
-    )
+    // 原循环从下标 1 开始检查分隔符，首字符也是分隔符时必须继续比较下一段。
+    fn fields(mut s: &[u8], sep: u8) -> impl Iterator<Item = &[u8]> {
+        std::iter::from_fn(move || {
+            if s.is_empty() {
+                return None;
+            }
+            let n = s[1..]
+                .iter()
+                .position(|&x| x == sep)
+                .map_or(s.len(), |n| n + 1);
+            let field = &s[..n];
+            s = if s[0] == sep {
+                &s[1..]
+            } else {
+                s.get(n + 1..).unwrap_or_default()
+            };
+            Some(field)
+        })
+    }
+    i32::from(fields(a, sep as u8).any(|x| fields(b, sep as u8).any(|y| x == y)))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_find_info_tag(out: Out, size: i32, tag: Str, info: Str) -> i32 {

@@ -4,6 +4,7 @@ struct Decoder<'a> {
     dst: &'a mut [std::mem::MaybeUninit<u8>],
     pos: usize,
     error: i32,
+    padding: bool,
 }
 impl Decoder<'_> {
     fn byte(&mut self) -> usize {
@@ -11,8 +12,9 @@ impl Decoder<'_> {
             self.src = tail;
             x as usize
         } else {
-            self.error |= 1;
-            1
+            // 模拟原接口约定的零填充，不对调用方提供的缓冲区做越界读取。
+            self.padding = true;
+            0
         }
     }
     fn length(&mut self, x: usize, mask: usize) -> usize {
@@ -21,6 +23,10 @@ impl Decoder<'_> {
         }
         let mut n = mask;
         loop {
+            if self.src.is_empty() {
+                self.error |= 1;
+                return n + 1;
+            }
             let b = self.byte();
             if b != 0 {
                 return n + b;
@@ -41,7 +47,7 @@ impl Decoder<'_> {
         }
     }
     fn copy(&mut self, n: usize) {
-        if n > self.src.len() {
+        if self.padding || n > self.src.len() {
             self.error |= 1
         }
         let n = self.limit(n.min(self.src.len()));
@@ -61,6 +67,9 @@ impl Decoder<'_> {
                 self.error |= 8
             }
         }
+        if self.padding {
+            self.error |= 1;
+        }
         while self.error == 0 {
             let (len, back) = if x > 63 {
                 ((x >> 5) - 1, (self.byte() << 3) + ((x >> 2) & 7) + 1)
@@ -74,6 +83,10 @@ impl Decoder<'_> {
                 x = self.byte();
                 let back = base + (self.byte() << 6) + (x >> 2);
                 if back == 16384 {
+                    // 末尾标志缺少字节时禁止报告解码成功。
+                    if self.padding {
+                        self.error |= 1;
+                    }
                     if n != 1 {
                         self.error |= 8
                     }
@@ -129,6 +142,7 @@ unsafe extern "C" fn av_lzo1x_decode(
             dst: std::slice::from_raw_parts_mut(out.cast(), *olen as usize),
             pos: 0,
             error: 0,
+            padding: false,
         };
         d.decode();
         *ilen = d.src.len() as i32;

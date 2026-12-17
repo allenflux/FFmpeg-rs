@@ -93,6 +93,19 @@ impl Encode {
             while let Some(pkt) = session.receive_packet().map_err(error)? {
                 self.push(pkt)?
             }
+            #[cfg(test)]
+            eprintln!(
+                "NVENC 帧 {} 包 {}",
+                session.frames_sent(),
+                session.packets_received()
+            );
+            if session.frames_sent() != session.packets_received() {
+                return Err(Error::invalid(format!(
+                    "NVENC 排空后帧包数量不符，输入 {}，输出 {}",
+                    session.frames_sent(),
+                    session.packets_received()
+                )));
+            }
         }
         Ok(())
     }

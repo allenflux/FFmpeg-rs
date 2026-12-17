@@ -3,7 +3,7 @@
 目录内的 ffmpeg-rs-test.tar.gz 只用于短时间 NVIDIA 硬件自测。它含有合成的 75 帧 640×360 H.264 输入、Rust 单元测试程序和 SHA-256 清单。此包没有部署入口，请勿用它处理业务文件。源码位于同一提交。归档以外的说明文档仍在更新。
 
 ```sh
-echo '7f790f0a304ea37633d7b2d59b39ada0fb06974ff9434686072f3eb8ca6c2dab  ffmpeg-rs-test.tar.gz' | sha256sum -c -
+echo 'f59eda2e98d55e2cfd755e46e91b5a843dcb4c01c9c84a6d483e2a9362a763ed  ffmpeg-rs-test.tar.gz' | sha256sum -c -
 tar xzf ffmpeg-rs-test.tar.gz
 sha256sum -c SHA256SUMS
 timeout 75 env FFMPEG_RS_CPU_CORES=1 FFMPEG_RS_MEMORY_MB=512 ./check-lib --ignored cuda_ --test-threads=1 --nocapture
