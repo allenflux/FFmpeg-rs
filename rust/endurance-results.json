@@ -1,0 +1,137 @@
+{
+  "cgroup_v2": {
+    "cpu_cores": 2,
+    "memory_bytes": 1073741824,
+    "pids": 256,
+    "swap_bytes": 0
+  },
+  "commit": "46fb21b860e660421ea1f31e63d740ba33415550",
+  "concurrent": {
+    "cli": {
+      "completed": 3770,
+      "cpu_seconds": 439.956355,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "ffmpeg": "943962b5b80b13ae441fc7662ccdb5f63a2ad7ddd32129e0a28be22a01984bb9",
+      "ffprobe": "e6fabf471a711e1a0783316fdb734d91e4952218766153e89ba91ba27baf289c",
+      "final": true,
+      "hashes": {
+        "audio": "27e125feba680b972c7cabf07b2ec856752f675f9003a5956372e2e0f163d249",
+        "clip": "fdfa0e66f8ac15c5d86d93483c2eccbb3f693b1bc9bf0d23ef47190b3cb87580",
+        "filter": "971ab176f232cde98680c8c52e46e21c6bc3530032de72e9c22780a1d79589b4",
+        "probe": "3.000000",
+        "transcode": "0d04313fe4c30123ae9c8982b498923a7817e0d573b6cfe58db360714f4f9610"
+      },
+      "jobs": {
+        "audio": 754,
+        "clip": 754,
+        "filter": 754,
+        "probe": 754,
+        "transcode": 754
+      },
+      "memory_current": 41095168,
+      "memory_peak": 435744768,
+      "p50_ms": 882,
+      "p95_ms": 31426,
+      "p99_ms": 35906,
+      "peak_sample": 433311744,
+      "seconds": 602.82,
+      "throttled": 41,
+      "workers": 32
+    },
+    "prelinked": {
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "final": true,
+      "library": "4e32882946390fdfe1bf0464928c1fb55a2fd6ccc17c1ab51941d0c9f083c2f0",
+      "memory_peak": 54308864,
+      "result": "workers=16 loops=10000 packets=28480000 frames=5760000 samples=23040000000",
+      "rss_last_sample": 27566080,
+      "rss_peak": 29319168,
+      "seconds": 547.71
+    }
+  },
+  "platform": "linux/arm64",
+  "sample_sha256": {
+    "long": "752df0e2470c2935dc07bd9a05a9794fbaf49cee5d54c7aa92ab446992089ddb",
+    "short": "ac2b8c8379042902fb177cb9c7c137e2bc46599508a56a8c9718957a81941f79"
+  },
+  "sequential": [
+    {
+      "completed": 2665,
+      "cpu_seconds": 239.866902,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "ffmpeg": "943962b5b80b13ae441fc7662ccdb5f63a2ad7ddd32129e0a28be22a01984bb9",
+      "ffprobe": "e6fabf471a711e1a0783316fdb734d91e4952218766153e89ba91ba27baf289c",
+      "final": true,
+      "hashes": {
+        "audio": "27e125feba680b972c7cabf07b2ec856752f675f9003a5956372e2e0f163d249",
+        "clip": "fdfa0e66f8ac15c5d86d93483c2eccbb3f693b1bc9bf0d23ef47190b3cb87580",
+        "filter": "971ab176f232cde98680c8c52e46e21c6bc3530032de72e9c22780a1d79589b4",
+        "probe": "3.000000",
+        "transcode": "0d04313fe4c30123ae9c8982b498923a7817e0d573b6cfe58db360714f4f9610"
+      },
+      "jobs": {
+        "audio": 533,
+        "clip": 533,
+        "filter": 533,
+        "probe": 533,
+        "transcode": 533
+      },
+      "memory_current": 38993920,
+      "memory_peak": 92401664,
+      "p50_ms": 66,
+      "p95_ms": 771,
+      "p99_ms": 869,
+      "peak_sample": 90554368,
+      "seconds": 120.24,
+      "throttled": 1109,
+      "workers": 4
+    },
+    {
+      "completed": 2627,
+      "cpu_seconds": 245.549635,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "ffmpeg": "943962b5b80b13ae441fc7662ccdb5f63a2ad7ddd32129e0a28be22a01984bb9",
+      "ffprobe": "e6fabf471a711e1a0783316fdb734d91e4952218766153e89ba91ba27baf289c",
+      "final": true,
+      "hashes": {
+        "audio": "27e125feba680b972c7cabf07b2ec856752f675f9003a5956372e2e0f163d249",
+        "clip": "fdfa0e66f8ac15c5d86d93483c2eccbb3f693b1bc9bf0d23ef47190b3cb87580",
+        "filter": "971ab176f232cde98680c8c52e46e21c6bc3530032de72e9c22780a1d79589b4",
+        "probe": "3.000000",
+        "transcode": "0d04313fe4c30123ae9c8982b498923a7817e0d573b6cfe58db360714f4f9610"
+      },
+      "jobs": {
+        "audio": 525,
+        "clip": 526,
+        "filter": 525,
+        "probe": 525,
+        "transcode": 526
+      },
+      "memory_current": 48394240,
+      "memory_peak": 445689856,
+      "p50_ms": 309,
+      "p95_ms": 6407,
+      "p99_ms": 6684,
+      "peak_sample": 445427712,
+      "seconds": 122.81,
+      "throttled": 1205,
+      "workers": 32
+    }
+  ]
+}
