@@ -36,6 +36,7 @@ NOTICE.aac-compat 和 LICENSE.aac-compat。
 AMR 与 VC-1 解析参考 libavcodec/amr_parser.c 及 vc1_parser.c，
 Copyright (c) 2021 Paul B Mahol，Copyright (c) 2006-2007 Konstantin Shishkov。
 HEVC 码流转换参考 libavcodec/bsf/hevc_mp4toannexb.c，Copyright (c) 2015 Anton Khirnov。
+H.264 码流转换与 ADTS 转 ASC 参考 libavcodec/bsf/h264_mp4toannexb.c（Copyright (c) 2007 Benoit Fouet）及 libavcodec/bsf/aac_adtstoasc.c（Copyright (c) 2009 Alex Converse）。
 
 音频滤镜参考 libavfilter/af_aemphasis.c、af_agate.c、af_stereotools.c、hermite.h 和 af_tremolo.c，
 Copyright (C) 2001-2010 Krzysztof Foltman, Markus Schmidt, Thor Harald Johansen,

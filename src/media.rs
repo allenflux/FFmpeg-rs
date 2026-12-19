@@ -164,7 +164,22 @@ fn input_probed(
         } else {
             "hevc"
         })?;
-        return annexb::open(file, codec, job.raw.fps, job.access.alloc);
+        let out_fmt = job
+            .output_fmt
+            .clone()
+            .unwrap_or_else(|| extension(&job.output));
+        let clock = if job.video.as_deref() == Some("copy") {
+            if checksum::Kind::parse(&out_fmt).is_some() {
+                annexb::CopyClock::Checksum
+            } else if matches!(out_fmt.as_str(), "mp4" | "mov") {
+                annexb::CopyClock::Container
+            } else {
+                annexb::CopyClock::Decode
+            }
+        } else {
+            annexb::CopyClock::Decode
+        };
+        return annexb::open(file, codec, job.raw.fps, job.access.alloc, clock);
     }
     if job.raw.fps.is_some() && job.input_fmt.as_deref() != Some("image2") {
         return Err("输入帧率只适用于裸视频和图片序列".into());
@@ -261,6 +276,7 @@ struct Channel {
     window: frame_limit::Window,
     superframes: Option<crate::video::vp9::Superframes>,
     annex: Option<Box<coded::AnnexB>>,
+    adts_to_asc: bool,
 }
 
 impl Channel {
@@ -310,6 +326,7 @@ impl Channel {
                 _ => "aac",
             })
         };
+        let effective_video_bsf = job.video_bsf.as_deref().or(job.generic_bsf.as_deref());
         let superframes = if video {
             if job.video_trim.is_some()
                 && (name == "copy" || stream.codec_id != CodecId::Vp9 || job.extra_input.is_some())
@@ -319,7 +336,7 @@ impl Channel {
             if name == "copy" && coded::handles(fmt, stream) {
                 // IVF 默认把隐藏帧收进下一个可见的超级帧；其他格式在写包时处理。
                 if fmt == "ivf" {
-                    let spec = match job.video_bsf.as_deref() {
+                    let spec = match effective_video_bsf {
                         None | Some("vp9_metadata") => "vp9_superframe",
                         Some(s) => s,
                     };
@@ -327,23 +344,53 @@ impl Channel {
                 } else {
                     None
                 }
-            } else if let Some(spec) = job.video_bsf.as_deref() {
-                if stream.codec_id != CodecId::Vp9 || name != "copy" {
+            } else if let Some(spec) = effective_video_bsf {
+                if spec == "null" || (job.video_bsf.is_none() && spec == "aac_adtstoasc") {
+                    None
+                } else if stream.codec_id != CodecId::Vp9 || name != "copy" {
                     return Err("视频位流滤镜与编码或封装不匹配".into());
+                } else {
+                    Some(crate::video::vp9::Superframes::new(spec)?)
                 }
-                Some(crate::video::vp9::Superframes::new(spec)?)
             } else {
                 None
             }
         } else {
             None
         };
+        let audio = stream.media_type == MediaType::Audio;
+        let adts_to_asc = if audio {
+            let spec = job.audio_bsf.as_deref().or(job.generic_bsf.as_deref());
+            let explicit = match spec {
+                None | Some("null") => false,
+                Some("aac_adtstoasc") => {
+                    if name != "copy" || stream.codec_id != CodecId::Aac {
+                        return Err("音频位流滤镜与编码或封装不匹配".into());
+                    }
+                    true
+                }
+                Some(_) if job.audio_bsf.is_some() => {
+                    return Err(CliFailure(-22, "无效或暂不支持的位流滤镜参数").into());
+                }
+                Some(_) => false,
+            };
+            let raw_aac_container = matches!(fmt, "mp4" | "mov" | "matroska" | "webm" | "flv");
+            name == "copy"
+                && stream.codec_id == CodecId::Aac
+                && (explicit || (raw_aac_container && timing.format == Some("aac")))
+        } else {
+            false
+        };
         let tb = stream.time_base;
         if tb.num <= 0 || tb.den <= 0 {
             return Err("轨道时间基无效".into());
         }
         let (mode, output) = if name == "copy" {
-            if stream.codec_string.as_deref() == Some("Annex B") && !coded::handles(fmt, stream) {
+            if stream.codec_string.as_deref() == Some("Annex B")
+                && !coded::handles(fmt, stream)
+                && !matches!(fmt, "mp4" | "mov")
+                && checksum::Kind::parse(fmt).is_none()
+            {
                 return Err("裸 H.264/HEVC 缺少可供流复制的显示时间戳，请先解码".into());
             }
             if (video && (!job.video_filter.is_empty() || job.fps.is_some()))
@@ -371,6 +418,15 @@ impl Channel {
             }
             let mut output = stream.clone();
             output.index = index;
+            if adts_to_asc
+                && output.extradata.is_empty()
+                && let Some(hz) = rff_format::aac::exact_frequency_index(output.sample_rate)
+                && (1..=7).contains(&output.channels)
+            {
+                let rate = hz as u8;
+                let ch = output.channels as u8;
+                output.extradata = vec![(2 << 3) | (rate >> 1), (rate << 7) | (ch << 3)];
+            }
             if subtitle {
                 output.codec_id = match job.subtitle.as_deref().unwrap_or(fmt) {
                     "copy" | "matroska" => stream.codec_id,
@@ -477,6 +533,7 @@ impl Channel {
             } else {
                 None
             },
+            adts_to_asc,
             output,
             mode,
             written: 0,
@@ -547,6 +604,15 @@ impl Channel {
                     && !filter.process(&mut p)?
                 {
                     return Ok(());
+                }
+                if self.adts_to_asc
+                    && p.data.len() >= 7
+                    && p.data[0] == 0xff
+                    && p.data[1] & 0xf0 == 0xf0
+                {
+                    let (offset, _) = crate::avformat::decoder::bsf::adts_to_asc(&p.data)
+                        .map_err(|_| Error::invalid("无效的 ADTS 帧头"))?;
+                    p.data.drain(..offset);
                 }
                 if let Some(filter) = &mut self.superframes {
                     filter.process(p)?
@@ -797,9 +863,11 @@ fn execute(mut job: Job) -> Result<()> {
     if image != Some("exr_pipe") && job.exr_layer.is_some() {
         return Err("-layer 仅适用于 EXR 输入".into());
     }
+    let mut used_pixels = false;
     let (mut demux, mut mp4) = if let Some(image) = image {
         still::open(&mut job, fmt, image)?
     } else if pixels::accepts(&job, fmt) {
+        used_pixels = true;
         pixels::open(&mut job, fmt)?
     } else if job.raw.pgmyuv
         || (job.raw.layout.is_some() && job.raw.format.is_none())
@@ -934,6 +1002,22 @@ fn execute(mut job: Job) -> Result<()> {
     if channels.is_empty() {
         return Err("剪切范围内没有可写样本".into());
     }
+    if job.dct_opts
+        && !used_pixels
+        && channels
+            .iter()
+            .any(|c| !matches!(c.mode, Mode::Copy { .. }))
+    {
+        return Err("暂不支持该输入输出组合的像素参数".into());
+    }
+    if let Some(spec) = job.generic_bsf.as_deref()
+        && spec != "null"
+        && !channels
+            .iter()
+            .any(|c| c.output.media_type == MediaType::Video || c.adts_to_asc)
+    {
+        return Err(CliFailure(-22, "无效或暂不支持的位流滤镜参数").into());
+    }
     // 输入级 -ss 会先定位到视频同步样本。保留同一处的音频预卷包，
     // 让 MP4 的编辑列表处理不足一包的时间偏移，避免首个音频包晚到。
     if job.input_seek && job.start > 0.0 && matches!(fmt, "mp4" | "mov") {
@@ -996,14 +1080,20 @@ fn execute(mut job: Job) -> Result<()> {
         .map(|s| !channels.iter().any(|c| c.source == s.index))
         .collect::<Vec<_>>();
     demux.set_discard(&discard);
-    if fmt == "h264"
-        && job.video.as_deref() == Some("copy")
+    let need_raw_h264 = fmt == "h264"
         && channels
             .iter()
-            .any(|c| c.output.extradata.first() == Some(&1))
+            .any(|c| c.output.extradata.first() == Some(&1));
+    let need_raw_hevc = fmt == "hevc"
+        && channels.iter().any(|c| {
+            c.output.extradata.len() >= 23
+                && crate::avformat::decoder::bsf::hevc::is_hvcc(&c.output.extradata[..3])
+        });
+    if (need_raw_h264 || need_raw_hevc)
+        && job.video.as_deref() == Some("copy")
         && !demux.set_raw_samples(true)
     {
-        return Err("无法取得原始 AVC 样本".into());
+        return Err("无法取得原始 AVC/HEVC 样本".into());
     }
     let mut cursor = if mp4 && job.input_seek && job.start > 0.0 {
         seek_input(&job, &mut *demux, &streams, &channels)?
@@ -1090,6 +1180,7 @@ fn execute(mut job: Job) -> Result<()> {
     if !opus_copy && (job.page_duration.is_some() || job.serial_offset.is_some()) {
         return Err("当前 Ogg 分页选项仅支持单路 Opus 流复制".into());
     }
+    let effective_video_bsf = job.video_bsf.as_deref().or(job.generic_bsf.as_deref());
     let mut mux: Box<dyn Muxer> = if opus_copy {
         let writer = if network {
             meter.sink(rff_io::create(label)?)
@@ -1103,7 +1194,7 @@ fn execute(mut job: Job) -> Result<()> {
         Box::new(coded::elementary::Writer::new(
             sink()?,
             format,
-            job.video_bsf.as_deref(),
+            effective_video_bsf,
         )?)
     } else if let Some(syntax) = coded::Syntax::from_format(fmt) {
         Box::new(coded::Raw(sink()?, syntax))
@@ -1111,7 +1202,7 @@ fn execute(mut job: Job) -> Result<()> {
         && job.video.as_deref() == Some("copy")
         && channels.iter().any(|c| coded::handles(fmt, &c.output))
     {
-        Box::new(coded::ivf::Av1::new(sink()?, job.video_bsf.as_deref())?)
+        Box::new(coded::ivf::Av1::new(sink()?, effective_video_bsf)?)
     } else if fmt == "ivf"
         && job.video.as_deref() == Some("copy")
         && channels.iter().any(|c| coded::handles(fmt, &c.output))
@@ -1122,7 +1213,7 @@ fn execute(mut job: Job) -> Result<()> {
         };
         Box::new(coded::ivf::Vp9::new(
             destination,
-            job.video_bsf.as_deref() == Some("vp9_metadata"),
+            effective_video_bsf == Some("vp9_metadata"),
         ))
     } else if fmt == "nut" {
         Box::new(nut::RawVideo::new(sink()?, &job)?)

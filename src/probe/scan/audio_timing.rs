@@ -293,7 +293,18 @@ impl<F: Read + Seek + Send> Demuxer for AdtsReader<F> {
         }
         let mut data = vec![0; header.frame_length];
         data[..7].copy_from_slice(&h);
-        self.reader.read_exact(&mut data[7..])?;
+        let mut filled = 7;
+        while filled < header.frame_length {
+            let n = self.reader.read(&mut data[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled <= header.header_len {
+            return Err(Error::Eof);
+        }
+        data.truncate(filled);
         self.next_pos = self.next_pos.saturating_add(data.len() as u64);
         let mut packet = Packet::from_data(0, data);
         packet.pts = Some(self.next);

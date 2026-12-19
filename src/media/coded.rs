@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 裸视频流复制。只在位流滤镜需要时重组访问单元，普通复制保留原始填充。
 use super::*;
+use crate::avformat::decoder::bsf;
 use rff_core::Result as AvResult;
-use rff_format::{Output, avc};
+use rff_format::Output;
 
 mod colour;
 mod discard;
@@ -189,19 +190,69 @@ fn write_unit(out: &mut impl Write, data: &[u8], long: bool) -> AvResult<()> {
 pub(super) struct AnnexB {
     syntax: Syntax,
     selection: Option<Selection>,
+    explicit_mp4toannexb: bool,
     headers: discard::Headers,
     sei: Option<sei::Metadata>,
     colour: Option<colour::Colour>,
-    avcc: Option<avc::AvcConfig>,
+    avc_bsf: Option<bsf::h264::H264Mp4ToAnnexB>,
+    hevc_bsf: Option<bsf::hevc::Config>,
+}
+
+fn split_length_prefixed(mut bytes: &[u8], width: usize) -> AvResult<Vec<&[u8]>> {
+    let mut units = Vec::new();
+    while !bytes.is_empty() {
+        if !(1..=4).contains(&width) || bytes.len() < width || units.len() >= MAX_UNITS {
+            return Err(Error::invalid("无效的长度前缀"));
+        }
+        let len = bytes[..width]
+            .iter()
+            .fold(0usize, |n, &v| (n << 8) | usize::from(v));
+        if len > bytes.len() - width {
+            return Err(Error::invalid("容器包内的 NAL 长度越界"));
+        }
+        if len > 0 {
+            units.push(&bytes[width..width + len]);
+        }
+        bytes = &bytes[width + len..];
+    }
+    Ok(units)
+}
+
+fn strip_mp4toannexb(syntax: Syntax, spec: &str) -> Option<&str> {
+    let name = match syntax {
+        Syntax::Avc => "h264_mp4toannexb",
+        Syntax::Hevc => "hevc_mp4toannexb",
+        Syntax::Vvc => return None,
+    };
+    if spec == name {
+        Some("")
+    } else {
+        spec.strip_prefix(name)?.strip_prefix(',')
+    }
 }
 
 impl AnnexB {
     pub fn new(syntax: Syntax, job: &Job, stream: &Stream) -> Result<Self> {
         let mut sei = None;
         let mut colour = None;
-        let selection = match job.video_bsf.as_deref() {
+        let raw_spec = job.video_bsf.as_deref().or(job.generic_bsf.as_deref());
+        let mut explicit_mp4toannexb = false;
+        let effective = match raw_spec {
             None => None,
-            Some("h264_mp4toannexb") if syntax == Syntax::Avc => None,
+            Some(spec) => match strip_mp4toannexb(syntax, spec) {
+                Some("") => {
+                    explicit_mp4toannexb = true;
+                    None
+                }
+                Some(rest) => {
+                    explicit_mp4toannexb = true;
+                    Some(rest)
+                }
+                None => Some(spec),
+            },
+        };
+        let selection = match effective {
+            None | Some("null") => None,
             Some(spec) if syntax == Syntax::Avc && spec.starts_with("h264_metadata=") => {
                 sei = Some(sei::Metadata::parse(spec)?);
                 Some(Selection::Types(u64::MAX))
@@ -219,10 +270,20 @@ impl AnnexB {
                     .map_err(|_| CliFailure(-22, "无效或暂不支持的位流滤镜参数"))?,
             ),
         };
-        let avcc = if syntax == Syntax::Avc && !stream.extradata.is_empty() {
+        let avc_bsf = if syntax == Syntax::Avc && !stream.extradata.is_empty() {
+            let (state, _) = bsf::h264::H264Mp4ToAnnexB::from_extradata(&stream.extradata)
+                .map_err(|_| Error::invalid("无效的 avcC 参数集"))?;
+            state.is_active().then_some(state)
+        } else {
+            None
+        };
+        let hevc_bsf = if syntax == Syntax::Hevc
+            && stream.extradata.len() >= 23
+            && bsf::hevc::is_hvcc(&stream.extradata[..3])
+        {
             Some(
-                avc::parse_avcc(&stream.extradata)
-                    .ok_or_else(|| Error::invalid("无效的 avcC 参数集"))?,
+                bsf::hevc::Config::parse(&stream.extradata)
+                    .map_err(|_| Error::invalid("无效的 hvcC 参数集"))?,
             )
         } else {
             None
@@ -230,15 +291,17 @@ impl AnnexB {
         Ok(Self {
             syntax,
             selection,
+            explicit_mp4toannexb,
             headers: Default::default(),
             sei,
             colour,
-            avcc,
+            avc_bsf,
+            hevc_bsf,
         })
     }
     // 必须在限帧和文件大小检查之前完成过滤。丢掉的包不能占用输出帧数。
     pub fn process(&mut self, p: &mut Packet) -> AvResult<bool> {
-        if self.avcc.is_none() && self.selection.is_none() {
+        if self.avc_bsf.is_none() && self.hevc_bsf.is_none() && self.selection.is_none() {
             return Ok(true);
         }
         let mut out = Vec::new();
@@ -247,44 +310,33 @@ impl AnnexB {
         Ok(!p.data.is_empty())
     }
     fn convert(&mut self, p: &Packet, writer: &mut Vec<u8>) -> AvResult<()> {
-        let units = if let Some(config) = &self.avcc {
-            // 容器里的 avcC 包使用长度前缀。先完整验证，避免损坏的长度把后续数据误作 NAL。
-            let mut bytes = p.data.as_slice();
-            let mut units = Vec::new();
-            while !bytes.is_empty() {
-                let width = config.nal_len;
-                if !(1..=4).contains(&width) || bytes.len() < width || units.len() >= MAX_UNITS {
-                    return Err(Error::invalid("无效的 avcC 长度前缀"));
+        let converted;
+        let units = if let Some(bsf) = &mut self.avc_bsf {
+            if self.selection.is_none() || self.explicit_mp4toannexb {
+                converted = bsf
+                    .filter(&p.data)
+                    .map_err(|_| Error::invalid("avcC 包内的 NAL 长度越界"))?;
+                if self.selection.is_none() {
+                    writer.extend_from_slice(&converted);
+                    return Ok(());
                 }
-                let len = bytes[..width]
-                    .iter()
-                    .fold(0usize, |n, &v| n * 256 + v as usize);
-                if len == 0 || len > bytes.len() - width {
-                    return Err(Error::invalid("avcC 包内的 NAL 长度越界"));
-                }
-                units.push(&bytes[width..width + len]);
-                bytes = &bytes[width + len..];
+                split_annexb(&converted)?
+            } else {
+                split_length_prefixed(&p.data, bsf.length_size())?
             }
-            if self.selection.is_none() {
-                let mut first = true;
-                let mut headers = units.iter().any(|u| u[0] & 31 == 7);
-                for &nal in &units {
-                    let kind = self.syntax.kind(nal)?;
-                    if kind == 5 && !headers {
-                        headers = true;
-                        writer.write_all(&config.headers_annexb)?;
-                        first = false;
-                    }
-                    if first || matches!(kind, 7 | 8) {
-                        writer.write_all(&[0])?;
-                    }
-                    writer.write_all(&[0, 0, 1])?;
-                    writer.write_all(nal)?;
-                    first = false;
+        } else if let Some(bsf) = &mut self.hevc_bsf {
+            if self.selection.is_none() || self.explicit_mp4toannexb {
+                converted = bsf
+                    .convert(&p.data)
+                    .map_err(|_| Error::invalid("hvcC 包内的 NAL 长度越界"))?;
+                if self.selection.is_none() {
+                    writer.extend_from_slice(&converted);
+                    return Ok(());
                 }
-                return Ok(());
+                split_annexb(&converted)?
+            } else {
+                split_length_prefixed(&p.data, bsf.length_size())?
             }
-            units
         } else {
             if !p.data.starts_with(&[0, 0, 1]) && !p.data.starts_with(&[0, 0, 0, 1]) {
                 return Err(Error::invalid("缺少 Annex B 起始码"));

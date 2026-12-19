@@ -33,6 +33,7 @@ pub(crate) struct Job {
     pub page_duration: Option<i64>,
     pub serial_offset: Option<u32>,
     pub pixel_opts: bool,
+    pub dct_opts: bool,
     copy_ts: bool,
     pub hash: Option<String>,
     pub format_version: Option<u8>,
@@ -47,6 +48,8 @@ pub(crate) struct Job {
     pub sws_flags: Option<String>,
     pub video_trim: Option<crate::video::vp9::Trim>,
     pub video_bsf: Option<String>,
+    pub audio_bsf: Option<String>,
+    pub generic_bsf: Option<String>,
     pub complex: Option<crate::filtergraph::Graph>,
     pub hwaccel: Option<String>,
     pub hw_device: Option<String>,
@@ -130,12 +133,14 @@ impl Job {
         let mut job = Job::default();
         let mut it = args.iter();
         let mut duration = None;
+        let mut overwrite = false;
         let mut never_overwrite = false;
         let mut pending = crate::access::Input::default();
         let mut has_pending = false;
         let mut xerror = false;
         let mut max_alloc = None;
         while let Some(arg) = it.next() {
+            let prev_output = last_output;
             last_output = false;
             let Some(key) = arg.to_str().filter(|v| v.starts_with('-') && *v != "-") else {
                 if has_pending {
@@ -220,9 +225,9 @@ impl Job {
                 "-flags" | "-fflags" if matches!(value()?, "+bitexact" | "bitexact") => {
                     job.bitexact = true
                 }
-                // 裸图像编解码不做离散余弦变换，其他编码路径仍需各自验证。
-                "-idct" if value()? == "simple" => job.pixel_opts = true,
-                "-dct" if value()? == "fastint" => job.pixel_opts = true,
+                // 裸图像编解码与纯流复制不做离散余弦变换，其他编解码路径仍需各自验证。
+                "-idct" if value()? == "simple" => job.dct_opts = true,
+                "-dct" if value()? == "fastint" => job.dct_opts = true,
                 "-color_range" if matches!(value()?, "mpeg" | "tv" | "limited") => {
                     job.pixel_opts = true
                 }
@@ -283,8 +288,18 @@ impl Job {
                         job.map_chapters = Some(enabled)
                     }
                 }
-                "-y" => job.overwrite = true,
-                "-n" => never_overwrite = true,
+                "-y" => {
+                    overwrite = true;
+                    job.overwrite = true;
+                    for done in &mut jobs {
+                        done.overwrite = true;
+                    }
+                    last_output = prev_output;
+                }
+                "-n" => {
+                    never_overwrite = true;
+                    last_output = prev_output;
+                }
                 "-v" | "-loglevel" => {
                     job.quiet =
                         matches!(value()?, "quiet" | "error" | "fatal" | "panic" | "warning")
@@ -436,6 +451,8 @@ impl Job {
                     job.video_trim = Some(crate::video::vp9::Trim::parse(value()?)?);
                 }
                 "-bsf:v" => job.video_bsf = Some(value()?.to_owned()),
+                "-bsf:a" => job.audio_bsf = Some(value()?.to_owned()),
+                "-bsf" => job.generic_bsf = Some(value()?.to_owned()),
                 "-sws_flags" => job.sws_flags = Some(value()?.to_owned()),
                 "-s" | "-s:v" if job.complex.is_none() => {
                     job.video_filter = format!("scale={}", value()?.replace('x', ":"))
@@ -522,6 +539,14 @@ impl Job {
         }
         if !last_output {
             return Err("请在输出选项后提供目标路径".into());
+        }
+        if overwrite && never_overwrite {
+            return Err("-y 和 -n 不能同时指定".into());
+        }
+        for done in &mut jobs {
+            if overwrite {
+                done.overwrite = true;
+            }
         }
         if jobs.len() > 1
             && jobs.iter().any(|j| {
@@ -706,5 +731,36 @@ mod tests {
         for t in ["NaN", "-1", "inf", "00:60", "", "1:2:3:4"] {
             assert!(seconds(t).is_err());
         }
+    }
+
+    #[test]
+    fn global_overwrite_and_bsf_and_dct_options() {
+        let os = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let jobs = Job::parse(&os(&[
+            "-i",
+            "in.bit",
+            "-c",
+            "copy",
+            "-idct",
+            "simple",
+            "-dct",
+            "fastint",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-bsf",
+            "hevc_mp4toannexb",
+            "out.mov",
+            "-y",
+        ]))
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].overwrite);
+        assert!(jobs[0].dct_opts);
+        assert!(!jobs[0].pixel_opts);
+        assert_eq!(jobs[0].audio_bsf.as_deref(), Some("aac_adtstoasc"));
+        assert_eq!(jobs[0].generic_bsf.as_deref(), Some("hevc_mp4toannexb"));
+
+        // -y 与 -n 即使一个位于输出路径之后也不能同时出现。
+        assert!(Job::parse(&os(&["-y", "-i", "in.mp4", "out.mp4", "-n"])).is_err());
     }
 }

@@ -21,7 +21,7 @@ struct Entry {
     matched: bool,
 }
 
-pub(super) struct Config {
+pub(crate) struct Config {
     width: usize,
     pub(super) headers: Vec<u8>,
     entries: Vec<Entry>,
@@ -35,7 +35,7 @@ fn hash(nal: &[u8]) -> u32 {
 }
 
 impl Config {
-    pub(super) fn parse(data: &[u8]) -> Result<Self, i32> {
+    pub(crate) fn parse(data: &[u8]) -> Result<Self, i32> {
         let (head, mut rest) = data.split_at_checked(23).ok_or(INVALID)?;
         let mut headers = Vec::new();
         let mut entries = Vec::new();
@@ -114,7 +114,11 @@ impl Config {
         }
     }
 
-    pub(super) fn convert(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
+    pub(crate) fn length_size(&self) -> usize {
+        self.width
+    }
+
+    pub(crate) fn convert(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
         let limit = (crate::limits::memory_bytes() / 16).min(i32::MAX as usize - PADDING - 1);
         if input.len() > limit {
             return Err(ENOMEM);
@@ -219,7 +223,7 @@ fn scan(
 }
 
 // 兼容首字节为 0 的旧 hvcC，避免把 Annex B 起始码误判为新配置。
-pub(super) fn is_hvcc(prefix: &[u8]) -> bool {
+pub(crate) fn is_hvcc(prefix: &[u8]) -> bool {
     prefix[0] == 1 || (prefix[0] == 0 && (prefix[1] != 0 || prefix[2] > 1))
 }
 

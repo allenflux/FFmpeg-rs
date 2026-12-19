@@ -2,7 +2,8 @@
 //! 压缩包过滤。只登记能真正处理的过滤器。一次缓存一个输入包，输出阶段才做格式转换。
 //! 这些过滤器均为一进一出，串联时共用一个包，不随链长累积排队的媒体数据。
 mod graph;
-mod hevc;
+pub(crate) mod h264;
+pub(crate) mod hevc;
 use super::*;
 
 const AAC: i32 = 86018;
@@ -89,8 +90,7 @@ struct Bsf {
     pending: bool,
     eof: bool,
     first: bool,
-    prefix: usize,
-    replacement: Option<avc::AvcConfig>,
+    h264: Option<h264::H264Mp4ToAnnexB>,
     hevc: Option<hevc::Config>,
     children: Vec<*mut Bsf>,
 }
@@ -155,8 +155,7 @@ unsafe extern "C" fn av_bsf_alloc(filter: *const Filter, slot: *mut *mut Bsf) ->
             pending: false,
             eof: false,
             first: true,
-            prefix: 0,
-            replacement: None,
+            h264: None,
             hevc: None,
             children: Vec::new(),
         });
@@ -201,6 +200,9 @@ unsafe extern "C" fn av_bsf_flush(p: *mut Bsf) {
             av_packet_unref(&mut b.packet);
             b.pending = false;
             b.eof = false;
+            if let Some(h) = b.h264.as_mut() {
+                h.flush();
+            }
             for &child in &b.children {
                 av_bsf_flush(child)
             }
@@ -247,16 +249,14 @@ impl Bsf {
                         && !data.starts_with(&START[1..])
                         && (params.codec_id != HEVC || n >= 23)
                     {
-                        let avc;
+                        let annexb_storage;
                         let bytes = if params.codec_id == HEVC {
                             &self.hevc.insert(hevc::Config::parse(data)?).headers
                         } else {
-                            if data[0] != 1 {
-                                return Err(INVALID);
-                            }
-                            avc = avc::parse_avcc(data).ok_or(INVALID)?;
-                            self.prefix = avc.nal_len;
-                            &avc.headers_annexb
+                            let (state, out_extra) = h264::H264Mp4ToAnnexB::from_extradata(data)?;
+                            self.h264 = Some(state);
+                            annexb_storage = out_extra.unwrap_or_default();
+                            &annexb_storage
                         };
                         let out = av_mallocz(bytes.len() + PADDING).cast::<u8>();
                         if out.is_null() {
@@ -295,7 +295,7 @@ impl Bsf {
                 {
                     return Ok(());
                 }
-                let (n, asc) = adts(data)?;
+                let (n, asc) = adts_to_asc(data)?;
                 if self.first {
                     let extra = packet::av_packet_new_side_data(p, NEW_EXTRA, 2);
                     if extra.is_null() {
@@ -323,8 +323,11 @@ impl Bsf {
                     let bytes = std::slice::from_raw_parts(extra, size);
                     if is_hevc {
                         self.hevc = Some(hevc::Config::parse(bytes)?);
+                    } else if let Some(state) = self.h264.as_mut() {
+                        state.update_extradata(bytes)?;
                     } else {
-                        self.replacement = Some(avc::parse_avcc(bytes).ok_or(INVALID)?);
+                        let (state, _) = h264::H264Mp4ToAnnexB::from_extradata(bytes)?;
+                        self.h264 = Some(state);
                     }
                     packet::av_packet_side_data_remove(
                         p.side_data.cast(),
@@ -337,19 +340,11 @@ impl Bsf {
                         return Ok(());
                     };
                     cfg.convert(data)?
-                } else if let Some(cfg) = &self.replacement {
-                    h264(data, cfg.nal_len, &cfg.headers_annexb)?
-                } else if self.prefix == 0 {
-                    return Ok(());
                 } else {
-                    h264(
-                        data,
-                        self.prefix,
-                        std::slice::from_raw_parts(
-                            params.extradata,
-                            params.extradata_size as usize,
-                        ),
-                    )?
+                    let Some(state) = self.h264.as_mut().filter(|s| s.is_active()) else {
+                        return Ok(());
+                    };
+                    state.filter(data)?
                 };
                 let mut next = Packet::blank();
                 check(av_new_packet(&mut next, out.len() as i32))?;
@@ -369,94 +364,29 @@ unsafe fn params_copy(dst: *mut Parameters, src: *const Parameters) -> Result<()
     unsafe { check(params::avcodec_parameters_copy(dst, src)) }
 }
 
-fn adts(data: &[u8]) -> Result<(usize, [u8; 2]), i32> {
+pub(crate) fn adts_to_asc(data: &[u8]) -> Result<(usize, [u8; 2]), i32> {
     if data.len() < 7 || data[0] != 255 || data[1] & 0xf6 != 0xf0 {
         return Err(INVALID);
     }
-    let offset = if data[1] & 1 != 0 { 7 } else { 9 };
+    let crc_absent = data[1] & 1 != 0;
+    let offset = if crc_absent { 7 } else { 9 };
     let len =
         (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
     let object = (data[2] >> 6) + 1;
     let rate = (data[2] >> 2) & 15;
     let channels = ((data[2] & 1) << 2) | (data[3] >> 6);
-    if len != data.len() || len <= offset || rate >= 13 {
+    // 对应 libavcodec/bsf/aac_adtstoasc.c：校验头部字段合法且包内含载荷，容许末尾截断帧。
+    if len <= offset || data.len() <= offset || rate >= 13 {
         return Err(INVALID);
     }
-    if channels == 0 || data[6] & 3 != 0 {
+    // 对应 libavcodec/bsf/aac_adtstoasc.c：仅拒绝带 CRC 的多数据块帧与需 PCE 的 0 声道配置。
+    if channels == 0 || (!crc_absent && data[6] & 3 != 0) {
         return Err(ENOSYS);
     }
     Ok((
         offset,
         [(object << 3) | (rate >> 1), (rate << 7) | (channels << 3)],
     ))
-}
-
-fn h264(mut input: &[u8], prefix: usize, headers: &[u8]) -> Result<Vec<u8>, i32> {
-    let mut out = Vec::new();
-    let limit = (crate::limits::memory_bytes() / 16).min(i32::MAX as usize - PADDING - 1);
-    if !matches!(prefix, 1..=4) || input.is_empty() {
-        return Err(INVALID);
-    }
-    if input.len() > limit {
-        return Err(ENOMEM);
-    }
-    out.try_reserve_exact(input.len()).map_err(|_| ENOMEM)?;
-    let mut seen = 0u64;
-    let mut inserted = false;
-    let mut units = 0;
-    while !input.is_empty() {
-        let (len, tail) = input.split_at_checked(prefix).ok_or(INVALID)?;
-        let n = len.iter().fold(0usize, |s, b| (s << 8) | usize::from(*b));
-        let (nal, tail) = tail.split_at_checked(n).ok_or(INVALID)?;
-        input = tail;
-        units += 1;
-        if units > 4096 {
-            return Err(ENOMEM);
-        }
-        if n == 0 {
-            continue;
-        }
-        let kind = nal[0] & 31;
-        let ps = matches!(kind, 7 | 8);
-        let key = kind == 5 || (kind == 6 && nal.get(1) == Some(&0));
-        if ps {
-            seen |= 1u64 << kind;
-        }
-        // 首个随机访问图像之前按需补充缺失的参数集，多切片图像只插入一次。
-        if key && !inserted {
-            if headers.len() > limit.saturating_sub(out.len()) {
-                return Err(ENOMEM);
-            }
-            out.try_reserve(headers.len()).map_err(|_| ENOMEM)?;
-            if seen == 0 {
-                out.extend_from_slice(headers)
-            } else {
-                for h in avc::split_annexb(headers) {
-                    let ty = h[0] & 31;
-                    if (seen >> ty) & 1 == 0 {
-                        out.extend_from_slice(START);
-                        out.extend_from_slice(h)
-                    }
-                }
-            }
-            inserted = true;
-        }
-        if n + 4 > limit.saturating_sub(out.len()) {
-            return Err(ENOMEM);
-        }
-        out.try_reserve(n + 4).map_err(|_| ENOMEM)?;
-        let code = if out.is_empty() || ps {
-            START
-        } else {
-            &START[1..]
-        };
-        out.extend_from_slice(code);
-        out.extend_from_slice(nal);
-    }
-    if out.is_empty() {
-        return Err(INVALID);
-    }
-    Ok(out)
 }
 
 #[unsafe(no_mangle)]
@@ -678,16 +608,34 @@ mod tests {
 
     #[test]
     fn length_prefix_and_adts_must_fit_packet() {
+        let avcc = [
+            1, 0x4d, 0x40, 0x1e, 0xfd, 0xe1, 0, 2, 0x67, 0x80, 1, 0, 2, 0x68, 0x80,
+        ];
+        let (mut state, extra) = h264::H264Mp4ToAnnexB::from_extradata(&avcc).unwrap();
         let h = [0, 0, 0, 1, 0x67, 0x80, 0, 0, 0, 1, 0x68, 0x80];
-        assert_eq!(h264(&[0, 3, 0x65, 0x80], 2, &h), Err(INVALID));
+        assert_eq!(extra.as_deref(), Some(&h[..]));
+        assert_eq!(state.filter(&[0, 3, 0x65, 0x80]), Err(INVALID));
         let mut expected = h.to_vec();
         expected.extend_from_slice(&[0, 0, 1, 0x65, 0x80]);
-        assert_eq!(h264(&[0, 2, 0x65, 0x80], 2, &h), Ok(expected));
+        assert_eq!(state.filter(&[0, 2, 0x65, 0x80]), Ok(expected));
         assert_eq!(
-            adts(&[255, 241, 80, 128, 1, 31, 252, 42]),
+            adts_to_asc(&[255, 241, 80, 128, 1, 31, 252, 42]),
             Ok((7, [0x12, 0x10]))
         );
-        assert_eq!(adts(&[255, 241, 80, 128, 1, 31, 252]), Err(INVALID));
+        // 带 CRC（protection_absent=0）为 9 字节头；无 CRC 的多 RDB 帧允许通过，带 CRC 多 RDB 拒绝。
+        assert_eq!(
+            adts_to_asc(&[255, 240, 80, 128, 1, 95, 252, 0xaa, 0xbb, 42]),
+            Ok((9, [0x12, 0x10]))
+        );
+        assert_eq!(
+            adts_to_asc(&[255, 241, 80, 128, 1, 31, 253, 42]),
+            Ok((7, [0x12, 0x10]))
+        );
+        assert_eq!(
+            adts_to_asc(&[255, 240, 80, 128, 1, 95, 253, 0xaa, 0xbb, 42]),
+            Err(ENOSYS)
+        );
+        assert_eq!(adts_to_asc(&[255, 241, 80, 128, 1, 31, 252]), Err(INVALID));
     }
     #[test]
     fn ownership_after_filter_errors() {

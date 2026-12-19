@@ -4,7 +4,7 @@
 
 mod audio;
 mod avc_cpu;
-mod bsf;
+pub(crate) mod bsf;
 pub(super) mod catalog;
 mod dct;
 mod dv;
@@ -39,9 +39,12 @@ const H264: i32 = 27;
 const HEVC: i32 = 172;
 
 // 已校验的裸码流访问单元与公开 API 共用同一套 SPS/VUI 解析规则。
-pub(crate) fn avc_sequence(data: &[u8], stream: &mut Stream) -> Option<(i32, i32)> {
+pub(crate) fn avc_sequence_with_delay(
+    data: &[u8],
+    stream: &mut Stream,
+) -> (Option<(i32, i32)>, i32) {
     let mut p = Parameters::empty();
-    headers::avc_info(data, &mut p)?;
+    let delay = headers::avc_info(data, &mut p).unwrap_or(0);
     let sar = p.sample_aspect_ratio;
     if sar.num > 0 && sar.den > 0 {
         stream.pixel_aspect = Some((sar.num as u32, sar.den as u32));
@@ -55,7 +58,8 @@ pub(crate) fn avc_sequence(data: &[u8], stream: &mut Stream) -> Option<(i32, i32
     stream.color.transfer = p.color_trc as u16;
     stream.color.matrix = p.color_space as u16;
     let rate = p.framerate;
-    (rate.num > 0 && rate.den > 0).then_some((rate.num, rate.den))
+    let timing = (rate.num > 0 && rate.den > 0).then_some((rate.num, rate.den));
+    (timing, delay.max(0))
 }
 
 // 只读流描述里的原始配置，不为探测首帧提前分配解码器的参考图像。

@@ -167,6 +167,55 @@ struct Input {
     stream: Stream,
     next: i64,
     step: i64,
+    emit_pts: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CopyClock {
+    Decode,
+    Container,
+    Checksum,
+}
+
+// 按原始起始码提取首访问单元开头切片之前的参数集（SPS/PPS 或 VPS/SPS/PPS）。
+fn extract_extradata(data: &[u8], syntax: Syntax) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut positions = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i..i + 3] == [0, 0, 1] {
+            let start = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
+            positions.push((start, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    for (idx, &(start, body)) in positions.iter().enumerate() {
+        let end = positions
+            .get(idx + 1)
+            .map_or(data.len(), |&(next_start, _)| next_start);
+        if body >= end {
+            continue;
+        }
+        let keep = match syntax {
+            Syntax::Avc => matches!(data[body] & 31, 7 | 8),
+            Syntax::Hevc => matches!((data[body] >> 1) & 63, 32..=34),
+            Syntax::Vvc => false,
+        };
+        let vcl = match syntax {
+            Syntax::Avc => matches!(data[body] & 31, 1..=5),
+            Syntax::Hevc => ((data[body] >> 1) & 63) < 32,
+            Syntax::Vvc => false,
+        };
+        if vcl {
+            break;
+        }
+        if keep {
+            out.extend_from_slice(&data[start..end]);
+        }
+    }
+    out
 }
 
 pub(super) fn open(
@@ -174,6 +223,7 @@ pub(super) fn open(
     codec: CodecId,
     fps: Option<(i32, i32)>,
     max_alloc: Option<usize>,
+    clock: CopyClock,
 ) -> Result<(Box<dyn Demuxer>, bool)> {
     let mut units = Units {
         reader: file,
@@ -193,6 +243,7 @@ pub(super) fn open(
     let mut stream = Stream::new(0, codec);
     stream.codec_string = Some("Annex B".into());
     let mut timing = None;
+    let mut delay = 0i32;
     if units.syntax == Syntax::Hevc {
         let (s, fmt) = crate::avformat::decoder::check_hevc_sequence(data, true)
             .map_err(|_| "HEVC 头损坏、格式不支持或尺寸超出预算")?
@@ -223,7 +274,9 @@ pub(super) fn open(
         let info = crate::video::avc::inspect(data)?.ok_or("H.264 缺少序列参数集")?;
         (stream.width, stream.height) = info.size;
         stream.pixel_format = Some(info.format);
-        timing = crate::avformat::decoder::avc_sequence(data, &mut stream);
+        let (rate, reorder) = crate::avformat::decoder::avc_sequence_with_delay(data, &mut stream);
+        timing = rate;
+        delay = reorder;
     }
     crate::video::check_size((stream.width, stream.height))?;
     let (num, den) = fps.or(timing).unwrap_or((25, 1));
@@ -236,17 +289,47 @@ pub(super) fn open(
         && units.syntax == Syntax::Avc
         && timing.is_some()
         && (1.0 - 25.0 * f64::from(den) / (2.0 * f64::from(num))).abs() <= 0.1;
-    let step = if fields { 2 } else { 1 };
-    let ticks = num.checked_mul(step).ok_or("视频时间基溢出")?;
-    let gcd = crate::av_gcd(den.into(), ticks.into()) as i32;
-    stream.time_base = Rational::new(den / gcd, ticks / gcd);
+    let field_step = if fields { 2 } else { 1 };
+    let (tb, step, next, emit_pts) = match clock {
+        CopyClock::Checksum => {
+            stream.extradata = extract_extradata(data, units.syntax);
+            let frame_ticks = (1_200_000i128 * i128::from(den) * i128::from(field_step)
+                + i128::from(num) / 2)
+                / i128::from(num);
+            let step = i64::try_from(frame_ticks.max(1)).map_err(|_| "视频时间基溢出")?;
+            let start = -i64::from(delay.max(0)).saturating_mul(step);
+            (Rational::new(1, 1_200_000), step, start, delay == 0)
+        }
+        CopyClock::Container => {
+            let ticks = num.checked_mul(field_step).ok_or("视频时间基溢出")?;
+            let gcd = crate::av_gcd(den.into(), ticks.into()) as i32;
+            (
+                Rational::new(den / gcd, ticks / gcd),
+                i64::from(field_step),
+                0,
+                true,
+            )
+        }
+        CopyClock::Decode => {
+            let ticks = num.checked_mul(field_step).ok_or("视频时间基溢出")?;
+            let gcd = crate::av_gcd(den.into(), ticks.into()) as i32;
+            (
+                Rational::new(den / gcd, ticks / gcd),
+                i64::from(field_step),
+                0,
+                false,
+            )
+        }
+    };
+    stream.time_base = tb;
     Ok((
         Box::new(Input {
             units,
             first: Some(first),
             stream,
-            next: 0,
-            step: step.into(),
+            next,
+            step,
+            emit_pts,
         }),
         false,
     ))
@@ -286,6 +369,7 @@ pub(super) fn vvc(file: File, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
             stream,
             next: 0,
             step: 1,
+            emit_pts: false,
         }),
         false,
     ))
@@ -305,6 +389,9 @@ impl Demuxer for Input {
         p.duration = self.step;
         p.flags.keyframe = key;
         p.dts = Some(self.next);
+        if self.emit_pts {
+            p.pts = Some(self.next);
+        }
         self.next = self
             .next
             .checked_add(self.step)
