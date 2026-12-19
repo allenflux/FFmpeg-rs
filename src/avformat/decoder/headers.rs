@@ -184,6 +184,71 @@ unsafe extern "C" fn avpriv_split_xiph_headers(
     }
 }
 
+pub(crate) fn unpack_vorbis_xiph(data: &[u8]) -> Option<[&[u8]; 3]> {
+    xiph(data, 30).ok()
+}
+
+pub(crate) fn pack_vorbis_xiph(headers: [&[u8]; 3]) -> Option<Vec<u8>> {
+    let total = 1usize
+        .checked_add(headers[0].len() / 255 + 1)?
+        .checked_add(headers[1].len() / 255 + 1)?
+        .checked_add(headers[0].len())?
+        .checked_add(headers[1].len())?
+        .checked_add(headers[2].len())?;
+    if total > crate::limits::memory_bytes() / 16 {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).ok()?;
+    out.push(2);
+    for h in &headers[..2] {
+        let mut rem = h.len();
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    for h in headers {
+        out.extend_from_slice(h);
+    }
+    Some(out)
+}
+
+#[derive(Clone)]
+pub(crate) struct VorbisParser(Vorbis);
+
+impl VorbisParser {
+    pub(crate) fn parse(xiph_extradata: &[u8]) -> Option<Self> {
+        vorbis(xiph_extradata).map(Self)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.0.prev = self.0.blocks[0];
+    }
+
+    pub(crate) fn frame_duration(&mut self, data: &[u8]) -> Option<i32> {
+        let &b = data.first()?;
+        if b & 1 != 0 {
+            return None;
+        }
+        let s = &mut self.0;
+        let mode = usize::from((b >> 1) & s.mask);
+        if mode >= s.count {
+            return None;
+        }
+        let long = s.modes[mode];
+        let prev = if long == 1 {
+            s.blocks[usize::from(b & ((s.mask + 1) << 1) != 0)]
+        } else {
+            s.prev
+        };
+        s.prev = s.blocks[long];
+        Some((s.prev + prev) / 4)
+    }
+}
+
+#[derive(Clone)]
 struct Vorbis {
     blocks: [i32; 2],
     prev: i32,

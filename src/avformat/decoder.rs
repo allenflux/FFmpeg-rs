@@ -19,7 +19,7 @@ pub(crate) use catalog::avcodec_pix_fmt_to_codec_tag;
 pub(crate) use frame::{av_frame_copy_props, av_frame_get_buffer, av_frame_move_ref, av_frame_ref};
 pub(crate) use hardware::{check_hevc, check_hevc_sequence};
 mod hdr;
-mod headers;
+pub(super) mod headers;
 pub(in crate::avformat) mod iamf;
 pub(super) mod packet;
 mod params;

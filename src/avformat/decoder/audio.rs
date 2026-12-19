@@ -277,11 +277,65 @@ impl Trim {
     }
 }
 
+fn vorbis_extradata_for_rff(extradata: &[u8]) -> Vec<u8> {
+    if extradata.first() == Some(&2)
+        && let Some(parts) = headers::unpack_vorbis_xiph(extradata)
+    {
+        let mut packed = Vec::with_capacity(extradata.len() + 12);
+        for part in parts {
+            packed.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            packed.extend_from_slice(part);
+        }
+        return packed;
+    }
+    extradata.to_vec()
+}
+
+fn build_audio_decoder(
+    id: i32,
+    rate: i32,
+    channels: i32,
+    extradata: &[u8],
+) -> Result<Box<dyn Decoder>, i32> {
+    let kind = from_codec_id(id).ok_or(ENOSYS)?;
+    let mut registry = CodecRegistry::new();
+    match kind {
+        CodecId::Aac => crate::aac::register(&mut registry),
+        CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => rff_codec_mp3::register(&mut registry),
+        CodecId::Opus => rff_codec_opus::register(&mut registry),
+        CodecId::Vorbis => rff_codec_vorbis::register(&mut registry),
+        CodecId::Flac => rff_codec_flac::register(&mut registry),
+        _ => return Err(ENOSYS),
+    }
+    if kind == CodecId::Opus
+        && extradata.starts_with(b"OpusHead")
+        && extradata.get(9).is_some_and(|&n| n > 8)
+    {
+        return Err(ENOSYS);
+    }
+    let effective = if kind == CodecId::Vorbis {
+        vorbis_extradata_for_rff(extradata)
+    } else {
+        extradata.to_vec()
+    };
+    let mut dec = registry.find_decoder(kind).map_err(media_error)?;
+    dec.configure(&CodecParams {
+        codec_id: kind,
+        sample_rate: rate as u32,
+        channels: channels as u16,
+        extradata: effective,
+        ..Default::default()
+    })
+    .map_err(media_error)?;
+    Ok(dec)
+}
+
 struct Read {
     id: i32,
     codec: Option<Box<dyn Decoder>>,
     bare_flac: bool,
     pending: Option<Decoded>,
+    pending_metadata: Option<Vec<u8>>,
     trim: Trim,
     time: Timing,
     eof: bool,
@@ -294,50 +348,29 @@ impl Read {
         let codec = if pcm_spec(id).is_some() || bare_flac {
             None
         } else {
-            let kind = from_codec_id(id).ok_or(ENOSYS)?;
-            let mut registry = CodecRegistry::new();
-            match kind {
-                CodecId::Aac => crate::aac::register(&mut registry),
-                CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => {
-                    rff_codec_mp3::register(&mut registry)
-                }
-                CodecId::Opus => rff_codec_opus::register(&mut registry),
-                CodecId::Vorbis => rff_codec_vorbis::register(&mut registry),
-                CodecId::Flac => rff_codec_flac::register(&mut registry),
-                _ => return Err(ENOSYS),
-            }
             let n = extra_size(c.extradata_size)?;
             let extradata = if n == 0 {
-                vec![]
+                &[][..]
             } else {
                 if c.extradata.is_null() {
                     return Err(EINVAL);
                 }
                 // SAFETY: 由参数复制接口或调用者提供，解码器在打开时保留独立副本。
-                unsafe { std::slice::from_raw_parts(c.extradata, n) }.to_vec()
+                unsafe { std::slice::from_raw_parts(c.extradata, n) }
             };
-            if kind == CodecId::Opus
-                && extradata.starts_with(b"OpusHead")
-                && extradata.get(9).is_some_and(|&n| n > 8)
-            {
-                return Err(ENOSYS);
-            }
-            let mut dec = registry.find_decoder(kind).map_err(media_error)?;
-            dec.configure(&CodecParams {
-                codec_id: kind,
-                sample_rate: c.sample_rate as u32,
-                channels: c.ch_layout.nb_channels as u16,
+            Some(build_audio_decoder(
+                id,
+                c.sample_rate,
+                c.ch_layout.nb_channels,
                 extradata,
-                ..Default::default()
-            })
-            .map_err(media_error)?;
-            Some(dec)
+            )?)
         };
         Ok(Self {
             id,
             codec,
             bare_flac,
             pending: None,
+            pending_metadata: None,
             trim: Trim {
                 manual: c.flags2 & (1 << 29) != 0,
                 ..Trim::default()
@@ -439,8 +472,40 @@ impl Read {
         if p.size as usize > limit {
             return Err(ENOMEM);
         }
-        // SAFETY: 发送过程中输入包至少含 size 个可读字节，后端仅取得副本。
-        let bytes = unsafe { std::slice::from_raw_parts(p.data, p.size as usize) };
+        // SAFETY: 发送过程中输入包至少含 size 个可读字节，附加数据由调用方保持有效。
+        let (bytes, new_extra, new_meta) = unsafe {
+            let bytes = std::slice::from_raw_parts(p.data, p.size as usize);
+            let mut extra_len = 0usize;
+            let extra_ptr = packet::av_packet_get_side_data(p, 1, &mut extra_len);
+            let new_extra = if !extra_ptr.is_null() && extra_len > 0 {
+                if extra_len > crate::limits::memory_bytes() / 16 {
+                    return Err(ENOMEM);
+                }
+                Some(std::slice::from_raw_parts(extra_ptr, extra_len))
+            } else {
+                None
+            };
+            let mut meta_len = 0usize;
+            let meta_ptr = packet::av_packet_get_side_data(p, 13, &mut meta_len);
+            let new_meta = if !meta_ptr.is_null() {
+                if meta_len > crate::limits::memory_bytes() / 16 {
+                    return Err(ENOMEM);
+                }
+                Some(std::slice::from_raw_parts(meta_ptr, meta_len).to_vec())
+            } else {
+                None
+            };
+            (bytes, new_extra, new_meta)
+        };
+        if let Some(extra) = new_extra
+            && matches!(self.id, 86021 | 86076 | 86028)
+        {
+            self.codec = Some(build_audio_decoder(self.id, rate, ch, extra)?);
+            self.bare_flac = false;
+        }
+        if let Some(meta) = new_meta {
+            self.pending_metadata = Some(meta);
+        }
         if self.bare_flac {
             self.pending = Some(flac::decode(bytes, rate, p.pts)?);
         } else if let Some(codec) = &mut self.codec {
@@ -501,6 +566,21 @@ impl Read {
         f.format = a.format;
         f.allocate(0)?;
         self.trim.attach(f)?;
+        if let Some(meta) = self.pending_metadata.take()
+            && !meta.is_empty()
+        {
+            // SAFETY: meta 为本次解码复制的打包键值表，目标帧为新建帧且独占可写。
+            let status = unsafe {
+                packet::av_packet_unpack_dictionary(
+                    meta.as_ptr(),
+                    meta.len(),
+                    (&raw mut f.metadata).cast(),
+                )
+            };
+            if status < 0 {
+                return Err(status);
+            }
+        }
         // SAFETY: ready 已排除整帧丢弃情形。裁剪后的拷贝长度不超过分配的原始样本数。
         unsafe {
             if a.format == FLTP {

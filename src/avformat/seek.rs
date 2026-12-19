@@ -198,9 +198,9 @@ impl Input {
         if stream < -1 || stream >= self.tracks.len() as i32 {
             return Err(EINVAL);
         }
-        let ogg = matches!(self.demux, Source::Opus(_));
+        let ogg = matches!(self.demux, Source::Ogg(_));
         if ogg && flags & 2 != 0 {
-            if let Source::Opus(reader) = &mut self.demux {
+            if let Source::Ogg(reader) = &mut self.demux {
                 reader.seek(w.min, w.ts, w.max, true, false);
             }
             self.clear_packets();
@@ -295,7 +295,7 @@ impl Input {
         if stream == -1 {
             w = w.convert(base)?;
         }
-        if let Source::Opus(reader) = &mut self.demux {
+        if let Source::Ogg(reader) = &mut self.demux {
             reader.seek(w.min, w.ts, w.max, false, flags & PREROLL != 0);
             self.clear_packets();
             return Ok(());
@@ -481,7 +481,7 @@ unsafe fn seek(p: *mut Context, stream: i32, w: Window, flags: i32, ranged: bool
     let Some(input) = c.input.as_mut() else {
         return EINVAL;
     };
-    let flags = if ranged || matches!(input.demux, Source::Opus(_)) {
+    let flags = if ranged || matches!(input.demux, Source::Ogg(_)) {
         flags | (c.seek_flags & (ANY | PREROLL))
     } else {
         flags

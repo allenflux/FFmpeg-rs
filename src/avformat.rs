@@ -562,7 +562,7 @@ impl Track {
 
 enum Source {
     Other(Box<dyn Demuxer>),
-    Opus(Box<ogg::Reader>),
+    Ogg(Box<ogg::Reader<LimitedFile>>),
     Adts(Box<crate::probe::AdtsReader<LimitedFile>>),
 }
 impl Deref for Source {
@@ -571,7 +571,7 @@ impl Deref for Source {
         match self {
             Self::Other(d) => &**d,
             Self::Adts(d) => &**d,
-            Self::Opus(d) => &**d,
+            Self::Ogg(d) => &**d,
         }
     }
 }
@@ -580,7 +580,7 @@ impl DerefMut for Source {
         match self {
             Self::Other(d) => &mut **d,
             Self::Adts(d) => &mut **d,
-            Self::Opus(d) => &mut **d,
+            Self::Ogg(d) => &mut **d,
         }
     }
 }
@@ -1279,7 +1279,7 @@ impl Context {
         } else if fmt.name == "ogg"
             && let Some(layout) = ogg::Layout::scan(&mut source, len, &header[..n])?
         {
-            Source::Opus(Box::new(ogg::Reader::new(source, layout)))
+            Source::Ogg(Box::new(ogg::Reader::new(source, layout)))
         } else {
             let ordinary = reg
                 .open_demuxer_seekable(fmt.name, Box::new(source))
@@ -1340,8 +1340,8 @@ impl Context {
                 s.duration = Some(d);
             }
             let mut t = track(s)?;
-            if let Source::Opus(reader) = &demux {
-                reader.configure(&mut t);
+            if let Source::Ogg(reader) = &demux {
+                reader.configure(&mut t)?;
             }
             if let Some(index) = demux.sample_index() {
                 t.mov_info(index, mov_tracks.get_mut(i));
@@ -1742,8 +1742,8 @@ impl Input {
             pkt.dts = dts;
         }
         pkt.flags = i32::from(packet.flags.keyframe || t.params.codec_type == 1);
-        if let Source::Opus(reader) = &mut self.demux {
-            reader.decorate(pkt, &packet)?;
+        if let Source::Ogg(reader) = &mut self.demux {
+            reader.decorate(t, pkt, &packet)?;
         } else if let Source::Adts(reader) = &mut self.demux {
             pkt.pos = reader.pos as i64;
             decoder::packet::skip_samples(pkt, std::mem::take(&mut t.seek_skip), 0)?;

@@ -510,6 +510,59 @@ pub(in crate::avformat) fn skip_samples(
     Ok(())
 }
 
+pub(in crate::avformat) fn add_strings_metadata(
+    pkt: &mut Packet,
+    comments: &[(String, String)],
+) -> Result<(), i32> {
+    let limit = crate::limits::memory_bytes() / 16;
+    let mut packed = Vec::new();
+    for (k, v) in comments {
+        if k.is_empty() || k.as_bytes().contains(&0) || v.as_bytes().contains(&0) {
+            return Err(INVALID);
+        }
+        let need = k.len().saturating_add(v.len()).saturating_add(2);
+        if packed.len().saturating_add(need) > limit {
+            return Err(ENOMEM);
+        }
+        packed.try_reserve(need).map_err(|_| ENOMEM)?;
+        packed.extend_from_slice(k.as_bytes());
+        packed.push(0);
+        packed.extend_from_slice(v.as_bytes());
+        packed.push(0);
+    }
+    // SAFETY: 仅用于库内刚分配的输出包，新增 AV_PKT_DATA_STRINGS_METADATA(13) 条目由包持有。
+    unsafe {
+        let dst = av_packet_new_side_data(pkt, 13, packed.len());
+        if dst.is_null() {
+            av_packet_unref(pkt);
+            return Err(ENOMEM);
+        }
+        if !packed.is_empty() {
+            ptr::copy_nonoverlapping(packed.as_ptr(), dst, packed.len());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::avformat) fn add_new_extradata(pkt: &mut Packet, extra: &[u8]) -> Result<(), i32> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    if extra.len() > crate::limits::memory_bytes() / 16 {
+        return Err(ENOMEM);
+    }
+    // SAFETY: 仅用于库内刚分配的输出包，新增 AV_PKT_DATA_NEW_EXTRADATA(1) 条目由包持有。
+    unsafe {
+        let dst = av_packet_new_side_data(pkt, 1, extra.len());
+        if dst.is_null() {
+            av_packet_unref(pkt);
+            return Err(ENOMEM);
+        }
+        ptr::copy_nonoverlapping(extra.as_ptr(), dst, extra.len());
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub(in crate::avformat) unsafe extern "C" fn av_packet_new_side_data(
     pkt: *mut Packet,
@@ -667,7 +720,7 @@ unsafe extern "C" fn av_packet_pack_dictionary(
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_packet_unpack_dictionary(
+pub(super) unsafe extern "C" fn av_packet_unpack_dictionary(
     data: *const u8,
     size: usize,
     dict: *mut *mut crate::dict::Dict,

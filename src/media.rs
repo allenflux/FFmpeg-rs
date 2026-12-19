@@ -122,6 +122,7 @@ pub(crate) fn input(reg: &FormatRegistry, job: &Job) -> Result<(Box<dyn Demuxer>
         &mut Vec::new(),
         &mut Timing::default(),
         &mut Vec::new(),
+        &mut None,
     )
 }
 
@@ -131,6 +132,7 @@ fn input_probed(
     periods: &mut Vec<Option<rff_core::Rational>>,
     timing: &mut Timing,
     stsd_tracks: &mut Vec<crate::avformat::StsdSwitch>,
+    ogg_chain: &mut Option<crate::avformat::ogg::LinkSchedule>,
 ) -> Result<(Box<dyn Demuxer>, bool)> {
     if job.input_fmt.as_deref() == Some("concat") {
         return concat::open(reg, job);
@@ -232,6 +234,16 @@ fn input_probed(
         let len = file.metadata()?.len();
         let (reader, _) = crate::probe::CafReader::open(file, &head[..n], len)?;
         return Ok((Box::new(reader), false));
+    }
+    if fmt == "ogg" && job.audio.as_deref() == Some("copy") {
+        let len = file.metadata()?.len();
+        if let Ok(Some(layout)) = crate::avformat::ogg::Layout::scan(&mut file, len, &head[..n]) {
+            *ogg_chain = Some(layout.chain_schedule());
+            return Ok((
+                Box::new(crate::avformat::ogg::Reader::new(file, layout)),
+                false,
+            ));
+        }
     }
     if matches!(fmt, "webm" | "matroska") {
         *periods = webm::periods(&head[..n]);
@@ -919,6 +931,7 @@ fn execute(mut job: Job) -> Result<()> {
     let mut periods = vec![];
     let mut timing = Timing::default();
     let mut stsd_tracks = vec![];
+    let mut ogg_chain = None;
     let image = still::detect(&job);
     if image != Some("exr_pipe") && job.exr_layer.is_some() {
         return Err("-layer 仅适用于 EXR 输入".into());
@@ -937,7 +950,14 @@ fn execute(mut job: Job) -> Result<()> {
     } else if job.input_fmt.as_deref() == Some("lavfi") {
         sine::open(&mut job)?
     } else {
-        input_probed(&reg, &job, &mut periods, &mut timing, &mut stsd_tracks)?
+        input_probed(
+            &reg,
+            &job,
+            &mut periods,
+            &mut timing,
+            &mut stsd_tracks,
+            &mut ogg_chain,
+        )?
     };
     let mut streams = demux.read_header()?;
     job.access.header(&streams)?;
@@ -1264,21 +1284,24 @@ fn execute(mut job: Job) -> Result<()> {
         )
         && (job.file_size.is_some()
             || channels[0].output.sample_format != Some(rff_core::SampleFormat::S16));
-    let opus_copy = fmt == "ogg"
+    let ogg_copy = fmt == "ogg"
         && channels.len() == 1
-        && channels[0].output.codec_id == CodecId::Opus
+        && matches!(
+            channels[0].output.codec_id,
+            CodecId::Opus | CodecId::Flac | CodecId::Vorbis
+        )
         && job.audio.as_deref() == Some("copy");
-    if !opus_copy && (job.page_duration.is_some() || job.serial_offset.is_some()) {
-        return Err("当前 Ogg 分页选项仅支持单路 Opus 流复制".into());
+    if !ogg_copy && (job.page_duration.is_some() || job.serial_offset.is_some()) {
+        return Err("当前 Ogg 分页选项仅支持单路 Ogg 音频流复制".into());
     }
     let effective_video_bsf = job.video_bsf.as_deref().or(job.generic_bsf.as_deref());
-    let mut mux: Box<dyn Muxer> = if opus_copy {
+    let mut mux: Box<dyn Muxer> = if ogg_copy {
         let writer = if network {
             meter.sink(rff_io::create(label)?)
         } else {
             sink()?
         };
-        Box::new(crate::avformat::ogg::Writer::new(writer, &job, &metadata))
+        Box::new(crate::avformat::ogg::Writer::new(writer, &job, &metadata).with_chain(ogg_chain))
     } else if fmt == "null" {
         Box::new(mux::Null)
     } else if let Some(format) = coded::elementary::Format::parse(fmt) {
