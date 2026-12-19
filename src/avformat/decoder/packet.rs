@@ -511,7 +511,7 @@ pub(in crate::avformat) fn skip_samples(
 }
 
 #[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn av_packet_new_side_data(
+pub(in crate::avformat) unsafe extern "C" fn av_packet_new_side_data(
     pkt: *mut Packet,
     kind: i32,
     size: usize,
@@ -567,7 +567,7 @@ unsafe extern "C" fn av_packet_add_side_data(
 }
 
 #[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn av_packet_get_side_data(
+pub(in crate::avformat) unsafe extern "C" fn av_packet_get_side_data(
     pkt: *const Packet,
     kind: i32,
     size: *mut usize,

@@ -163,7 +163,7 @@ impl<R: Read> Units<R> {
 
 struct Input {
     units: Units<File>,
-    first: Option<(Vec<u8>, bool)>,
+    queued: std::collections::VecDeque<(Vec<u8>, bool)>,
     stream: Stream,
     next: i64,
     step: i64,
@@ -177,45 +177,58 @@ pub(super) enum CopyClock {
     Checksum,
 }
 
-// 按原始起始码提取首访问单元开头切片之前的参数集（SPS/PPS 或 VPS/SPS/PPS）。
+// 对齐上游 extract_extradata_h2645：按 3 字节 00 00 01 切分保留 raw_data（含下一 4 字节起始码前导 0），
+// 每个参数集前统一写入 4 字节起始码 00 00 00 01，且要求存在 SPS（HEVC 同时要求 VPS）。
 fn extract_extradata(data: &[u8], syntax: Syntax) -> Vec<u8> {
-    let mut out = Vec::new();
     let mut positions = Vec::new();
     let mut i = 0;
     while i + 3 <= data.len() {
         if data[i..i + 3] == [0, 0, 1] {
-            let start = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
-            positions.push((start, i + 3));
+            positions.push(i);
             i += 3;
         } else {
             i += 1;
         }
     }
-    for (idx, &(start, body)) in positions.iter().enumerate() {
-        let end = positions
-            .get(idx + 1)
-            .map_or(data.len(), |&(next_start, _)| next_start);
+    let mut out = Vec::new();
+    let mut has_sps = false;
+    let mut has_vps = false;
+    for (idx, &pos) in positions.iter().enumerate() {
+        let body = pos + 3;
+        let end = positions.get(idx + 1).copied().unwrap_or(data.len());
         if body >= end {
             continue;
         }
         let keep = match syntax {
-            Syntax::Avc => matches!(data[body] & 31, 7 | 8),
-            Syntax::Hevc => matches!((data[body] >> 1) & 63, 32..=34),
+            Syntax::Avc => {
+                let kind = data[body] & 31;
+                if kind == 7 {
+                    has_sps = true;
+                }
+                matches!(kind, 7 | 8)
+            }
+            Syntax::Hevc => {
+                let kind = (data[body] >> 1) & 63;
+                if kind == 32 {
+                    has_vps = true;
+                } else if kind == 33 {
+                    has_sps = true;
+                }
+                matches!(kind, 32..=34)
+            }
             Syntax::Vvc => false,
         };
-        let vcl = match syntax {
-            Syntax::Avc => matches!(data[body] & 31, 1..=5),
-            Syntax::Hevc => ((data[body] >> 1) & 63) < 32,
-            Syntax::Vvc => false,
-        };
-        if vcl {
-            break;
-        }
         if keep {
-            out.extend_from_slice(&data[start..end]);
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&data[body..end]);
         }
     }
-    out
+    let valid = match syntax {
+        Syntax::Avc => has_sps,
+        Syntax::Hevc => has_sps && has_vps,
+        Syntax::Vvc => false,
+    };
+    if valid { out } else { Vec::new() }
 }
 
 pub(super) fn open(
@@ -239,12 +252,14 @@ pub(super) fn open(
         limit: (limits::memory_bytes() / 16).min(max_alloc.unwrap_or(usize::MAX)),
     };
     let first = units.next()?;
-    let data = &first.0;
-    let mut stream = Stream::new(0, codec);
-    stream.codec_string = Some("Annex B".into());
+    let mut queued = std::collections::VecDeque::new();
     let mut timing = None;
     let mut delay = 0i32;
+    let mut probe_b = false;
+    let mut stream = Stream::new(0, codec);
+    stream.codec_string = Some("Annex B".into());
     if units.syntax == Syntax::Hevc {
+        let data = &first.0;
         let (s, fmt) = crate::avformat::decoder::check_hevc_sequence(data, true)
             .map_err(|_| "HEVC 头损坏、格式不支持或尺寸超出预算")?
             .ok_or("HEVC 缺少序列参数集")?;
@@ -271,13 +286,47 @@ pub(super) fn open(
             };
         }
     } else {
+        let data = &first.0;
         let info = crate::video::avc::inspect(data)?.ok_or("H.264 缺少序列参数集")?;
         (stream.width, stream.height) = info.size;
         stream.pixel_format = Some(info.format);
-        let (rate, reorder) = crate::avformat::decoder::avc_sequence_with_delay(data, &mut stream);
+        let (rate, explicit) = crate::avformat::decoder::avc_sequence_with_delay(data, &mut stream);
         timing = rate;
-        delay = reorder;
+        if let Some(d) = explicit {
+            delay = d;
+        } else if clock == CopyClock::Checksum {
+            probe_b = true;
+        }
     }
+    queued.push_back(first);
+    if probe_b {
+        // 对齐上游 demux.c/h264_slice.c：SPS 无 bitstream_restriction 时按前瞻帧中的 B 片设置 has_b_frames=1。
+        let mut probed_bytes = queued[0].0.len();
+        let probe_cap = (limits::memory_bytes() / 16).min(8 << 20);
+        if crate::avformat::decoder::avc_has_b_slice(&queued[0].0) {
+            delay = 1;
+        } else {
+            for _ in 1..16 {
+                if probed_bytes >= probe_cap {
+                    break;
+                }
+                match units.next() {
+                    Ok(au) => {
+                        let has_b = crate::avformat::decoder::avc_has_b_slice(&au.0);
+                        probed_bytes = probed_bytes.saturating_add(au.0.len());
+                        queued.push_back(au);
+                        if has_b {
+                            delay = 1;
+                            break;
+                        }
+                    }
+                    Err(Error::Eof) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    let data = &queued[0].0;
     crate::video::check_size((stream.width, stream.height))?;
     let (num, den) = fps.or(timing).unwrap_or((25, 1));
     if num <= 0 || den <= 0 {
@@ -325,7 +374,7 @@ pub(super) fn open(
     Ok((
         Box::new(Input {
             units,
-            first: Some(first),
+            queued,
             stream,
             next,
             step,
@@ -365,7 +414,7 @@ pub(super) fn vvc(file: File, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
     Ok((
         Box::new(Input {
             units,
-            first: Some(first),
+            queued: std::collections::VecDeque::from([first]),
             stream,
             next: 0,
             step: 1,
@@ -380,7 +429,7 @@ impl Demuxer for Input {
         Ok(vec![self.stream.clone()])
     }
     fn read_packet(&mut self) -> rff_core::Result<Packet> {
-        let (bytes, key) = match self.first.take() {
+        let (bytes, key) = match self.queued.pop_front() {
             Some(f) => f,
             None => self.units.next()?,
         };
@@ -483,6 +532,35 @@ mod tests {
             units(&[0, 0, 1, 9, 240].repeat(4097), 8192, false)
                 .next()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn extract_extradata_matches_h2645_bsf_rules() {
+        // SEI(4B) + SPS(4B) + PPS(4B) + IDR(3B)：SPS 后紧跟 4 字节起始码，raw_data 保留前导 0x00。
+        let au = [
+            0, 0, 0, 1, 0x06, 0x05, 0x80, 0, 0, 0, 1, 0x27, 0x4d, 0x40, 0x28, 0, 0, 0, 1, 0x28,
+            0xde, 0x09, 0xc8, 0, 0, 1, 0x25, 0xb8,
+        ];
+        assert_eq!(
+            extract_extradata(&au, Syntax::Avc),
+            [
+                0, 0, 0, 1, 0x27, 0x4d, 0x40, 0x28, 0, 0, 0, 0, 1, 0x28, 0xde, 0x09, 0xc8
+            ]
+        );
+        // 仅有 PPS 缺少 SPS 时返回空。
+        assert!(
+            extract_extradata(&[0, 0, 0, 1, 0x28, 0xde, 0, 0, 1, 0x25, 0x80], Syntax::Avc)
+                .is_empty()
+        );
+        // HEVC 同时要求 VPS 与 SPS。
+        assert!(extract_extradata(&[0, 0, 0, 1, 0x42, 0x01, 0x01], Syntax::Hevc).is_empty());
+        assert_eq!(
+            extract_extradata(
+                &[0, 0, 0, 1, 0x40, 0x01, 1, 0, 0, 1, 0x42, 0x01, 2],
+                Syntax::Hevc
+            ),
+            [0, 0, 0, 1, 0x40, 0x01, 1, 0, 0, 0, 1, 0x42, 0x01, 2]
         );
     }
 }

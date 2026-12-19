@@ -3,6 +3,34 @@
 use super::*;
 use rff_format::SampleIndex;
 
+#[derive(Clone, Default)]
+pub(crate) struct StsdSwitch {
+    pub(crate) extradata: Vec<Vec<u8>>,
+    /// 已合并相邻相同描述编号的 `(first_raw_sample, zero_based_stsd_index)`。
+    pub(crate) runs: Vec<(u64, u32)>,
+}
+
+impl StsdSwitch {
+    pub(crate) fn is_multi(&self) -> bool {
+        self.extradata.len() > 1
+    }
+
+    pub(crate) fn index_for_sample(&self, sample: u64) -> usize {
+        if self.runs.is_empty() {
+            return 0;
+        }
+        let pos = self.runs.partition_point(|&(start, _)| start <= sample);
+        self.runs[pos.saturating_sub(1)].1 as usize
+    }
+
+    pub(crate) fn extradata_for_index(&self, idx: usize) -> Option<&[u8]> {
+        self.extradata
+            .get(idx)
+            .filter(|b| !b.is_empty())
+            .map(Vec::as_slice)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Description {
     pub id: Option<i32>,
@@ -13,6 +41,7 @@ pub(super) struct Description {
     handler: Vec<u8>,
     encoder: Vec<u8>,
     pub(super) sdtp: Vec<u8>,
+    pub(super) stsd: StsdSwitch,
 }
 
 impl Description {
@@ -66,6 +95,78 @@ impl Description {
             self.bits = i32::from(u16::from_be_bytes([b[0], b[1]]));
         }
     }
+
+    pub(super) fn parse_stsd_entries(&mut self, body: &[u8]) {
+        if body.len() < 8 {
+            return;
+        }
+        let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+        if count <= 1 || count > 4096 {
+            return;
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut pos = 8usize;
+        for _ in 0..count {
+            let Some(hdr) = body.get(pos..pos + 8) else {
+                break;
+            };
+            let esize = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            if esize < 8 || pos + esize > body.len() {
+                break;
+            }
+            let entry = &body[pos..pos + esize];
+            let fourcc = &entry[4..8];
+            let target_box: Option<&[u8; 4]> = match fourcc {
+                b"avc1" | b"avc3" | b"dvav" | b"dva1" => Some(b"avcC"),
+                b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Some(b"hvcC"),
+                _ => None,
+            };
+            let mut extra = Vec::new();
+            if let Some(want) = target_box {
+                // VisualSampleEntry 固定头 86 字节（8 字节盒头 + 78 字节公共视频字段）。
+                let mut cpos = 86usize;
+                while let Some(chdr) = entry.get(cpos..cpos + 8) {
+                    let csz = u32::from_be_bytes([chdr[0], chdr[1], chdr[2], chdr[3]]) as usize;
+                    if csz < 8 || cpos + csz > entry.len() {
+                        break;
+                    }
+                    if &chdr[4..8] == want {
+                        extra.extend_from_slice(&entry[cpos + 8..cpos + csz]);
+                        break;
+                    }
+                    cpos += csz;
+                }
+            }
+            entries.push(extra);
+            pos += esize;
+        }
+        if entries.len() > 1 {
+            self.stsd.extradata = entries;
+        }
+    }
+}
+
+fn raw_sample_index(index: &dyn SampleIndex, stream: usize, edited_n: u64, offset: u64) -> u64 {
+    if index
+        .raw_sample_info(stream, edited_n)
+        .is_some_and(|raw| raw.offset == offset)
+    {
+        return edited_n;
+    }
+    let count = index.raw_sample_count(stream);
+    if count == 0 {
+        return edited_n;
+    }
+    let (mut lo, mut hi) = (0u64, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match index.raw_sample_info(stream, mid) {
+            Some(raw) if raw.offset < offset => lo = mid + 1,
+            Some(raw) if raw.offset == offset => return mid,
+            _ => hi = mid,
+        }
+    }
+    edited_n
 }
 
 fn samples(ticks: i64, tb: Ratio, rate: i32) -> i32 {
@@ -137,6 +238,9 @@ impl Track {
             if !d.sdtp.is_empty() {
                 self.sdtp = std::mem::take(&mut d.sdtp);
             }
+            if d.stsd.is_multi() {
+                self.stsd = std::mem::take(&mut d.stsd);
+            }
         }
         // 原始表未套用 elst。按实际长度累加，避免把首包的预卷错误算入平均码率。
         let mut bytes = 0i128;
@@ -157,6 +261,28 @@ impl Track {
         let Some(first) = index.sample_info(i, 0) else {
             return;
         };
+        // 对齐上游 mov_read_header：初始 codecpar.extradata 采用首样本实际引用的 stsd 条目。
+        if self.stsd.is_multi() {
+            let raw0 = raw_sample_index(index, i, 0, first.offset);
+            let first_idx = self.stsd.index_for_sample(raw0);
+            if first_idx > 0
+                && let Some(extra) = self.stsd.extradata_for_index(first_idx)
+            {
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(extra.len() + PADDING).is_ok() {
+                    buf.extend_from_slice(extra);
+                    buf.resize(extra.len() + PADDING, 0);
+                    let len = extra.len() as i32;
+                    self.extra = buf;
+                    self.params.extradata = self.extra.as_mut_ptr();
+                    self.params.extradata_size = len;
+                    decoder::stream_info(&mut self.params, &self.extra[..len as usize]);
+                }
+            }
+            self.last_stsd_index = first_idx;
+        }
+        let st = &mut self.stream;
+        let p = &mut self.params;
         st.start_time = first.pts;
         self.mov_seek_shift = mov_seek_shift(index, i, p.codec_type, tb, first);
         if p.codec_id != 86018 {
@@ -210,6 +336,24 @@ impl Track {
             && ((flags >> 2) & 0x3) == 2
         {
             pkt.flags |= 16; // AV_PKT_FLAG_DISPOSABLE
+        }
+        // 对齐上游 mov_add_stsd_side_data：多 stsd 切换或定位后附带 AV_PKT_DATA_NEW_EXTRADATA (1)。
+        if self.stsd.is_multi() && pkt.size > 0 {
+            let raw_n = raw_sample_index(index, i, n, info.offset);
+            let stsd_idx = self.stsd.index_for_sample(raw_n);
+            if stsd_idx != self.last_stsd_index {
+                if let Some(extra) = self.stsd.extradata_for_index(stsd_idx) {
+                    // SAFETY: pkt 在读包阶段独占，分配的侧数据由 av_packet_unref 统一回收。
+                    let side =
+                        unsafe { decoder::packet::av_packet_new_side_data(pkt, 1, extra.len()) };
+                    if side.is_null() {
+                        return Err(ENOMEM);
+                    }
+                    // SAFETY: av_packet_new_side_data 刚分配了至少 extra.len() 字节的可写空间。
+                    unsafe { ptr::copy_nonoverlapping(extra.as_ptr(), side, extra.len()) };
+                }
+                self.last_stsd_index = stsd_idx;
+            }
         }
         let p = &self.params;
         if p.codec_id != 86018 || p.sample_rate <= 0 {
@@ -494,6 +638,8 @@ mod tests {
             seek_skip: 0,
             mov_seek_shift: 0,
             sdtp: tracks[0].sdtp.clone(),
+            stsd: StsdSwitch::default(),
+            last_stsd_index: usize::MAX,
             mkv_pts: Vec::new(),
         };
         let mut got = Vec::new();
@@ -506,5 +652,173 @@ mod tests {
         }
         // 仅 (b >> 2) & 3 == 2（即 0x08）设置 AV_PKT_FLAG_DISPOSABLE (16)。
         assert_eq!(got, [0, 16, 0, 0]);
+    }
+
+    #[test]
+    fn multi_stsd_and_stsc_emit_new_extradata_and_reset_after_seek() {
+        let wrap = |tag: &[u8; 4], body: &[u8]| {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out
+        };
+        let visual_entry = |fourcc: &[u8; 4], cfg_tag: &[u8; 4], cfg: &[u8]| {
+            let mut body = vec![0u8; 78];
+            body.extend_from_slice(&wrap(cfg_tag, cfg));
+            wrap(fourcc, &body)
+        };
+        let avcc1 = [
+            1u8, 0x4d, 0x40, 0x29, 0xff, 0xe1, 0, 2, 0x27, 0x4d, 1, 0, 1, 0x28,
+        ];
+        let avcc2 = [
+            1u8, 0x4d, 0x40, 0x28, 0xff, 0xe1, 0, 2, 0x27, 0x4d, 1, 0, 1, 0x28,
+        ];
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        stsd_body.extend_from_slice(&2u32.to_be_bytes()); // entry_count = 2
+        stsd_body.extend_from_slice(&visual_entry(b"avc1", b"avcC", &avcc1));
+        stsd_body.extend_from_slice(&visual_entry(b"avc1", b"avcC", &avcc2));
+
+        let build_stsc = |rows: &[(u32, u32, u32)]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&0u32.to_be_bytes());
+            body.extend_from_slice(&(rows.len() as u32).to_be_bytes());
+            for &(fc, spc, sdi) in rows {
+                body.extend_from_slice(&fc.to_be_bytes());
+                body.extend_from_slice(&spc.to_be_bytes());
+                body.extend_from_slice(&sdi.to_be_bytes());
+            }
+            wrap(b"stsc", &body)
+        };
+
+        // 场景 A：样本 0..2 用条目 1，样本 2..4 用条目 2；定位后需重发。
+        let mut stbl = Vec::new();
+        stbl.extend_from_slice(&wrap(b"stsd", &stsd_body));
+        stbl.extend_from_slice(&build_stsc(&[(1, 2, 1), (2, 2, 2)]));
+        let moov = wrap(
+            b"moov",
+            &wrap(
+                b"trak",
+                &wrap(b"mdia", &wrap(b"minf", &wrap(b"stbl", &stbl))),
+            ),
+        );
+        let mut cur = io::Cursor::new(&moov);
+        let mut tracks = check_index(&mut cur, moov.len() as u64, 16, u64::MAX).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].stsd.is_multi());
+        assert_eq!(tracks[0].stsd.runs, [(0, 0), (2, 1)]);
+
+        let idx = FakeMov {
+            raw: vec![
+                info(0, 0),
+                info(1000, 1000),
+                info(2000, 2000),
+                info(3000, 3000),
+            ],
+            edited: vec![
+                info(0, 0),
+                info(1000, 1000),
+                info(2000, 2000),
+                info(3000, 3000),
+            ],
+            edits: vec![],
+            movie_scale: 1000,
+        };
+        // SAFETY: 仅构造测试用的零初始化 Track 壳，包通过 av_packet_unref 完整释放。
+        unsafe {
+            let (mut params, mut stream): (Parameters, AvStream) = std::mem::zeroed();
+            params.codec_type = 0;
+            params.codec_tag = u32::from_le_bytes(*b"avc1");
+            stream.index = 0;
+            stream.time_base = Ratio { num: 1, den: 1000 };
+            let mut tr = Track {
+                stream,
+                params,
+                extra: avcc1.to_vec(),
+                next_sample: 0,
+                seek_skip: 0,
+                mov_seek_shift: 0,
+                sdtp: Vec::new(),
+                stsd: StsdSwitch::default(),
+                last_stsd_index: usize::MAX,
+                mkv_pts: Vec::new(),
+            };
+            tr.mov_info(&idx, tracks.get_mut(0));
+            assert_eq!(tr.last_stsd_index, 0);
+
+            let read_side = |tr: &mut Track, sample: &SampleInfo| -> Option<Vec<u8>> {
+                let mut pkt = Packet::blank();
+                assert_eq!(av_new_packet(&mut pkt, 4), 0);
+                pkt.dts = sample.dts;
+                pkt.pts = sample.pts;
+                tr.mov_packet(&idx, &mut pkt).unwrap();
+                let mut sz = 0usize;
+                let ptr = decoder::packet::av_packet_get_side_data(&pkt, 1, &mut sz);
+                let res = (!ptr.is_null() && sz > 0)
+                    .then(|| std::slice::from_raw_parts(ptr, sz).to_vec());
+                av_packet_unref(&mut pkt);
+                res
+            };
+            assert_eq!(read_side(&mut tr, &idx.edited[0]), None);
+            assert_eq!(read_side(&mut tr, &idx.edited[1]), None);
+            assert_eq!(
+                read_side(&mut tr, &idx.edited[2]).as_deref(),
+                Some(&avcc2[..])
+            );
+            assert_eq!(read_side(&mut tr, &idx.edited[3]), None);
+
+            // 模拟定位重置：回到样本 0 后应先发条目 1，再在样本 2 发条目 2。
+            tr.next_sample = 0;
+            tr.last_stsd_index = usize::MAX;
+            assert_eq!(
+                read_side(&mut tr, &idx.edited[0]).as_deref(),
+                Some(&avcc1[..])
+            );
+            assert_eq!(read_side(&mut tr, &idx.edited[1]), None);
+            assert_eq!(
+                read_side(&mut tr, &idx.edited[2]).as_deref(),
+                Some(&avcc2[..])
+            );
+        }
+
+        // 场景 B（thezerotheorem-cut 模式）：全部样本引用条目 2，头阶段即提升为条目 2。
+        let mut stbl2 = Vec::new();
+        stbl2.extend_from_slice(&wrap(b"stsd", &stsd_body));
+        stbl2.extend_from_slice(&build_stsc(&[(1, 3, 2), (2, 1, 2)]));
+        let moov2 = wrap(
+            b"moov",
+            &wrap(
+                b"trak",
+                &wrap(b"mdia", &wrap(b"minf", &wrap(b"stbl", &stbl2))),
+            ),
+        );
+        let mut cur2 = io::Cursor::new(&moov2);
+        let mut tracks2 = check_index(&mut cur2, moov2.len() as u64, 16, u64::MAX).unwrap();
+        assert_eq!(tracks2[0].stsd.runs, [(0, 1)]);
+        // SAFETY: 仅构造测试用的零初始化 Track 壳。
+        unsafe {
+            let (mut params, mut stream): (Parameters, AvStream) = std::mem::zeroed();
+            params.codec_type = 0;
+            params.codec_tag = u32::from_le_bytes(*b"avc1");
+            stream.index = 0;
+            stream.time_base = Ratio { num: 1, den: 1000 };
+            let mut tr = Track {
+                stream,
+                params,
+                extra: avcc1.to_vec(),
+                next_sample: 0,
+                seek_skip: 0,
+                mov_seek_shift: 0,
+                sdtp: Vec::new(),
+                stsd: StsdSwitch::default(),
+                last_stsd_index: usize::MAX,
+                mkv_pts: Vec::new(),
+            };
+            tr.mov_info(&idx, tracks2.get_mut(0));
+            assert_eq!(tr.last_stsd_index, 1);
+            assert_eq!(tr.params.extradata_size as usize, avcc2.len());
+            assert_eq!(&tr.extra[..avcc2.len()], &avcc2);
+        }
     }
 }

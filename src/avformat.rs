@@ -13,6 +13,7 @@ mod helpers;
 pub(crate) use helpers::video_size;
 pub(crate) mod audio_seek;
 mod mov;
+pub(crate) use mov::StsdSwitch;
 pub(crate) mod ogg;
 mod output;
 mod queues;
@@ -528,6 +529,8 @@ struct Track {
     seek_skip: i32,
     mov_seek_shift: i64,
     sdtp: Vec<u8>,
+    stsd: mov::StsdSwitch,
+    last_stsd_index: usize,
     mkv_pts: Vec<i64>,
 }
 
@@ -787,6 +790,8 @@ fn track(mut s: Stream) -> Result<Track, i32> {
         seek_skip: 0,
         mov_seek_shift: 0,
         sdtp: Vec::new(),
+        stsd: mov::StsdSwitch::default(),
+        last_stsd_index: usize::MAX,
         mkv_pts: Vec::new(),
         stream: st,
         params: p,
@@ -1006,7 +1011,24 @@ impl Mp4Budget {
                                     | b"NONE"
                                     | b"ipcm"
                                     | b"fpcm"
-                            )
+                            );
+                            let entry_count = value(4);
+                            let body_len = pos - data;
+                            if entry_count > 1 && body_len <= (16 << 20) {
+                                if body_len > self.max_alloc {
+                                    return Err(io::ErrorKind::OutOfMemory.into());
+                                }
+                                self.charge(body_len)?;
+                                let len = usize::try_from(body_len)
+                                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                                r.seek(SeekFrom::Start(data))?;
+                                let mut full = Vec::new();
+                                full.try_reserve_exact(len)
+                                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                                full.resize(len, 0);
+                                r.read_exact(&mut full)?;
+                                count.description.parse_stsd_entries(&full);
+                            }
                         }
                         b"stsz" => {
                             count.samples = count.samples.saturating_add(value(8));
@@ -1018,6 +1040,56 @@ impl Mp4Budget {
                             self.charge(value(4) * 16)?;
                             count.chunks = count.chunks.saturating_add(value(4));
                         }
+                    }
+                }
+                b"stsc" if depth == 5 => {
+                    let body_len = pos - data;
+                    if body_len >= 8 {
+                        let mut hdr = [0u8; 8];
+                        r.read_exact(&mut hdr)?;
+                        let entries = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+                        let max_entries = (body_len - 8) / 12;
+                        let count_entries = entries.min(max_entries);
+                        // 仅按固定栈块流式扫描，合并相邻相同 sample_description_index，正常单 stsd 零额外分配。
+                        let mut cur_sample = 0u64;
+                        let mut prev: Option<(u32, u32)> = None;
+                        let mut runs: Vec<(u64, u32)> = Vec::new();
+                        let mut buf = [0u8; 12 * 340];
+                        let mut left = count_entries;
+                        while left > 0 {
+                            let batch = left.min(340) as usize;
+                            let slice = &mut buf[..batch * 12];
+                            r.read_exact(slice)?;
+                            for chunk in slice.as_chunks::<12>().0 {
+                                let fc =
+                                    u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                                let spc =
+                                    u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                                let sdi =
+                                    u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                                if let Some((pfc, pspc)) = prev {
+                                    let delta = u64::from(fc.saturating_sub(pfc));
+                                    cur_sample = cur_sample
+                                        .saturating_add(delta.saturating_mul(u64::from(pspc)));
+                                }
+                                let idx = sdi.saturating_sub(1);
+                                if runs.last().is_none_or(|&(_, last_idx)| last_idx != idx) {
+                                    if runs.len() >= 65536 {
+                                        return Err(io::ErrorKind::OutOfMemory.into());
+                                    }
+                                    self.charge(16)?;
+                                    runs.try_reserve(1)
+                                        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                                    runs.push((cur_sample, idx));
+                                }
+                                prev = Some((fc, spc));
+                            }
+                            left -= batch as u64;
+                        }
+                        if runs.len() == 1 && runs[0] == (0, 0) {
+                            runs.clear();
+                        }
+                        count.description.stsd.runs = runs;
                     }
                 }
                 b"sdtp" if depth == 5 => {
@@ -1051,6 +1123,21 @@ impl Mp4Budget {
 /// 预留一半预算给解码、滤镜和编码。此估算不能替代进程级内存上限。
 pub(crate) fn check_mp4_budget(file: &mut File, access: &crate::access::Input) -> io::Result<()> {
     check_mp4_header_budget(file, file.metadata()?.len(), access)
+}
+
+/// 在执行 MP4 内存预算检查的同时返回每轨多 `stsd` 切换表，避免重复扫描头部盒子。
+pub(crate) fn mp4_stsd_tracks(
+    file: &mut File,
+    access: &crate::access::Input,
+) -> io::Result<Vec<mov::StsdSwitch>> {
+    let len = file.metadata()?.len();
+    let tracks = check_index(
+        file,
+        len,
+        access.stream_cap(),
+        access.alloc.unwrap_or(usize::MAX) as u64,
+    )?;
+    Ok(tracks.into_iter().map(|d| d.stsd).collect())
 }
 
 // 仅探测完整 moov 时，调用者可以指定最后一个完整盒子的边界。

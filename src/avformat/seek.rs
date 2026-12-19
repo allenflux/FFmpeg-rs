@@ -454,6 +454,7 @@ impl Input {
                 state.flush();
             }
             t.next_sample = first;
+            t.last_stsd_index = usize::MAX;
             // 首包已有 initial_padding。定位到起点时不能在有效音频上再次扣减预卷。
             let past_start = t.stream.start_time == NOPTS
                 || i128::from(requested)

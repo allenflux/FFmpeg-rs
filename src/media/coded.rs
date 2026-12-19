@@ -196,6 +196,9 @@ pub(super) struct AnnexB {
     colour: Option<colour::Colour>,
     avc_bsf: Option<bsf::h264::H264Mp4ToAnnexB>,
     hevc_bsf: Option<bsf::hevc::Config>,
+    stsd: Option<crate::avformat::StsdSwitch>,
+    last_stsd_index: usize,
+    sample_index: u64,
 }
 
 fn split_length_prefixed(mut bytes: &[u8], width: usize) -> AvResult<Vec<&[u8]>> {
@@ -232,7 +235,12 @@ fn strip_mp4toannexb(syntax: Syntax, spec: &str) -> Option<&str> {
 }
 
 impl AnnexB {
-    pub fn new(syntax: Syntax, job: &Job, stream: &Stream) -> Result<Self> {
+    pub fn new(
+        syntax: Syntax,
+        job: &Job,
+        stream: &Stream,
+        stsd: Option<crate::avformat::StsdSwitch>,
+    ) -> Result<Self> {
         let mut sei = None;
         let mut colour = None;
         let raw_spec = job.video_bsf.as_deref().or(job.generic_bsf.as_deref());
@@ -288,6 +296,10 @@ impl AnnexB {
         } else {
             None
         };
+        let last_stsd_index = stsd
+            .as_ref()
+            .filter(|s| s.is_multi())
+            .map_or(0, |s| s.index_for_sample(0));
         Ok(Self {
             syntax,
             selection,
@@ -297,10 +309,49 @@ impl AnnexB {
             colour,
             avc_bsf,
             hevc_bsf,
+            stsd: stsd.filter(crate::avformat::StsdSwitch::is_multi),
+            last_stsd_index,
+            sample_index: 0,
         })
+    }
+    fn maybe_reload_stsd(&mut self) -> AvResult<()> {
+        let Some(stsd) = &self.stsd else {
+            return Ok(());
+        };
+        let n = self.sample_index;
+        self.sample_index = n.saturating_add(1);
+        let idx = stsd.index_for_sample(n);
+        if idx == self.last_stsd_index {
+            return Ok(());
+        }
+        if let Some(extra) = stsd.extradata_for_index(idx) {
+            match self.syntax {
+                Syntax::Avc if extra.first() == Some(&1) => {
+                    if let Some(state) = self.avc_bsf.as_mut() {
+                        state
+                            .update_extradata(extra)
+                            .map_err(|_| Error::invalid("无效的新 avcC 参数集"))?;
+                    } else {
+                        let (state, _) = bsf::h264::H264Mp4ToAnnexB::from_extradata(extra)
+                            .map_err(|_| Error::invalid("无效的新 avcC 参数集"))?;
+                        self.avc_bsf = state.is_active().then_some(state);
+                    }
+                }
+                Syntax::Hevc if extra.len() >= 23 && bsf::hevc::is_hvcc(&extra[..3]) => {
+                    self.hevc_bsf = Some(
+                        bsf::hevc::Config::parse(extra)
+                            .map_err(|_| Error::invalid("无效的新 hvcC 参数集"))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.last_stsd_index = idx;
+        Ok(())
     }
     // 必须在限帧和文件大小检查之前完成过滤。丢掉的包不能占用输出帧数。
     pub fn process(&mut self, p: &mut Packet) -> AvResult<bool> {
+        self.maybe_reload_stsd()?;
         if self.avc_bsf.is_none() && self.hevc_bsf.is_none() && self.selection.is_none() {
             return Ok(true);
         }

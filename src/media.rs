@@ -116,7 +116,13 @@ fn extension(path: &Path) -> String {
 
 pub(crate) fn input(reg: &FormatRegistry, job: &Job) -> Result<(Box<dyn Demuxer>, bool)> {
     job.access.start(&job.input, job.input_fmt.as_deref())?;
-    input_probed(reg, job, &mut Vec::new(), &mut Timing::default())
+    input_probed(
+        reg,
+        job,
+        &mut Vec::new(),
+        &mut Timing::default(),
+        &mut Vec::new(),
+    )
 }
 
 fn input_probed(
@@ -124,6 +130,7 @@ fn input_probed(
     job: &Job,
     periods: &mut Vec<Option<rff_core::Rational>>,
     timing: &mut Timing,
+    stsd_tracks: &mut Vec<crate::avformat::StsdSwitch>,
 ) -> Result<(Box<dyn Demuxer>, bool)> {
     if job.input_fmt.as_deref() == Some("concat") {
         return concat::open(reg, job);
@@ -231,7 +238,7 @@ fn input_probed(
     }
     let mp4 = matches!(fmt, "mp4" | "mov");
     if mp4 {
-        crate::avformat::check_mp4_budget(&mut file, &job.access)?;
+        *stsd_tracks = crate::avformat::mp4_stsd_tracks(&mut file, &job.access)?;
         if !job.no_audio && job.audio.as_deref() != Some("copy") {
             let len = file.metadata()?.len();
             timing.init(fmt, &mut file, &head[..n], len)?;
@@ -281,12 +288,14 @@ struct Channel {
 }
 
 impl Channel {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         job: &Job,
         stream: &Stream,
         index: usize,
         fmt: &str,
         demux: &mut dyn Demuxer,
+        stsd: Option<crate::avformat::StsdSwitch>,
         timing: &Timing,
     ) -> Result<Self> {
         let mut audio_shift = 0;
@@ -529,7 +538,7 @@ impl Channel {
             superframes,
             annex: if name == "copy" && video {
                 coded::Syntax::from_format(fmt)
-                    .map(|syntax| coded::AnnexB::new(syntax, job, stream).map(Box::new))
+                    .map(|syntax| coded::AnnexB::new(syntax, job, stream, stsd).map(Box::new))
                     .transpose()?
             } else {
                 None
@@ -863,6 +872,7 @@ fn execute(mut job: Job) -> Result<()> {
     ) || matches!(ext.as_str(), "m4a" | "mka");
     let mut periods = vec![];
     let mut timing = Timing::default();
+    let mut stsd_tracks = vec![];
     let image = still::detect(&job);
     if image != Some("exr_pipe") && job.exr_layer.is_some() {
         return Err("-layer 仅适用于 EXR 输入".into());
@@ -881,10 +891,25 @@ fn execute(mut job: Job) -> Result<()> {
     } else if job.input_fmt.as_deref() == Some("lavfi") {
         sine::open(&mut job)?
     } else {
-        input_probed(&reg, &job, &mut periods, &mut timing)?
+        input_probed(&reg, &job, &mut periods, &mut timing, &mut stsd_tracks)?
     };
     let mut streams = demux.read_header()?;
     job.access.header(&streams)?;
+    // 对齐上游 mov_read_header：多 stsd 输入首样本引用非首条目时同步更新流 extradata。
+    if mp4 && !stsd_tracks.is_empty() {
+        for stream in &mut streams {
+            if let Some(stsd) = stsd_tracks.get(stream.index)
+                && stsd.is_multi()
+            {
+                let first_idx = stsd.index_for_sample(0);
+                if first_idx > 0
+                    && let Some(extra) = stsd.extradata_for_index(first_idx)
+                {
+                    stream.extradata = extra.to_vec();
+                }
+            }
+        }
+    }
     if mp4
         && !job.no_audio
         && job.audio.as_deref() != Some("copy")
@@ -994,12 +1019,14 @@ fn execute(mut job: Job) -> Result<()> {
             return Err("超出单任务输出轨道上限".into());
         }
         job.input_period = periods.get(src).copied().flatten();
+        let stsd = stsd_tracks.get(src).cloned();
         channels.push(Channel::new(
             &job,
             &streams[src],
             channels.len(),
             fmt,
             &mut *demux,
+            stsd,
             &timing,
         )?);
     }

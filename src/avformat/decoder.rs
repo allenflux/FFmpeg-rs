@@ -39,12 +39,14 @@ const H264: i32 = 27;
 const HEVC: i32 = 172;
 
 // 已校验的裸码流访问单元与公开 API 共用同一套 SPS/VUI 解析规则。
+// 返回值第二项仅在 SPS VUI 显式携带 bitstream_restriction 时返回 max_num_reorder_frames。
 pub(crate) fn avc_sequence_with_delay(
     data: &[u8],
     stream: &mut Stream,
-) -> (Option<(i32, i32)>, i32) {
+) -> (Option<(i32, i32)>, Option<i32>) {
     let mut p = Parameters::empty();
-    let delay = headers::avc_info(data, &mut p).unwrap_or(0);
+    p.video_delay = -1;
+    let _ = headers::avc_info(data, &mut p);
     let sar = p.sample_aspect_ratio;
     if sar.num > 0 && sar.den > 0 {
         stream.pixel_aspect = Some((sar.num as u32, sar.den as u32));
@@ -59,7 +61,15 @@ pub(crate) fn avc_sequence_with_delay(
     stream.color.matrix = p.color_space as u16;
     let rate = p.framerate;
     let timing = (rate.num > 0 && rate.den > 0).then_some((rate.num, rate.den));
-    (timing, delay.max(0))
+    let explicit_delay = (p.video_delay >= 0).then_some(p.video_delay);
+    (timing, explicit_delay)
+}
+
+pub(crate) fn avc_has_b_slice(data: &[u8]) -> bool {
+    avc::split_annexb(data).into_iter().any(|nal| {
+        matches!(nal.first().map(|b| b & 31), Some(1 | 2 | 5))
+            && headers::slice_type(nal) == Some(3)
+    })
 }
 
 // 只读流描述里的原始配置，不为探测首帧提前分配解码器的参考图像。
