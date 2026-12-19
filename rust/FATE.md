@@ -28,6 +28,7 @@
 - HDCD 通过 12/14，仍缺 WavPack 路径。MOV 新增帧重排、显示矩阵和 MIME 编码字符串对照。
 - 仅公开 API 路径通过 161 项、失败 48 项，CLI 与 API 同一目标共同执行时通过 16 项、失败 5 项。仍有选项展示、编解码、MOV 封装、音频混合、分片缩放等缺口。库导出名称覆盖不能证明行为一致。
 - 后续增量批次（AVOption 完整对齐）：定向复跑原 177 项已通过的 API/`cli_api` 目标与 `fate-opt` 共 178 项全部通过（`make_exit=0`，`libffmpeg_rs.dylib` SHA-256 `4b102ada37b9d5d7cd8ac5697062984a22fdd418c982190957088f860e268544`）；全量 6,891 项结果表待下一里程碑统一刷新。
+- 后续增量批次（MP4/MOV 精准定位与预卷）：对齐上游 `mov_seek_stream` DTS 偏移查找、`stbl/sdtp` 一次性标志与 `mov_find_next_sample` 1 秒偏移优先交错，新增通过 `fate-seek-test-iibbibb-mp4`、`fate-seek-test-iibbibb-neg-ctts-mp4`、`fate-preroll-aac-mov-seek-video` 3 项，定向复跑全部 181 项 API/`cli_api` 目标（157 内部 API、8 外部 API、16 `cli_api`）均通过（`make_exit=0`，`libffmpeg_rs.dylib` SHA-256 `0c21f8af732993c01970a521ccf4793f050279399b9ad9b461fac4435d2addef`）；全量 6,891 项结果表仍待统一刷新。
 - 本轮 macOS 构建 SHA-256 为 ffmpeg `97b1a00ac4572039481382d1b6cfc4956dad380782666a9003e9b365f7edeb19`、ffprobe `92ce5303a5f184c75dbc896176d97e2f148817e052bc3c8feb3ca88327425350`、libffmpeg_rs.dylib `d26ced98b9a66788015853c79cc9c31a570a3aff595a747cce0dcf710a7ea19b`。
 
 ## 从上游源码复测

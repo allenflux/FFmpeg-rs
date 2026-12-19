@@ -36,7 +36,7 @@
 - [裸视频测试](../tests/pixel_compare.py)启用 `--extended --strict-exit`，550 组有效输入共 639,302 字节完全一致，其中 448 组为奇数输出高度。8 组无效输入同时核对退出状态。空输入、完整帧后跟残片及 32 MiB 边界也通过。测试覆盖特定有序抖动和 CPU 分派，未对齐全部像素格式和滤镜参数。
 - [Annex B 裸流](../tests/annexb_compare.py)通过 12 组原版录制、原版和 Rust 双回放。裸 H.264/HEVC 的输入侧定位和流复制仍不完整。HEVC MIME 标识测试中，额外的 2,757 个对照有 29 个边界差异，包括非空指针配零长度和截断的 hvcC 数组头。
 - [音频滤镜](../scripts/verify_audio_effects.py)通过 36 组双回放，包含淡入淡出曲线、延时和尾部采样。[公开矩阵](../src/convert/resample/matrix.rs)包含 22.2 等声道布局。音频帧的端到端重采样仍限 8 声道。
-- 在原版公开客户端中，修复 PAL8 和单色帧缓冲区布局、加密初始化数据首次追加、极小浮点数的 errno 及选项浅拷贝后的释放问题。另对 253 种软件格式做了 1,518 组帧分配、写时复制和裁剪对照。随后补齐 `AVOption` 的像素/采样格式、时长解析与格式化、命名视频尺寸、64 位整数端点舍入、`av_opt_show2`、选项串日志及通用对象的声道布局/采样格式读写，上游 `fate-opt` 与其余 177 项既有 API/`cli_api` FATE 目标（共 178 项）全部通过，详见[非硬件 FATE](FATE.md)。
+- 在原版公开客户端中，修复 PAL8 和单色帧缓冲区布局、加密初始化数据首次追加、极小浮点数的 errno 及选项浅拷贝后的释放问题。另对 253 种软件格式做了 1,518 组帧分配、写时复制和裁剪对照。随后补齐 `AVOption` 的像素/采样格式、时长解析与格式化、命名视频尺寸、64 位整数端点舍入、`av_opt_show2`、选项串日志及通用对象的声道布局/采样格式读写，上游 `fate-opt` 与其余 177 项既有 API/`cli_api` FATE 目标（共 178 项）全部通过；接着对齐 MP4/MOV 的 DTS 索引定位、`stbl/sdtp` 一次性包标志与 1 秒偏移优先交错，新增通过 `fate-seek-test-iibbibb-mp4`、`fate-seek-test-iibbibb-neg-ctts-mp4` 与 `fate-preroll-aac-mov-seek-video`，全部 181 项 API/`cli_api` FATE 目标、66 个 C ABI 客户端、8 个上游示例及 `seek_behavior`/`decode_behavior` 迁移回放均通过，详见[非硬件 FATE](FATE.md)。
 
 ### 专项差异复测
 

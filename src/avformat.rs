@@ -526,6 +526,8 @@ struct Track {
     extra: Vec<u8>,
     next_sample: u64,
     seek_skip: i32,
+    mov_seek_shift: i64,
+    sdtp: Vec<u8>,
     mkv_pts: Vec<i64>,
 }
 
@@ -783,6 +785,8 @@ fn track(mut s: Stream) -> Result<Track, i32> {
     Ok(Track {
         next_sample: 0,
         seek_skip: 0,
+        mov_seek_shift: 0,
+        sdtp: Vec::new(),
         mkv_pts: Vec::new(),
         stream: st,
         params: p,
@@ -1016,6 +1020,27 @@ impl Mp4Budget {
                         }
                     }
                 }
+                b"sdtp" if depth == 5 => {
+                    let entries = (pos - data).saturating_sub(4);
+                    if entries > self.max_alloc {
+                        return Err(io::ErrorKind::OutOfMemory.into());
+                    }
+                    self.charge(entries)?;
+                    let count_bytes =
+                        usize::try_from(entries).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    if count_bytes > 0 {
+                        r.seek(SeekFrom::Start(data + 4))?;
+                        let mut table = Vec::new();
+                        table
+                            .try_reserve_exact(count_bytes)
+                            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                        table.resize(count_bytes, 0);
+                        r.read_exact(&mut table)?;
+                        count.description.sdtp = table;
+                    } else {
+                        count.description.sdtp.clear();
+                    }
+                }
                 _ => {}
             }
         }
@@ -1133,7 +1158,7 @@ impl Context {
         let max_streams = self
             .max_streams
             .clamp(0, crate::access::DEFAULT_MAX_STREAMS) as usize;
-        let mov_tracks = if matches!(fmt.name, "mp4" | "mov") {
+        let mut mov_tracks = if matches!(fmt.name, "mp4" | "mov") {
             check_index(
                 &mut file,
                 len,
@@ -1232,7 +1257,7 @@ impl Context {
                 reader.configure(&mut t);
             }
             if let Some(index) = demux.sample_index() {
-                t.mov_info(index, mov_tracks.get(i));
+                t.mov_info(index, mov_tracks.get_mut(i));
             }
             if t.params.codec_id == 86018 {
                 let p = &mut t.params;
@@ -1267,12 +1292,9 @@ impl Context {
         let mut index_budget = (crate::limits::memory_bytes() / 64).min(16 << 20);
         for t in &mut tracks {
             if let Some(idx) = demux.sample_index() {
-                extension::load_index(
-                    &mut t.stream,
-                    idx,
-                    &mut index_budget,
-                    t.params.initial_padding > 0,
-                )
+                let has_edit_padding = t.params.initial_padding > 0
+                    && !idx.edit_list(t.stream.index as usize).is_empty();
+                extension::load_index(&mut t.stream, idx, &mut index_budget, has_edit_padding)
             }
             if !t.extra.is_empty() {
                 t.params.extradata = t.extra.as_mut_ptr();

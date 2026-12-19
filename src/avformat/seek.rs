@@ -126,35 +126,68 @@ fn choose(
     Ok(best.map(|(_, _, pos)| pos))
 }
 
-// MOV 索引按 DTS 存储。允许非关键帧时直接二分，不能按显示顺序在 B 帧中挑选。
-// 轨道有编辑表时，首个视频包的合成时间偏移用于把请求的显示时刻换到解码时间线。
-fn by_dts(index: &dyn SampleIndex, i: usize, ts: i64, backward: bool) -> Result<Option<u64>, i32> {
-    let count = index.sample_count(i);
+// 上游 mov_seek_stream：把请求的 PTS 减去 (min_corrected_pts + dts_shift) 换算到 DTS 索引，
+// 跳过被编辑表标记为丢弃的前导包，并按 av_index_search_timestamp 的方向查找同步/任意样本。
+fn mov_seek_sample(
+    index: &dyn SampleIndex,
+    stream: usize,
+    ts: i64,
+    shift: i64,
+    key_only: bool,
+    backward: bool,
+    discard_before: Option<i64>,
+) -> Result<Option<u64>, i32> {
+    let count = index.sample_count(stream);
     if count == 0 {
         return Ok(None);
     }
-    let first = index.sample_info(i, 0).ok_or(INVALID)?;
-    let shift = if index.edit_list(i).is_empty() {
-        0
-    } else {
-        first.pts.saturating_sub(first.dts)
-    };
+    let first_dts = index.sample_info(stream, 0).ok_or(INVALID)?.dts;
     let target = ts.saturating_sub(shift);
-    let (mut lo, mut hi) = (0, count);
+    let (mut lo, mut hi) = (0u64, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let dts = index.sample_info(i, mid).ok_or(INVALID)?.dts;
+        let dts = index.sample_info(stream, mid).ok_or(INVALID)?.dts;
         if dts < target || (backward && dts == target) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    Ok(if backward {
-        Some(lo.saturating_sub(1))
+    let usable = |info: rff_format::SampleInfo| {
+        let discarded =
+            discard_before.is_some_and(|start| info.pts.saturating_add(info.duration) <= start);
+        !discarded && (!key_only || info.sync)
+    };
+    let found = if backward {
+        let mut pos = lo;
+        let mut hit = None;
+        while pos > 0 {
+            pos -= 1;
+            let info = index.sample_info(stream, pos).ok_or(INVALID)?;
+            if usable(info) {
+                hit = Some(pos);
+                break;
+            }
+        }
+        hit
     } else {
-        (lo < count).then_some(lo)
-    })
+        let mut pos = lo;
+        let mut hit = None;
+        while pos < count {
+            let info = index.sample_info(stream, pos).ok_or(INVALID)?;
+            if usable(info) {
+                hit = Some(pos);
+                break;
+            }
+            pos += 1;
+        }
+        hit
+    };
+    // 与上游 mov_seek_stream 一致：落点早于首条索引项时退回第 0 条样本。
+    if found.is_none() && target < first_dts {
+        return Ok(Some(0));
+    }
+    Ok(found)
 }
 
 impl Input {
@@ -294,7 +327,14 @@ impl Input {
             return Ok(());
         }
         let index = self.demux.sample_index().ok_or(ENOSYS)?;
+        let is_mov = self.name.as_bytes() == b"mov,mp4,m4a,3gp,3g2,mj2";
         let key_only = |t: &Track| flags & ANY == 0 && t.params.codec_type == 0;
+        let discard_before = |t: &Track| {
+            (!index.edit_list(t.stream.index as usize).is_empty()
+                && t.params.initial_padding > 0
+                && t.stream.start_time != NOPTS)
+                .then_some(t.stream.start_time)
+        };
         let backward = if ranged {
             w.ts.abs_diff(w.min) > w.ts.abs_diff(w.max)
         } else {
@@ -302,25 +342,60 @@ impl Input {
         };
         // MOV 只有 read_seek 接口；avformat_seek_file 先由区间确定方向，再走旧的单点接口。
         let fallback = ranged && w.ts != w.min && w.ts != w.max;
+        let (orig_min, orig_max) = (w.min, w.max);
         w = Window::closest(w.ts);
         if backward {
             w.max = w.ts;
         } else {
             w.min = w.ts;
         }
-        let chosen = if !key_only(reference) {
-            by_dts(index, selected, w.ts, backward)?
-        } else {
-            choose(index, selected, w, key_only(reference))?
-        };
-        let start = match chosen {
-            Some(pos) => pos,
-            // 与 MOV 解复用器一致，旧接口向后定位到起点以前时退回第一个可解样本。
-            None if backward || fallback => {
-                choose(index, selected, Window::closest(w.ts), key_only(reference))?
-                    .ok_or(INVALID)?
+        let mut dir = backward;
+        let start = if is_mov {
+            let mut chosen = mov_seek_sample(
+                index,
+                selected,
+                w.ts,
+                reference.mov_seek_shift,
+                key_only(reference),
+                dir,
+                discard_before(reference),
+            )?;
+            if chosen.is_none() && fallback {
+                let bound = if dir { orig_max } else { orig_min };
+                if mov_seek_sample(
+                    index,
+                    selected,
+                    bound,
+                    reference.mov_seek_shift,
+                    key_only(reference),
+                    dir,
+                    discard_before(reference),
+                )?
+                .is_some()
+                {
+                    dir = !dir;
+                    chosen = mov_seek_sample(
+                        index,
+                        selected,
+                        w.ts,
+                        reference.mov_seek_shift,
+                        key_only(reference),
+                        dir,
+                        discard_before(reference),
+                    )?;
+                }
             }
-            None => return Err(-1),
+            chosen.ok_or(-1)?
+        } else {
+            let chosen = choose(index, selected, w, key_only(reference))?;
+            match chosen {
+                Some(pos) => pos,
+                None if backward || fallback => {
+                    choose(index, selected, Window::closest(w.ts), key_only(reference))?
+                        .ok_or(INVALID)?
+                }
+                None => return Err(-1),
+            }
         };
         let anchor = index.sample_info(selected, start).ok_or(INVALID)?.dts;
         let mut tracks = Vec::new();
@@ -337,16 +412,25 @@ impl Input {
             } else {
                 // 其他流从主流落点的 DTS 起按同一方向查找，保留首包预卷和 B 帧对应的音频。
                 let ts = ticks(anchor, base, tb, 0)?;
-                if !key_only(t) {
-                    by_dts(index, i, ts, backward)?.unwrap_or(index.sample_count(i))
+                if is_mov {
+                    mov_seek_sample(
+                        index,
+                        i,
+                        ts,
+                        t.mov_seek_shift,
+                        key_only(t),
+                        dir,
+                        discard_before(t),
+                    )?
+                    .unwrap_or(index.sample_count(i))
                 } else {
                     let mut window = Window::closest(ts);
-                    if backward {
+                    if dir {
                         window.max = ts;
                     } else {
                         window.min = ts;
                     }
-                    choose(index, i, window, true)?.unwrap_or(if backward {
+                    choose(index, i, window, key_only(t))?.unwrap_or(if dir {
                         0
                     } else {
                         index.sample_count(i)
@@ -356,8 +440,13 @@ impl Input {
             tracks.push((i, first, tb.num, tb.den));
         }
         // 构建成功才替换，定位失败时原有读取位置仍然有效。
-        self.cursor =
-            Some(crate::index::Cursor::new(index, tracks.iter().copied()).map_err(media_error)?);
+        let cursor = if is_mov {
+            crate::index::Cursor::new_mov(index, tracks.iter().copied())
+        } else {
+            crate::index::Cursor::new(index, tracks.iter().copied())
+        }
+        .map_err(media_error)?;
+        self.cursor = Some(cursor);
         self.clear_packets();
         for (i, first, _, _) in tracks {
             let t = &mut self.tracks[i];
@@ -495,5 +584,65 @@ mod tests {
         assert_eq!(ticks(i64::MIN, from, to, 0), Ok(i64::MIN));
         assert_eq!(ticks(i64::MAX, from, to, 0), Ok(i64::MAX));
         assert_eq!(ticks(0, ZERO, to, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn mov_seek_uses_shifted_dts_keys_and_rejects_forward_past_end() {
+        // 类似 test_iibbibb：shift = 20，关键帧在 pos 0(dts=-20,pts=0) 与 pos 3(dts=10,pts=40)。
+        struct Shifted;
+        impl SampleIndex for Shifted {
+            fn sample_count(&self, _: usize) -> u64 {
+                5
+            }
+            fn sample_info(&self, _: usize, pos: u64) -> Option<SampleInfo> {
+                let rows = [
+                    (-20, 0, true),
+                    (-10, 30, true),
+                    (0, 20, false),
+                    (10, 40, true),
+                    (20, 35, false),
+                ];
+                let &(dts, pts, sync) = rows.get(pos as usize)?;
+                Some(SampleInfo {
+                    pts,
+                    dts,
+                    sync,
+                    offset: pos,
+                    duration: 10,
+                    size: 1,
+                })
+            }
+            fn read_sample(&mut self, _: usize, _: u64) -> rff_core::Result<rff_core::Packet> {
+                panic!("定位期间不应读取媒体负载")
+            }
+            fn sync_at_or_before(&self, _: usize, _: i64) -> Option<u64> {
+                None
+            }
+        }
+        // 后向请求 ts=35 -> target=15 -> 落在 dts=10 (pos=3)，而非因 pts=40>35 退回 pos=1。
+        assert_eq!(
+            mov_seek_sample(&Shifted, 0, 35, 20, true, true, None),
+            Ok(Some(3))
+        );
+        // 前向请求 ts=35 -> target=15 -> 超过末个关键帧 dts=10，必须返回 None（错误）。
+        assert_eq!(
+            mov_seek_sample(&Shifted, 0, 35, 20, true, false, None),
+            Ok(None)
+        );
+        // 允许非关键帧（ANY）时前向 ts=35 -> target=15 落在 dts=20 (pos=4)。
+        assert_eq!(
+            mov_seek_sample(&Shifted, 0, 35, 20, false, false, None),
+            Ok(Some(4))
+        );
+        // 早于首样本 DTS 时退回 pos=0。
+        assert_eq!(
+            mov_seek_sample(&Shifted, 0, -50, 20, true, true, None),
+            Ok(Some(0))
+        );
+        // 丢弃前导包（pts + dur <= start_time）应被跳过。
+        assert_eq!(
+            mov_seek_sample(&Shifted, 0, 0, 20, true, false, Some(10)),
+            Ok(Some(1))
+        );
     }
 }
