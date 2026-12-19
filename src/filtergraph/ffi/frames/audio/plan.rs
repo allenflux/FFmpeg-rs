@@ -435,6 +435,25 @@ impl Plan {
         Ok(output)
     }
 
+    pub(super) fn add_convert(&mut self, from: Params, to: Params) -> Fallible<()> {
+        self.stages.try_reserve(1).map_err(|_| ENOMEM)?;
+        let convert = FilterResampler::new(
+            (&from.ch_layout, from.format, from.sample_rate),
+            (&to.ch_layout, to.format, to.sample_rate),
+            None,
+            true,
+            true,
+            ResampleOptions::default(),
+        )?;
+        self.stages.push(Stage {
+            input: from,
+            output: to,
+            effect: Effect::Pass,
+            convert: Some(convert),
+        });
+        Ok(())
+    }
+
     pub(super) fn drained(&self) -> bool {
         self.drain >= self.stages.len()
     }

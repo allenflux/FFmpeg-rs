@@ -20,7 +20,7 @@ use std::{
 
 mod commands;
 mod frames;
-pub(crate) use frames::audio::AudioGraph;
+pub(crate) use frames::audio::{AudioGraph, AudioMixGraph, MixPull};
 const EMPTY_LAYOUT: ChannelLayout = ChannelLayout {
     order: 0,
     nb_channels: 0,
@@ -74,6 +74,59 @@ static AUDIO: [Pad; MAX_INPUTS] = [const {
         name: c"default".as_ptr(),
     }
 }; MAX_INPUTS];
+static AMIX_PADS: [Pad; MAX_INPUTS] = [
+    Pad {
+        name: c"input0".as_ptr(),
+    },
+    Pad {
+        name: c"input1".as_ptr(),
+    },
+    Pad {
+        name: c"input2".as_ptr(),
+    },
+    Pad {
+        name: c"input3".as_ptr(),
+    },
+    Pad {
+        name: c"input4".as_ptr(),
+    },
+    Pad {
+        name: c"input5".as_ptr(),
+    },
+    Pad {
+        name: c"input6".as_ptr(),
+    },
+    Pad {
+        name: c"input7".as_ptr(),
+    },
+    Pad {
+        name: c"input8".as_ptr(),
+    },
+    Pad {
+        name: c"input9".as_ptr(),
+    },
+    Pad {
+        name: c"input10".as_ptr(),
+    },
+    Pad {
+        name: c"input11".as_ptr(),
+    },
+    Pad {
+        name: c"input12".as_ptr(),
+    },
+    Pad {
+        name: c"input13".as_ptr(),
+    },
+    Pad {
+        name: c"input14".as_ptr(),
+    },
+    Pad {
+        name: c"input15".as_ptr(),
+    },
+];
+fn is_audio_pads(pads: *const Pad) -> bool {
+    pads == AUDIO.as_ptr() || pads == AMIX_PADS.as_ptr()
+}
 static OVERLAY: [Pad; 2] = [
     Pad {
         name: c"main".as_ptr(),
@@ -305,6 +358,10 @@ static FILTERS: &[Filter] = &[
             8
         )
     },
+    Filter {
+        outputs: AUDIO.as_ptr(),
+        ..filter!("amix", "Audio mixing.", 0, 1, 1)
+    },
     filter!("buffer", "Buffer video frames.", 0, 1, 0),
     filter!("buffersink", "Buffer video frames for retrieval.", 1, 0, 0),
     filter!("null", "Pass the source unchanged.", 1, 1, 8),
@@ -401,7 +458,7 @@ unsafe extern "C" fn avfilter_pad_get_type(pads: *const Pad, i: i32) -> i32 {
     if unsafe { avfilter_pad_get_name(pads, i) }.is_null() {
         -1
     } else {
-        i32::from(pads == AUDIO.as_ptr())
+        i32::from(is_audio_pads(pads))
     }
 }
 
@@ -480,6 +537,7 @@ struct RawGraph {
     commands: VecDeque<commands::Command>,
     audio: bool,
     audio_plan: frames::audio::Plan,
+    audio_mix: Option<Box<frames::audio::amix::MixGraph>>,
     audio_offset: i32,
     audio_peek: Option<frames::OwnedFrame>,
     source: *mut Context,
@@ -519,6 +577,7 @@ impl RawGraph {
         self.commands.clear();
         self.audio = false;
         self.audio_plan = Default::default();
+        self.audio_mix = None;
         self.audio_offset = 0;
         self.audio_peek = None;
         self.source = null_mut();
@@ -711,6 +770,11 @@ unsafe fn init(p: *mut Context, args: &str) -> Fallible<()> {
         | "dcshift" | "earwax" | "adelay" | "aecho" | "aemphasis" | "agate" | "tremolo"
         | "stereotools" | "hdcd" | "atrim" | "asetpts" | "asetnsamples" | "asettb"
         | "aresample" | "aformat" => frames::audio::validate(kind, args)?,
+        "amix" => {
+            let cfg = frames::audio::amix::Config::parse(args)?;
+            c.n_in = cfg.inputs as u32;
+            c.input_pads = AMIX_PADS.as_ptr();
+        }
         "buffer" => {
             c.params.parse(args)?;
             c.params.validate()?;
@@ -782,7 +846,7 @@ unsafe fn connect(src: *mut Context, from: u32, dst: *mut Context, to: u32) -> F
     unsafe {
         let a = src.as_mut().ok_or(EINVAL)?;
         let b = dst.as_mut().ok_or(EINVAL)?;
-        if (a.output_pads == AUDIO.as_ptr()) != (b.input_pads == AUDIO.as_ptr())
+        if is_audio_pads(a.output_pads) != is_audio_pads(b.input_pads)
             || a.graph != b.graph
             || from >= a.n_out
             || to >= b.n_in
@@ -804,7 +868,7 @@ unsafe fn connect(src: *mut Context, from: u32, dst: *mut Context, to: u32) -> F
         link.srcpad = a.output_pads.add(from as usize);
         link.dstpad = b.input_pads.add(to as usize);
         link.format = -1;
-        link.media = i32::from(a.output_pads == AUDIO.as_ptr());
+        link.media = i32::from(is_audio_pads(a.output_pads));
         link.colorspace = 2;
         let p = Box::into_raw(link);
         *left = p;

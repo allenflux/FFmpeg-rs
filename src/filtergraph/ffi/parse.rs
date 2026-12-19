@@ -4,7 +4,7 @@ pub(super) mod segment;
 use std::collections::BTreeMap;
 
 #[repr(C)]
-struct InOut {
+pub(in crate::filtergraph::ffi) struct InOut {
     name: *mut c_char,
     ctx: *mut Context,
     pad: i32,
@@ -105,6 +105,22 @@ unsafe fn parse(
     if graph.is_null() || (!inputs.is_null() && inputs == outputs) {
         return Err(EINVAL);
     }
+    // 含实例化名称、显式源/接收端节点、amix 或多端口链表时走分段解析，完整支持多路图。
+    // SAFETY: 仅判断调用方传入的指针槽是否包含多节点链表，不修改外部对象。
+    let multi_inout = unsafe {
+        (!inputs.is_null() && !(*inputs).is_null() && !(*(*inputs)).next.is_null())
+            || (!outputs.is_null() && !(*outputs).is_null() && !(*(*outputs)).next.is_null())
+    };
+    let use_segment = multi_inout
+        || s.contains('@')
+        || s.contains("abuffer")
+        || s.contains("abuffersink")
+        || s.contains("amix")
+        || (inputs.is_null() && outputs.is_null());
+    if use_segment {
+        // SAFETY: 图和端口槽已校验，分段解析失败时由外层统一回滚。
+        return unsafe { segment::parse_graph(graph, s, inputs, outputs, defaults) };
+    }
     let label = s
         .trim_start()
         .strip_prefix('[')
@@ -195,7 +211,7 @@ unsafe fn append(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn avfilter_graph_parse_ptr(
+pub(in crate::filtergraph::ffi) unsafe extern "C" fn avfilter_graph_parse_ptr(
     graph: *mut RawGraph,
     filters: *const c_char,
     inputs: *mut *mut InOut,
@@ -245,7 +261,7 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
     if !g.source.is_null() {
         return Err(EINVAL);
     }
-    let mut src = None;
+    let mut srcs = Vec::new();
     let mut dst = None;
     let mut pending = Vec::new();
     // SAFETY: 所有节点都由本图创建。连线经过 connect 检查，一条边只对应一个输入和输出。
@@ -261,24 +277,42 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
                 return Err(EINVAL);
             }
             match (*c.filter).kind {
-                "buffer" | "abuffer" if src.is_none() => src = Some(p),
+                "buffer" | "abuffer" => srcs.push(p),
                 "buffersink" | "abuffersink" if dst.is_none() => dst = Some(p),
-                "buffer" | "buffersink" | "abuffer" | "abuffersink" => return Err(EINVAL),
+                "buffersink" | "abuffersink" => return Err(EINVAL),
                 _ => pending.push(p),
             }
         }
-        let (source, sink) = (src.ok_or(EINVAL)?, dst.ok_or(EINVAL)?);
-        let mut params = (*source).params;
-        let audio = (*(*source).filter).kind == "abuffer";
-        if audio != ((*(*sink).filter).kind == "abuffersink") {
+        let sink = dst.ok_or(EINVAL)?;
+        if srcs.is_empty() {
+            return Err(EINVAL);
+        }
+        let audio = (*(*srcs[0]).filter).kind == "abuffer";
+        if srcs
+            .iter()
+            .any(|&s| ((*(*s).filter).kind == "abuffer") != audio)
+            || audio != ((*(*sink).filter).kind == "abuffersink")
+        {
             return Err(EINVAL);
         }
         if audio {
             // 初始化后还可能经 parameters_set 更改采样率、声道数或时基。
-            frames::audio::parse(&mut params, "")?;
-            (*source).params = params;
-            return frames::audio::linear(g, source, sink, true);
+            for &s in &srcs {
+                let mut params = (*s).params;
+                frames::audio::parse(&mut params, "")?;
+                (*s).params = params;
+            }
+            let has_amix = pending.iter().any(|&p| (*(*p).filter).kind == "amix");
+            if srcs.len() == 1 && !has_amix {
+                return frames::audio::linear(g, srcs[0], sink, true);
+            }
+            return frames::audio::amix::configure(g, &srcs, sink);
         }
+        if srcs.len() != 1 {
+            return Err(EINVAL);
+        }
+        let source = srcs[0];
+        let params = (*source).params;
         let format = params.validate()?;
         if params.format == 117 {
             return frames::audio::linear(g, source, sink, audio);
@@ -454,7 +488,10 @@ unsafe fn configure(g: &mut RawGraph) -> Fallible<()> {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn avfilter_graph_config(graph: *mut RawGraph, _log: *mut c_void) -> i32 {
+pub(in crate::filtergraph::ffi) unsafe extern "C" fn avfilter_graph_config(
+    graph: *mut RawGraph,
+    _log: *mut c_void,
+) -> i32 {
     // SAFETY: 图由调用者独占，节点和连线在整个配置过程中不会被外部释放。
     status(|| unsafe { configure(graph.as_mut().ok_or(EINVAL)?) })
 }

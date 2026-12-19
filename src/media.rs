@@ -1,5 +1,6 @@
 //! 转码、裁剪和流复制共享同一条读包、分发、排空、封装路径。
 pub(crate) mod adts;
+mod amix;
 mod annexb;
 mod checksum;
 mod coded;
@@ -816,6 +817,9 @@ fn execute(mut job: Job) -> Result<()> {
             && !matches!(fmt, "framehash" | "framemd5" | "streamhash" | "hash"))
     {
         return Err("校验参数与输出格式不匹配".into());
+    }
+    if job.audio_mix.is_some() {
+        return amix::run(job, fmt);
     }
     if matches!(
         fmt,

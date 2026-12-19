@@ -178,6 +178,10 @@ fn recognized(kind: &str, key: &str) -> bool {
             key,
             "sample_fmts" | "f" | "sample_rates" | "r" | "channel_layouts" | "cl"
         ),
+        "amix" => matches!(
+            key,
+            "inputs" | "duration" | "dropout_transition" | "weights" | "normalize"
+        ),
         "volume" => key == "volume",
         "thumbnail" => key == "n",
         "setrange" => key == "range",

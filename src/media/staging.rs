@@ -71,6 +71,7 @@ impl Staging {
             let dest = job.output.canonicalize()?;
             if std::iter::once(&job.input)
                 .chain(job.extra_input.iter())
+                .chain(job.more_inputs.iter().map(|m| &m.path))
                 .any(|input| input.canonicalize().is_ok_and(|p| p == dest))
             {
                 return Err("输入和输出不能是同一个文件".into());

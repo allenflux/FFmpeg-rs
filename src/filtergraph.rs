@@ -8,8 +8,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 mod ffi;
 pub(crate) use ffi::{
-    AudioGraph, generic_get_chlayout, generic_get_sample_fmt, generic_set_chlayout,
-    generic_set_format, names,
+    AudioGraph, AudioMixGraph, MixPull, generic_get_chlayout, generic_get_sample_fmt,
+    generic_set_chlayout, generic_set_format, names,
 };
 mod dual;
 pub(crate) use dual::SyncOptions;

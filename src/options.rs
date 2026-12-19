@@ -15,11 +15,22 @@ pub(crate) struct RawInput {
     pub channels: Option<u16>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ExtraInput {
+    pub path: PathBuf,
+    pub access: crate::access::Input,
+    pub start: f64,
+    pub max_size: Option<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct Job {
     pub input: PathBuf,
     pub access: crate::access::Input,
     pub second_access: crate::access::Input,
+    pub input_max_size: Option<usize>,
+    pub more_inputs: Vec<ExtraInput>,
+    pub audio_mix: Option<String>,
     pub input_period: Option<rff_core::Rational>,
     pub file_size: Option<u64>,
     pub xerror: bool,
@@ -137,20 +148,31 @@ impl Job {
         let mut never_overwrite = false;
         let mut pending = crate::access::Input::default();
         let mut has_pending = false;
+        let mut pending_ss: Option<f64> = None;
+        let mut pending_max_size: Option<usize> = None;
         let mut xerror = false;
         let mut max_alloc = None;
         while let Some(arg) = it.next() {
             let prev_output = last_output;
             last_output = false;
             let Some(key) = arg.to_str().filter(|v| v.starts_with('-') && *v != "-") else {
-                if has_pending {
+                if has_pending || pending_max_size.is_some() {
                     return Err("输入限制必须放在相应的 -i 前".into());
+                }
+                if let Some(t) = pending_ss.take() {
+                    job.input_seek = false;
+                    job.output_seek = true;
+                    job.aopts.set("input_seek", "0");
+                    job.start = t;
                 }
                 job.output = arg.into();
                 let next = Self {
                     input: job.input.clone(),
                     access: job.access.clone(),
                     second_access: job.second_access.clone(),
+                    input_max_size: job.input_max_size,
+                    more_inputs: job.more_inputs.clone(),
+                    audio_mix: job.audio_mix.clone(),
                     extra_input: job.extra_input.clone(),
                     input_fmt: job.input_fmt.clone(),
                     video_trim: job.video_trim,
@@ -184,13 +206,47 @@ impl Job {
                     job.bitexact = false;
                     job.input = next()?.into();
                     job.access = std::mem::take(&mut pending);
+                    job.input_max_size = pending_max_size.take();
+                    if let Some(t) = pending_ss.take() {
+                        job.input_seek = true;
+                        job.output_seek = false;
+                        job.aopts.set("input_seek", "1");
+                        job.start = t;
+                    }
                     has_pending = false;
                 }
                 "-i" if job.extra_input.is_none() => {
                     job.bitexact = false;
-                    job.extra_input = Some(next()?.into());
-                    job.second_access = std::mem::take(&mut pending);
+                    let path: PathBuf = next()?.into();
+                    let access = std::mem::take(&mut pending);
+                    job.extra_input = Some(path.clone());
+                    job.second_access = access.clone();
+                    job.more_inputs.push(ExtraInput {
+                        path,
+                        access,
+                        start: pending_ss.take().unwrap_or(0.0),
+                        max_size: pending_max_size.take(),
+                    });
                     has_pending = false;
+                }
+                "-i" if job.audio_mix.is_some() && 1 + job.more_inputs.len() < 16 => {
+                    job.bitexact = false;
+                    let path: PathBuf = next()?.into();
+                    let access = std::mem::take(&mut pending);
+                    job.more_inputs.push(ExtraInput {
+                        path,
+                        access,
+                        start: pending_ss.take().unwrap_or(0.0),
+                        max_size: pending_max_size.take(),
+                    });
+                    has_pending = false;
+                }
+                "-max_size" => {
+                    let n = value()?.parse::<usize>()?;
+                    if !(1..=(1 << 22)).contains(&n) {
+                        return Err("无效的 -max_size 参数".into());
+                    }
+                    pending_max_size = Some(n);
                 }
                 "-xerror" | "-noxerror" => xerror = key == "-xerror",
                 "-fs" => {
@@ -316,11 +372,7 @@ impl Job {
                     job.noaccurate_seek = key == "-noaccurate_seek";
                 }
                 "-ss" => {
-                    job.input_seek = job.input.as_os_str().is_empty();
-                    job.output_seek = !job.input_seek;
-                    job.aopts
-                        .set("input_seek", if job.input_seek { "1" } else { "0" });
-                    job.start = seconds(value()?)?;
+                    pending_ss = Some(seconds(value()?)?);
                 }
                 "-t" => duration = Some(seconds(value()?)?),
                 "-to" => job.end = Some(seconds(value()?)?),
@@ -388,6 +440,13 @@ impl Job {
                     if job.input.as_os_str().is_empty() && crate::media::pixels::signal(&spec) {
                         job.input = spec.into();
                         job.input_fmt = Some("lavfi".into());
+                        continue;
+                    }
+                    if let Some(amix) = parse_amix_complex(&spec)? {
+                        if job.audio_mix.is_some() {
+                            return Err("不能重复指定滤镜图或与 -vf 同用".into());
+                        }
+                        job.audio_mix = Some(amix);
                         continue;
                     }
                     let spec = if job.extra_input.is_some()
@@ -561,6 +620,9 @@ impl Job {
             job.xerror = xerror;
             job.access.alloc = max_alloc;
             job.second_access.alloc = max_alloc;
+            for extra in &mut job.more_inputs {
+                extra.access.alloc = max_alloc;
+            }
         }
         Ok(jobs)
     }
@@ -721,6 +783,22 @@ impl Job {
     }
 }
 
+fn parse_amix_complex(spec: &str) -> Result<Option<String>> {
+    let mut rest = spec.trim();
+    while let Some(after) = rest.strip_prefix('[') {
+        let Some((_, tail)) = after.split_once(']') else {
+            return Ok(None);
+        };
+        rest = tail.trim_start();
+    }
+    let core = rest.split_once('[').map_or(rest, |(head, _)| head).trim();
+    if core == "amix" || core.starts_with("amix=") {
+        let _ = crate::filtergraph::AudioMixGraph::parse_inputs(core)?;
+        return Ok(Some(core.to_owned()));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +840,49 @@ mod tests {
 
         // -y 与 -n 即使一个位于输出路径之后也不能同时出现。
         assert!(Job::parse(&os(&["-y", "-i", "in.mp4", "out.mp4", "-n"])).is_err());
+    }
+
+    #[test]
+    fn amix_multi_input_per_input_seek_and_max_size() {
+        let os = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let jobs = Job::parse(&os(&[
+            "-auto_conversion_filters",
+            "-filter_complex",
+            "amix=inputs=3:dropout_transition=0.5",
+            "-max_size",
+            "4096",
+            "-i",
+            "a.wav",
+            "-ss",
+            "2",
+            "-max_size",
+            "4096",
+            "-i",
+            "b.wav",
+            "-ss",
+            "4",
+            "-max_size",
+            "4096",
+            "-i",
+            "c.wav",
+            "-f",
+            "f32le",
+            "-",
+        ]))
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(
+            job.audio_mix.as_deref(),
+            Some("amix=inputs=3:dropout_transition=0.5")
+        );
+        assert_eq!(job.input_max_size, Some(4096));
+        assert_eq!(job.start, 0.0);
+        assert!(!job.output_seek);
+        assert_eq!(job.more_inputs.len(), 2);
+        assert_eq!(job.more_inputs[0].start, 2.0);
+        assert_eq!(job.more_inputs[0].max_size, Some(4096));
+        assert_eq!(job.more_inputs[1].start, 4.0);
+        assert_eq!(job.more_inputs[1].max_size, Some(4096));
     }
 }

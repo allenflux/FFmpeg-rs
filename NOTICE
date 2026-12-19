@@ -38,9 +38,9 @@ Copyright (c) 2021 Paul B Mahol，Copyright (c) 2006-2007 Konstantin Shishkov。
 HEVC 码流转换参考 libavcodec/bsf/hevc_mp4toannexb.c，Copyright (c) 2015 Anton Khirnov。
 H.264 码流转换与 ADTS 转 ASC 参考 libavcodec/bsf/h264_mp4toannexb.c（Copyright (c) 2007 Benoit Fouet）及 libavcodec/bsf/aac_adtstoasc.c（Copyright (c) 2009 Alex Converse）。
 
-音频滤镜参考 libavfilter/af_aemphasis.c、af_agate.c、af_stereotools.c、hermite.h 和 af_tremolo.c，
+音频滤镜参考 libavfilter/af_aemphasis.c、af_agate.c、af_stereotools.c、hermite.h、af_tremolo.c 与 af_amix.c，
 Copyright (C) 2001-2010 Krzysztof Foltman, Markus Schmidt, Thor Harald Johansen,
-Damien Zammit and others，Copyright (c) 2015 Kyle Swanson。
+Damien Zammit and others，Copyright (c) 2012 Justin Ruggles，Copyright (c) 2015 Kyle Swanson。
 G.711 量化表参考 libavcodec/pcm_tablegen.h，Copyright (c) 2010 Reimar Döffinger。
 
 HDCD 音频处理及定点表基于 libavfilter/af_hdcd.c，采用以下三条款 BSD 许可。

@@ -1,12 +1,14 @@
 //! 音频源支持交错和平面采样。采样读取可跨多帧，预览不消耗任何数据。
 //! 使用图的帧队列和统一预算，避免消费者停滞时无界积压。
 use super::*;
+pub(in crate::filtergraph::ffi) mod amix;
 mod chunks;
 mod delay;
 mod dsp;
 mod effects;
 mod graph;
 mod hdcd;
+pub(crate) use amix::{AudioMixGraph, MixPull};
 pub(crate) use graph::AudioGraph;
 mod pan;
 mod plan;
@@ -369,22 +371,34 @@ pub(super) unsafe fn read(
             .sum::<i64>()
             - i64::from(g.audio_offset);
         // 尾部仍可能经过多级滤波。只在读取需要更多样本时排空，保留图级队列上限。
-        while request && available < i64::from(n.max(1)) && !g.audio_plan.drained() {
-            if g.queue.len() >= 64 || g.queued() >= g.queue_limit() {
-                break;
+        if g.audio_mix.is_some() {
+            if request {
+                amix::pull_into_queue(g, i64::from(n.max(1)), &mut ready, &mut available)?;
             }
-            g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
-            let pending = g.audio_plan.pull(g.eof)?;
-            g.eof |= g.audio_plan.ended;
-            let Some(result) = pending else {
-                break;
-            };
-            available += i64::from((*result.ptr).nb_samples);
-            g.queue.push_back(result);
-            ready += 1;
-            g.ready = ready;
+        } else {
+            while request && available < i64::from(n.max(1)) && !g.audio_plan.drained() {
+                if g.queue.len() >= 64 || g.queued() >= g.queue_limit() {
+                    break;
+                }
+                g.queue.try_reserve(1).map_err(|_| ENOMEM)?;
+                let pending = g.audio_plan.pull(g.eof)?;
+                g.eof |= g.audio_plan.ended;
+                let Some(result) = pending else {
+                    break;
+                };
+                available += i64::from((*result.ptr).nb_samples);
+                g.queue.push_back(result);
+                ready += 1;
+                g.ready = ready;
+            }
         }
-        let drained = g.eof && g.audio_plan.drained() && ready == g.queue.len();
+        let drained = g.eof
+            && (if let Some(mix) = &g.audio_mix {
+                mix.drained()
+            } else {
+                g.audio_plan.drained()
+            })
+            && ready == g.queue.len();
         if available == 0 && drained {
             return Err(EOF);
         }

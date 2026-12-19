@@ -32,6 +32,15 @@ unsafe fn process(
                 c.spec = Some(format!("volume={arg}"));
                 return Ok(());
             }
+            ("amix", "weights" | "normalize") => {
+                let mix = g.audio_mix.as_mut().ok_or(EINVAL)?;
+                if mix.amix_ctx != ctx {
+                    return Err(EINVAL);
+                }
+                mix.amix.update_command(key, arg)?;
+                c.options.insert(key.to_owned(), arg.to_owned());
+                return Ok(());
+            }
             ("overlay" | "crop", "x" | "y") => {}
             _ => return Err(UNSUPPORTED),
         }
@@ -161,7 +170,7 @@ unsafe fn command(
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn avfilter_graph_send_command(
+pub(in crate::filtergraph::ffi) unsafe extern "C" fn avfilter_graph_send_command(
     graph: *mut RawGraph,
     target: *const c_char,
     cmd: *const c_char,

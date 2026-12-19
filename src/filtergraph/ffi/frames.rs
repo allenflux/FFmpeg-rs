@@ -46,7 +46,19 @@ unsafe fn graph<'a>(ctx: *mut Context, is_source: bool) -> Fallible<&'a mut RawG
     // SAFETY: 单个图内调用串行，调用者不会同时持有图和节点的其他可变引用。
     unsafe {
         let g = ctx.as_ref().ok_or(EINVAL)?.graph.as_mut().ok_or(EINVAL)?;
-        if g.source.is_null() || ctx != if is_source { g.source } else { g.sink } {
+        if g.source.is_null() {
+            return Err(EINVAL);
+        }
+        let valid = if is_source {
+            if let Some(mix) = &g.audio_mix {
+                mix.source_index(ctx).is_some()
+            } else {
+                ctx == g.source
+            }
+        } else {
+            ctx == g.sink
+        };
+        if !valid {
             return Err(EINVAL);
         }
         Ok(g)
@@ -57,6 +69,9 @@ unsafe fn submit(ctx: *mut Context, frame: *mut AvFrame, flags: i32) -> Fallible
     // SAFETY: 图和输入帧均在调用期间有效。先复制像素和属性，成功入队后才按标志转移所有权。
     unsafe {
         let g = graph(ctx, true)?;
+        if g.audio_mix.is_some() {
+            return audio::amix::submit(g, ctx, frame, flags);
+        }
         if flags & !13 != 0 {
             return Err(EINVAL);
         }
@@ -239,7 +254,10 @@ unsafe extern "C" fn av_buffersrc_add_frame_flags(
     status(|| unsafe { submit(ctx, frame, flags) })
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_buffersrc_add_frame(ctx: *mut Context, frame: *mut AvFrame) -> i32 {
+pub(in crate::filtergraph::ffi) unsafe extern "C" fn av_buffersrc_add_frame(
+    ctx: *mut Context,
+    frame: *mut AvFrame,
+) -> i32 {
     // SAFETY: 本入口允许在提交成功后释放原帧引用。
     unsafe { av_buffersrc_add_frame_flags(ctx, frame, 0) }
 }
@@ -253,6 +271,9 @@ unsafe extern "C" fn av_buffersrc_close(ctx: *mut Context, _pts: i64, flags: u32
     // SAFETY: 直接关闭源端不重置失败计数。推送模式下已生成帧都可被非阻塞读取。
     status(|| unsafe {
         let g = graph(ctx, true)?;
+        if g.audio_mix.is_some() {
+            return audio::amix::close(g, ctx, flags);
+        }
         g.eof = true;
         if flags & 4 != 0 {
             g.ready = g.queue.len();
@@ -263,13 +284,30 @@ unsafe extern "C" fn av_buffersrc_close(ctx: *mut Context, _pts: i64, flags: u32
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_buffersrc_get_nb_failed_requests(ctx: *mut Context) -> u32 {
     // SAFETY: 调用者保证源端在查询期间仍由图持有。
-    unsafe { graph(ctx, true).map_or(0, |g| g.failed) }
+    unsafe {
+        graph(ctx, true).map_or(0, |g| {
+            if let Some(mix) = &g.audio_mix {
+                mix.source_index(ctx).map_or(0, |i| mix.source_failed[i])
+            } else {
+                g.failed
+            }
+        })
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_buffersrc_get_status(ctx: *mut Context) -> i32 {
     // SAFETY: 查询期间不允许另一个线程销毁或修改图。
     // 9.1 的源端使用 AVERROR(EOF)，与接收端 AVERROR_EOF 的整数值不同。
-    unsafe { graph(ctx, true).map_or(EINVAL, |g| i32::from(g.eof)) }
+    unsafe {
+        graph(ctx, true).map_or(EINVAL, |g| {
+            if let Some(mix) = &g.audio_mix {
+                mix.source_index(ctx)
+                    .map_or(EINVAL, |i| i32::from(mix.source_eof[i]))
+            } else {
+                i32::from(g.eof)
+            }
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -326,7 +364,10 @@ unsafe extern "C" fn av_buffersink_get_frame_flags(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_buffersink_get_frame(ctx: *mut Context, frame: *mut AvFrame) -> i32 {
+pub(in crate::filtergraph::ffi) unsafe extern "C" fn av_buffersink_get_frame(
+    ctx: *mut Context,
+    frame: *mut AvFrame,
+) -> i32 {
     // SAFETY: 使用默认的所有权转移模式，输出帧由调用者独占。
     unsafe { av_buffersink_get_frame_flags(ctx, frame, 0) }
 }

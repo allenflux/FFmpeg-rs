@@ -199,6 +199,13 @@ pub(in crate::filtergraph::ffi) fn keys(kind: &str) -> &'static [&'static str] {
         "asetnsamples" => &["nb_out_samples", "pad"],
         "aresample" => &["sample_rate"],
         "aformat" => &["sample_fmts", "sample_rates", "channel_layouts"],
+        "amix" => &[
+            "inputs",
+            "duration",
+            "dropout_transition",
+            "weights",
+            "normalize",
+        ],
         "setrange" => &["range"],
         "fade" => &["type", "start_frame", "nb_frames"],
         "volume" => &["volume"],
@@ -397,27 +404,11 @@ impl Segment {
             Ok(())
         }
     }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn avfilter_graph_segment_parse(
-    graph: *mut RawGraph,
-    s: *const c_char,
-    flags: i32,
-    out: *mut *mut Segment,
-) -> i32 {
-    // SAFETY: 构造期间完全使用局部所有权，成功后仅向调用方发布一次分段指针。
-    status(|| unsafe {
-        if out.is_null() {
-            return Err(EINVAL);
-        }
-        *out = null_mut();
-        if graph.is_null() || flags != 0 {
-            return Err(EINVAL);
-        }
+    fn parse_str(graph: *mut RawGraph, s: &str) -> Fallible<Box<Self>> {
         let mut segment = Box::<Segment>::default();
         segment.graph = graph;
         let mut total = 0;
-        let mut s = text(s)?.trim();
+        let mut s = s.trim();
         if let Some(rest) = s.strip_prefix("sws_flags=") {
             let (value, rest) = rest.split_once(';').ok_or(EINVAL)?;
             segment.scale = duplicate(&format!("flags={value}"))?;
@@ -438,6 +429,133 @@ unsafe extern "C" fn avfilter_graph_segment_parse(
         }
         segment.count = segment.data.len();
         segment.chains = table(&mut segment.data, &mut segment.indices);
+        Ok(segment)
+    }
+}
+
+unsafe fn collect_inouts(
+    list: *mut *mut InOut,
+    graph: *mut RawGraph,
+) -> Fallible<Vec<(Option<String>, Port)>> {
+    let mut entries = Vec::new();
+    // SAFETY: 链表由调用方或分段链接生成，每个节点验证属于当前图后读取。
+    unsafe {
+        if list.is_null() {
+            return Ok(entries);
+        }
+        let mut cur = *list;
+        while !cur.is_null() {
+            let p = &*cur;
+            if p.ctx.is_null()
+                || !(*graph).contexts.contains(&p.ctx)
+                || (*p.ctx).graph != graph
+                || p.pad < 0
+            {
+                return Err(EINVAL);
+            }
+            let name = if p.name.is_null() {
+                None
+            } else {
+                Some(text(p.name)?.to_owned())
+            };
+            entries.push((name, (p.ctx, p.pad as u32)));
+            cur = p.next;
+        }
+    }
+    Ok(entries)
+}
+
+unsafe fn build_open(
+    entries: Vec<(Option<String>, Port)>,
+    default_name: Option<&str>,
+) -> Fallible<Open> {
+    let mut list = Open(null_mut());
+    // SAFETY: 新建节点全部归 list 守卫所有，失败时自动释放整条链。
+    unsafe {
+        for (name, port) in entries.into_iter().rev() {
+            let label = name.as_deref().or(default_name);
+            let mut node = Open::new(label, port)?;
+            (*node.0).next = list.0;
+            list.0 = std::mem::replace(&mut node.0, null_mut());
+        }
+    }
+    Ok(list)
+}
+
+pub(super) unsafe fn parse_graph(
+    graph: *mut RawGraph,
+    s: &str,
+    inputs: *mut *mut InOut,
+    outputs: *mut *mut InOut,
+    defaults: bool,
+) -> Fallible<()> {
+    // SAFETY: 图在解析期间独占，失败时外层会回滚新增节点与连线。
+    unsafe {
+        let mut seg = Segment::parse_str(graph, s)?;
+        seg.create()?;
+        seg.apply_opts()?;
+        seg.initialize()?;
+        let mut raw_in = Open(null_mut());
+        let mut raw_out = Open(null_mut());
+        seg.link(&mut raw_in.0, &mut raw_out.0)?;
+
+        let mut open_in = collect_inouts(&mut raw_in.0, graph)?;
+        let mut open_out = collect_inouts(&mut raw_out.0, graph)?;
+        let caller_sources = collect_inouts(outputs, graph)?;
+        let caller_sinks = collect_inouts(inputs, graph)?;
+
+        for (src_name, (src_ctx, src_pad)) in caller_sources {
+            let pos = open_in
+                .iter()
+                .position(|(k, _)| {
+                    *k == src_name
+                        || (defaults
+                            && k.is_none()
+                            && matches!(src_name.as_deref(), None | Some("in")))
+                })
+                .ok_or(EINVAL)?;
+            let (_, (dst_ctx, dst_pad)) = open_in.remove(pos);
+            connect(src_ctx, src_pad, dst_ctx, dst_pad)?;
+        }
+        for (dst_name, (dst_ctx, dst_pad)) in caller_sinks {
+            let pos = open_out
+                .iter()
+                .position(|(k, _)| {
+                    *k == dst_name
+                        || (defaults
+                            && k.is_none()
+                            && matches!(dst_name.as_deref(), None | Some("out")))
+                })
+                .ok_or(EINVAL)?;
+            let (_, (src_ctx, src_pad)) = open_out.remove(pos);
+            connect(src_ctx, src_pad, dst_ctx, dst_pad)?;
+        }
+
+        let inlet = build_open(open_in, defaults.then_some("in"))?;
+        let outlet = build_open(open_out, defaults.then_some("out"))?;
+        inlet.publish(inputs);
+        outlet.publish(outputs);
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn avfilter_graph_segment_parse(
+    graph: *mut RawGraph,
+    s: *const c_char,
+    flags: i32,
+    out: *mut *mut Segment,
+) -> i32 {
+    // SAFETY: 构造期间完全使用局部所有权，成功后仅向调用方发布一次分段指针。
+    status(|| unsafe {
+        if out.is_null() {
+            return Err(EINVAL);
+        }
+        *out = null_mut();
+        if graph.is_null() || flags != 0 {
+            return Err(EINVAL);
+        }
+        let segment = Segment::parse_str(graph, text(s)?)?;
         *out = Box::into_raw(segment);
         Ok(())
     })
