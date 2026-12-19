@@ -3,6 +3,10 @@ use super::*;
 mod generic;
 use crate::dict::{Dict, av_dict_iterate, av_dict_set};
 pub(super) use generic::av_opt_set_dict2 as apply_dict;
+pub(crate) use generic::{
+    get_chlayout as generic_get_chlayout, get_sample_fmt as generic_get_sample_fmt,
+    set_chlayout as generic_set_chlayout, set_format as generic_set_format,
+};
 use std::{
     collections::HashSet,
     sync::{LazyLock, Mutex},
@@ -242,6 +246,12 @@ pub(super) fn merge(c: &Context, args: &str) -> Fallible<String> {
     Ok(s)
 }
 
+fn is_filter(obj: *const c_void) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&obj.addr())
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set(
     obj: *mut c_void,
@@ -264,8 +274,16 @@ unsafe extern "C" fn av_opt_set_int(
     value: i64,
     flags: i32,
 ) -> i32 {
-    // SAFETY: 键名以 NUL 结尾，set 在借用期间完成数值复制。
-    status(|| unsafe { set(obj, name, &value.to_string(), flags) })
+    // SAFETY: 滤镜与转换上下文沿用字符串表，通用 AVClass 直接按数值写入避免二次解析。
+    status(|| unsafe {
+        if is_filter(obj) {
+            return set(obj, name, &value.to_string(), flags);
+        }
+        match crate::convert::set_option(obj, name, &value.to_string()) {
+            Err(NOT_FOUND) => generic::set_number(obj, name, 1.0, 1, value, flags, 0),
+            result => result,
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_q(
@@ -274,8 +292,16 @@ unsafe extern "C" fn av_opt_set_q(
     q: Ratio,
     flags: i32,
 ) -> i32 {
-    // SAFETY: 有效键名和独占对象传入统一的选项写入函数。
-    status(|| unsafe { set(obj, name, &format!("{}/{}", q.num, q.den), flags) })
+    // SAFETY: 有效键名和独占对象传入对应的选项写入路径。
+    status(|| unsafe {
+        if is_filter(obj) {
+            return set(obj, name, &format!("{}/{}", q.num, q.den), flags);
+        }
+        match crate::convert::set_option(obj, name, &format!("{}/{}", q.num, q.den)) {
+            Err(NOT_FOUND) => generic::set_number(obj, name, f64::from(q.num), q.den, 1, flags, 0),
+            result => result,
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_image_size(
@@ -285,8 +311,16 @@ unsafe extern "C" fn av_opt_set_image_size(
     h: i32,
     flags: i32,
 ) -> i32 {
-    // SAFETY: set 对临时尺寸字符串只做复制，不保存该字符串的地址。
-    status(|| unsafe { set(obj, name, &format!("{w}x{h}"), flags) })
+    // SAFETY: 通用对象直接写入整型宽高，支持 0x0 且保留原版校验。
+    status(|| unsafe {
+        if is_filter(obj) {
+            return set(obj, name, &format!("{w}x{h}"), flags);
+        }
+        match crate::convert::set_option(obj, name, &format!("{w}x{h}")) {
+            Err(NOT_FOUND) => generic::set_image_size(obj, name, w, h, flags),
+            result => result,
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_pixel_fmt(
@@ -295,8 +329,16 @@ unsafe extern "C" fn av_opt_set_pixel_fmt(
     fmt: i32,
     flags: i32,
 ) -> i32 {
-    // SAFETY: 像素格式通过整型入口写入，沿用同一对象及有效键名。
-    unsafe { av_opt_set_int(obj, name, fmt as i64, flags) }
+    // SAFETY: 转换上下文沿用注册表，通用对象直接按 PIXEL_FMT 类型核对范围写入。
+    status(|| unsafe {
+        if is_filter(obj) {
+            return set(obj, name, &fmt.to_string(), flags);
+        }
+        match crate::convert::set_option(obj, name, &fmt.to_string()) {
+            Err(NOT_FOUND) => generic::set_format(obj, name, fmt, flags, 13),
+            result => result,
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_video_rate(
@@ -305,8 +347,18 @@ unsafe extern "C" fn av_opt_set_video_rate(
     rate: Ratio,
     flags: i32,
 ) -> i32 {
-    // SAFETY: 帧率和有理数的布局一致，不保留对象引用。
-    unsafe { av_opt_set_q(obj, name, rate, flags) }
+    // SAFETY: 通用对象要求精确匹配 VIDEO_RATE 类型，避免误写普通字段。
+    status(|| unsafe {
+        if is_filter(obj) {
+            return set(obj, name, &format!("{}/{}", rate.num, rate.den), flags);
+        }
+        match crate::convert::set_option(obj, name, &format!("{}/{}", rate.num, rate.den)) {
+            Err(NOT_FOUND) => {
+                generic::set_number(obj, name, f64::from(rate.num), rate.den, 1, flags, 15)
+            }
+            result => result,
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_set_double(
@@ -315,11 +367,22 @@ unsafe extern "C" fn av_opt_set_double(
     value: f64,
     flags: i32,
 ) -> i32 {
-    if !value.is_finite() {
-        return EINVAL;
-    }
-    // SAFETY: 数值会在临时字符串释放前写入独占的滤镜对象。
-    status(|| unsafe { set(obj, name, &value.to_string(), flags) })
+    // SAFETY: 通用对象直接校验双精度范围；滤镜与转换上下文仅接受有限值。
+    status(|| unsafe {
+        if is_filter(obj) {
+            if !value.is_finite() {
+                return Err(EINVAL);
+            }
+            return set(obj, name, &value.to_string(), flags);
+        }
+        if value.is_finite() {
+            match crate::convert::set_option(obj, name, &value.to_string()) {
+                Err(NOT_FOUND) => {}
+                result => return result,
+            }
+        }
+        generic::set_number(obj, name, value, 1, 1, flags, 0)
+    })
 }
 
 #[unsafe(no_mangle)]

@@ -28,6 +28,9 @@ const EMPTY_LAYOUT: ChannelLayout = ChannelLayout {
     opaque: null_mut(),
 };
 mod options;
+pub(crate) use options::{
+    generic_get_chlayout, generic_get_sample_fmt, generic_set_chlayout, generic_set_format,
+};
 mod parse;
 
 const EINVAL: i32 = -22;

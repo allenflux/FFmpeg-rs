@@ -3,14 +3,35 @@
 //! 写入前检查偏移、数值范围、只读标志。指针字段先构造新值再释放旧值。
 use super::*;
 use crate::avformat::ChannelLayout;
-use crate::convert::{layout::*, sample::av_get_sample_fmt_name};
+use crate::convert::{
+    image::{COUNT as PIX_FMT_COUNT, av_get_pix_fmt, av_get_pix_fmt_name},
+    layout::*,
+    sample::{COUNT as SAMPLE_FMT_COUNT, av_get_sample_fmt, av_get_sample_fmt_name},
+};
 use crate::dict::{av_dict_copy, av_dict_free, av_dict_get_string, av_dict_parse_string};
+use crate::utility::log::av_log;
 use std::ptr::null;
 mod arrays;
 mod strings;
 const ARRAY: i32 = 1 << 16;
 const RANGE: i32 = -34;
 const MAX_OPTIONS: usize = 4096;
+const FLAG_ENCODING: i32 = 1 << 0;
+const FLAG_DECODING: i32 = 1 << 1;
+const FLAG_AUDIO: i32 = 1 << 3;
+const FLAG_VIDEO: i32 = 1 << 4;
+const FLAG_SUBTITLE: i32 = 1 << 5;
+const FLAG_EXPORT: i32 = 1 << 6;
+const FLAG_READONLY: i32 = 1 << 7;
+const FLAG_BSF: i32 = 1 << 8;
+const FLAG_RUNTIME: i32 = 1 << 15;
+const FLAG_FILTERING: i32 = 1 << 16;
+const FLAG_DEPRECATED: i32 = 1 << 17;
+const FLAG_CHILD_CONSTS: i32 = 1 << 18;
+const LOG_ERROR: i32 = 16;
+const LOG_WARNING: i32 = 24;
+const LOG_INFO: i32 = 32;
+const LOG_DEBUG: i32 = 48;
 #[repr(C)]
 struct ClassDef {
     name: *const c_char,
@@ -293,30 +314,222 @@ unsafe fn locate<'a>(
     name: *const c_char,
     flags: i32,
     write: bool,
-) -> Fallible<(&'a Descriptor, *mut u8)> {
+) -> Fallible<(&'a Descriptor, *mut c_void, *mut u8)> {
     let mut target = null_mut();
     // SAFETY: 找到的描述符指向目标对象所属的只读类表，offset 按该类声明解释。
     unsafe {
         let d = av_opt_find2(obj, name, null(), 0, flags, &mut target)
             .as_ref()
             .ok_or(NOT_FOUND)?;
-        if write && d.flags & 128 != 0 {
+        if target.is_null() && flags & 2 == 0 {
+            return Err(NOT_FOUND);
+        }
+        if write && d.flags & FLAG_READONLY != 0 {
             return Err(EINVAL);
         }
-        Ok((d, d.address(target)?))
+        if target.is_null() {
+            return Ok((d, target, null_mut()));
+        }
+        Ok((d, target, d.address(target)?))
     }
 }
-fn ratio_value(s: &str) -> Fallible<Ratio> {
-    if let Some((a, b)) = s.split_once(['/', ':']) {
-        let num = a.parse().map_err(|_| EINVAL)?;
-        let den = b.parse().map_err(|_| EINVAL)?;
-        return Ok(Ratio { num, den });
+fn double_to_rational(d: f64) -> Ratio {
+    let mut q = crate::utility::av_d2q(d, 1 << 24);
+    if (q.num == 0 || q.den == 0) && d != 0.0 {
+        q = crate::utility::av_d2q(d, i32::MAX);
     }
-    let q = crate::eval::ratio(s, i32::MAX)?;
-    Ok(Ratio {
+    Ratio {
         num: q.num,
         den: q.den,
-    })
+    }
+}
+fn format_duration(mut d: i64) -> String {
+    let mut out = String::new();
+    if d < 0 && d != i64::MIN {
+        out.push('-');
+        d = -d;
+    }
+    if d == i64::MAX {
+        out.push_str("INT64_MAX");
+    } else if d == i64::MIN {
+        out.push_str("INT64_MIN");
+    } else {
+        let mut body = if d > 3600 * 1_000_000 {
+            format!(
+                "{}:{:02}:{:02}.{:06}",
+                d / 3_600_000_000,
+                (d / 60_000_000) % 60,
+                (d / 1_000_000) % 60,
+                d % 1_000_000
+            )
+        } else if d > 60 * 1_000_000 {
+            format!(
+                "{}:{:02}.{:06}",
+                d / 60_000_000,
+                (d / 1_000_000) % 60,
+                d % 1_000_000
+            )
+        } else {
+            format!("{}.{:06}", d / 1_000_000, d % 1_000_000)
+        };
+        while body.ends_with('0') {
+            body.pop();
+        }
+        if body.ends_with('.') {
+            body.pop();
+        }
+        out.push_str(&body);
+    }
+    out
+}
+const C_SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+fn parse_c_int(s: &str) -> Option<(i32, &str)> {
+    let s = s.trim_start_matches(C_SPACE);
+    let mut i = usize::from(s.starts_with(['+', '-']));
+    let start = i;
+    while s.as_bytes().get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let val = s[..i].parse::<i32>().ok()?;
+    Some((val, &s[i..]))
+}
+fn parse_c_int_ratio(s: &str) -> Option<(i32, i32)> {
+    let (num, rest) = parse_c_int(s)?;
+    let rest = rest.strip_prefix([':', '/'])?;
+    let (den, tail) = parse_c_int(rest)?;
+    tail.is_empty().then_some((num, den))
+}
+fn parse_c_strtol(s: &str) -> Option<i64> {
+    let s = s.trim_start_matches(C_SPACE);
+    let (neg, s) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if s.is_empty() {
+        return None;
+    }
+    let (radix, digits) = if let Some(r) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (16, r)
+    } else if s.starts_with('0') && s.len() > 1 {
+        (8, &s[1..])
+    } else {
+        (10, s)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mag = u64::from_str_radix(digits, radix).ok()?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+fn parse_bool(s: &str) -> Option<i32> {
+    if s == "auto" {
+        return Some(-1);
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true" | "y" | "yes" | "enable" | "enabled" | "on"
+    ) {
+        return Some(1);
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "false" | "n" | "no" | "disable" | "disabled" | "off"
+    ) {
+        return Some(0);
+    }
+    let (n, tail) = parse_c_int(s)?;
+    tail.is_empty().then_some(n)
+}
+unsafe fn set_decimal_integer(d: &Descriptor, kind: i32, s: &str, p: *mut u8) -> bool {
+    let s = s.trim_start_matches(C_SPACE);
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) || (neg && kind == 10) {
+        return false;
+    }
+    let mut u = 0u64;
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let digit = u64::from(bytes[i] - b'0');
+        if u > (u64::MAX - digit) / 10 {
+            return false;
+        }
+        u = u * 10 + digit;
+        i += 1;
+    }
+    let tail = rest[i..].trim_start_matches(C_SPACE);
+    if !tail.is_empty() || (kind == 3 && u > (i64::MAX as u64) + u64::from(neg)) {
+        return false;
+    }
+    const TWO64: f64 = 18446744073709551616.0;
+    let (min, max) = if neg {
+        (-d.max, -d.min)
+    } else {
+        (d.min, d.max)
+    };
+    if (min > 0.0 && (min >= TWO64 || u < min.ceil() as u64))
+        || max < 0.0
+        || (max < TWO64 && u > max as u64)
+    {
+        return false;
+    }
+    if !p.is_null() {
+        let stored = if neg { u.wrapping_neg() } else { u };
+        // SAFETY: 调用方保证 p 对 INT64/UINT64 指向 8 字节可写字段。
+        unsafe { p.cast::<u64>().write_unaligned(stored) };
+    }
+    true
+}
+unsafe fn log_parse_error(
+    logctx: *mut c_void,
+    name: *const c_char,
+    val: &str,
+    kind_desc: Option<&CStr>,
+) {
+    let Ok(val_c) = CString::new(val) else {
+        return;
+    };
+    // SAFETY: name 来自只读 AVOption 描述符，val_c 和 kind_desc 均为有效 C 字符串。
+    unsafe {
+        if let Some(desc) = kind_desc {
+            av_log(
+                logctx,
+                LOG_ERROR,
+                c"Unable to parse \"%s\" option value \"%s\" as %s\n".as_ptr(),
+                name,
+                val_c.as_ptr(),
+                desc.as_ptr(),
+            );
+        } else {
+            av_log(
+                logctx,
+                LOG_ERROR,
+                c"Unable to parse \"%s\" option value \"%s\"\n".as_ptr(),
+                name,
+                val_c.as_ptr(),
+            );
+        }
+    }
 }
 impl Descriptor {
     fn address(&self, obj: *mut c_void) -> Fallible<*mut u8> {
@@ -341,95 +554,374 @@ impl Descriptor {
             _ => Err(EINVAL),
         }
     }
-    unsafe fn initial(&self) -> Fallible<String> {
+    fn base_kind(&self) -> i32 {
+        self.kind & !ARRAY
+    }
+    unsafe fn default_numval(&self) -> f64 {
         // SAFETY: 联合体的活动字段由 AVOption.type 唯一确定。
         unsafe {
-            Ok(match self.kind {
-                k if k & ARRAY != 0 => {
-                    text(self.value.array.as_ref().map_or(null(), |a| a.initial))?.to_owned()
-                }
-                4 | 5 | 7 => self.value.real.to_string(),
-                6 | 8 | 9 | 12 | 15 | 17 | 19 => text(self.value.string)?.to_owned(),
-                10 => (self.value.number as u64).to_string(),
-                _ => self.value.number.to_string(),
-            })
+            if matches!(self.base_kind(), 1 | 2 | 3 | 10 | 11 | 20) {
+                self.value.number as f64
+            } else {
+                self.value.real
+            }
         }
     }
-    unsafe fn number(&self, obj: *mut c_void, s: &str) -> Fallible<f64> {
-        let s = s.trim();
-        let n = match s {
-            "min" => self.min,
-            "max" => self.max,
-            "true" | "yes" | "on" if self.kind == 18 => 1.0,
-            "false" | "no" | "off" if self.kind == 18 => 0.0,
-            "auto" if self.kind == 18 => -1.0,
-            "none" if self.kind == 1 => 0.0,
-            "none" if matches!(self.kind, 13 | 14) => -1.0,
-            "all" if self.kind == 1 => u32::MAX as f64,
-            // SAFETY: 默认值从当前选项的活动联合体字段读取。
-            "default" => unsafe { self.initial()? }.parse().map_err(|_| EINVAL)?,
-            _ if s.starts_with("0x") => {
-                u64::from_str_radix(&s[2..], 16).map_err(|_| EINVAL)? as f64
+    unsafe fn write_number(
+        &self,
+        obj: *mut c_void,
+        p: *mut u8,
+        num: f64,
+        den: i32,
+        intnum: i64,
+        ignore_range: bool,
+    ) -> Fallible<()> {
+        let kind = self.base_kind();
+        let logctx = if p.is_null() { null_mut() } else { obj };
+        let den_f = f64::from(den);
+        let prod = num * (intnum as f64);
+        if !ignore_range
+            && kind != 1
+            && (den == 0 || prod.is_nan() || self.max * den_f < prod || self.min * den_f > prod)
+        {
+            let shown = if den != 0 {
+                prod / den_f
+            } else if num != 0.0 && intnum != 0 {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            };
+            // SAFETY: 格式串与实参类型 (double, const char*, double, double) 一一对应。
+            unsafe {
+                av_log(
+                    obj,
+                    LOG_ERROR,
+                    c"Value %f for parameter '%s' out of range [%g - %g]\n".as_ptr(),
+                    shown,
+                    self.name,
+                    self.min,
+                    self.max,
+                );
             }
-            _ => {
-                if let Ok(v) = s.parse::<f64>() {
-                    v
-                } else if self.kind == 13 {
-                    pixel(s)? as f64
-                } else if self.kind == 14 {
-                    // SAFETY: 已知音频采样格式的名称是本库的静态字符串。
-                    (0..12)
-                        .find(|&i| unsafe { text(av_get_sample_fmt_name(i)) == Ok(s) })
-                        .ok_or(EINVAL)? as f64
-                } else if !self.unit.is_null() {
-                    let name = CString::new(s).map_err(|_| EINVAL)?;
-                    // SAFETY: 名称和 unit 在当前调用有效，常量描述符以 i64 保存默认值。
+            return Err(RANGE);
+        }
+        if !ignore_range && kind == 1 {
+            let v = prod / den_f;
+            let invalid = !v.is_finite()
+                || v < -1.5
+                || v > f64::from(u32::MAX) + 0.5
+                || (((v * 256.0).round_ties_even() as i64) & 255) != 0;
+            if invalid {
+                // SAFETY: 格式串与实参类型 (double, const char*) 一一对应。
+                unsafe {
+                    av_log(
+                        logctx,
+                        LOG_ERROR,
+                        c"Value %f for parameter '%s' is not a valid set of 32bit integer flags\n"
+                            .as_ptr(),
+                        v,
+                        self.name,
+                    );
+                }
+                return Err(RANGE);
+            }
+        }
+        if p.is_null() {
+            return Ok(());
+        }
+        // SAFETY: p 指向描述符对应类型的字段首地址，调用方保证可写。
+        unsafe {
+            match kind {
+                1 | 2 | 13 | 14 | 18 | 20 => {
+                    let v = ((num / den_f).round_ties_even() as i64).wrapping_mul(intnum) as i32;
+                    p.cast::<i32>().write_unaligned(v);
+                }
+                3 | 16 => {
+                    let d = num / den_f;
+                    let v = if intnum == 1 && d == i64::MAX as f64 {
+                        i64::MAX
+                    } else {
+                        (d.round_ties_even() as i64).wrapping_mul(intnum)
+                    };
+                    p.cast::<i64>().write_unaligned(v);
+                }
+                10 => {
+                    const TWO63: f64 = 9223372036854775808.0;
+                    const TWO64: f64 = 18446744073709551616.0;
+                    let d = num / den_f;
+                    let v = if intnum == 1 && d == TWO64 {
+                        u64::MAX
+                    } else if d > TWO63 {
+                        ((d - TWO63).round_ties_even() as i64 as u64)
+                            .wrapping_add(1u64 << 63)
+                            .wrapping_mul(intnum as u64)
+                    } else {
+                        (d.round_ties_even() as i64).wrapping_mul(intnum) as u64
+                    };
+                    p.cast::<u64>().write_unaligned(v);
+                }
+                5 => p.cast::<f32>().write_unaligned((prod / den_f) as f32),
+                4 => p.cast::<f64>().write_unaligned(prod / den_f),
+                7 | 15 => {
+                    let q = if f64::from(num as i32) == num {
+                        Ratio {
+                            num: (num as i64).wrapping_mul(intnum) as i32,
+                            den,
+                        }
+                    } else {
+                        double_to_rational(prod / den_f)
+                    };
+                    p.cast::<Ratio>().write_unaligned(q);
+                }
+                _ => return Err(EINVAL),
+            }
+        }
+        Ok(())
+    }
+    unsafe fn check_range(&self, obj: *mut c_void, from: *const u8) -> Fallible<()> {
+        let kind = self.base_kind();
+        if kind == 1 {
+            return Ok(());
+        }
+        // SAFETY: from 指向对应数值类型字段。
+        let (num, den, intnum) = unsafe {
+            match kind {
+                2 | 13 | 14 | 18 => (1.0, 1, i64::from(from.cast::<i32>().read_unaligned())),
+                20 => (1.0, 1, i64::from(from.cast::<u32>().read_unaligned())),
+                3 | 16 => (1.0, 1, from.cast::<i64>().read_unaligned()),
+                10 => (from.cast::<u64>().read_unaligned() as f64, 1, 1),
+                4 => (from.cast::<f64>().read_unaligned(), 1, 1),
+                5 => (f64::from(from.cast::<f32>().read_unaligned()), 1, 1),
+                7 | 15 => {
+                    let q = from.cast::<Ratio>().read_unaligned();
+                    (1.0, q.den, i64::from(q.num))
+                }
+                _ => return Ok(()),
+            }
+        };
+        // SAFETY: 只做范围检查不写入目标。
+        unsafe { self.write_number(obj, null_mut(), num, den, intnum, false) }
+    }
+    unsafe fn set_string_number(
+        &self,
+        obj: *mut c_void,
+        target: *mut c_void,
+        p: *mut u8,
+        mut val: &str,
+    ) -> Fallible<()> {
+        let kind = self.base_kind();
+        let logctx = if p.is_null() { null_mut() } else { obj };
+        if matches!(kind, 7 | 15)
+            && let Some((num, den)) = parse_c_int_ratio(val)
+        {
+            // SAFETY: p 指向有理数字段，与上游一致失败时再回退到表达式求值。
+            if unsafe { self.write_number(obj, p, 1.0, den, i64::from(num), false) }.is_ok() {
+                return Ok(());
+            }
+        }
+        loop {
+            let mut cmd = 0u8;
+            let (token, rest) = if kind == 1 {
+                if let Some(r) = val.strip_prefix('+') {
+                    cmd = b'+';
+                    val = r;
+                } else if let Some(r) = val.strip_prefix('-') {
+                    cmd = b'-';
+                    val = r;
+                }
+                let end = val.find(['+', '-']).unwrap_or(val.len());
+                (&val[..end], &val[end..])
+            } else {
+                (val, "")
+            };
+            let search_flags = i32::from(self.flags & FLAG_CHILD_CONSTS != 0);
+            // SAFETY: target 为目标对象，unit/token 在当前调用期间有效。
+            let named = unsafe {
+                CString::new(token).ok().and_then(|c| {
+                    av_opt_find(target, c.as_ptr(), self.unit, 0, search_flags)
+                        .as_ref()
+                        .filter(|o| o.kind == 11)
+                })
+            };
+            let mut d = if let Some(o_named) = named {
+                if o_named.flags & FLAG_DEPRECATED != 0 {
+                    // SAFETY: o_named.name 和 help 为只读 C 字符串。
                     unsafe {
-                        av_opt_find(obj, name.as_ptr(), self.unit, 0, 0)
-                            .as_ref()
-                            .ok_or(EINVAL)?
-                            .value
-                            .number as f64
+                        av_log(
+                            logctx,
+                            LOG_WARNING,
+                            c"The \"%s\" option is deprecated: %s\n".as_ptr(),
+                            o_named.name,
+                            o_named.help,
+                        );
                     }
+                }
+                // SAFETY: 命名常量读取 default_val.i64。
+                unsafe { o_named.default_numval() }
+            } else {
+                // SAFETY: 仅 INT64/UINT64 的纯十进制字面量直接按无损整数范围校验写入。
+                if matches!(kind, 3 | 10) && unsafe { set_decimal_integer(self, kind, val, p) } {
+                    return Ok(());
+                }
+                let mut names: Vec<&str> = Vec::new();
+                let mut values: Vec<f64> = Vec::new();
+                if !self.unit.is_null() {
+                    // SAFETY: 遍历同一 unit 下的 AV_OPT_TYPE_CONST 常量。
+                    unsafe {
+                        let unit = CStr::from_ptr(self.unit);
+                        for item in descriptors(target) {
+                            let o = &*item;
+                            if o.kind == 11 && !o.unit.is_null() && CStr::from_ptr(o.unit) == unit {
+                                if names.len() + 6 >= 64 {
+                                    break;
+                                }
+                                if let Ok(n) = text(o.name) {
+                                    names.push(n);
+                                    values.push(o.default_numval());
+                                }
+                            }
+                        }
+                    }
+                }
+                // SAFETY: 读取当前选项默认数值。
+                let def = unsafe { self.default_numval() };
+                names.extend_from_slice(&["default", "max", "min", "none", "all"]);
+                values.extend_from_slice(&[def, self.max, self.min, 0.0, -1.0]);
+                // SAFETY: names 与 values 等长，obj 为日志上下文。
+                match unsafe { crate::eval::eval_logged(token, &names, &values, 0, obj) } {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // SAFETY: 记录原版解析失败消息。
+                        unsafe { log_parse_error(logctx, self.name, val, None) };
+                        return Err(e);
+                    }
+                }
+            };
+            if kind == 1 && !p.is_null() {
+                let mut operand = 0u32;
+                if cmd != 0 {
+                    // SAFETY: 先验证操作数为合法 32 位整数标志，失败不修改原字段。
+                    unsafe {
+                        self.write_number(obj, ptr::from_mut(&mut operand).cast(), d, 1, 1, false)?;
+                    }
+                    // SAFETY: p 指向 FLAGS 的 32 位无符号整型字段。
+                    let current = unsafe { p.cast::<u32>().read_unaligned() };
+                    d = if cmd == b'+' {
+                        f64::from(current | operand)
+                    } else {
+                        f64::from(current & !operand)
+                    };
+                }
+            }
+            // SAFETY: 将最终数值校验并写入字段 p。
+            unsafe { self.write_number(obj, p, d, 1, 1, false)? };
+            if kind != 1 || rest.is_empty() {
+                return Ok(());
+            }
+            val = rest;
+        }
+    }
+    unsafe fn set_string_fmt(
+        &self,
+        obj: *mut c_void,
+        p: *mut u8,
+        s: Option<&str>,
+        fmt_nb: usize,
+        desc: &CStr,
+    ) -> Fallible<()> {
+        let logctx = if p.is_null() { null_mut() } else { obj };
+        let kind = self.base_kind();
+        let fmt = match s {
+            None | Some("none") => -1,
+            Some(val) => {
+                let by_name = CString::new(val).ok().map_or(-1, |c| {
+                    // SAFETY: c 为有效 C 字符串。
+                    unsafe {
+                        if kind == 13 {
+                            av_get_pix_fmt(c.as_ptr())
+                        } else {
+                            av_get_sample_fmt(c.as_ptr())
+                        }
+                    }
+                });
+                if by_name != -1 {
+                    by_name
+                } else if let Some(n) = parse_c_strtol(val)
+                    && (n as u64) < fmt_nb as u64
+                {
+                    n as i32
                 } else {
-                    crate::eval::value(s)?
+                    // SAFETY: 输出原版格式解析失败日志。
+                    unsafe { log_parse_error(logctx, self.name, val, Some(desc)) };
+                    return Err(EINVAL);
                 }
             }
         };
-        if !n.is_finite() || (self.kind != 1 && (n < self.min || n > self.max)) {
+        let mut min = self.min.max(-1.0) as i32;
+        let mut max = self.max.min((fmt_nb - 1) as f64) as i32;
+        if min == 0 && max == 0 {
+            min = -1;
+            max = (fmt_nb - 1) as i32;
+        }
+        if fmt < min || fmt > max {
+            // SAFETY: 实参类型与格式串完全对应。
+            unsafe {
+                av_log(
+                    logctx,
+                    LOG_ERROR,
+                    c"Value %d for parameter '%s' out of %s format range [%d - %d]\n".as_ptr(),
+                    fmt,
+                    self.name,
+                    desc.as_ptr(),
+                    min,
+                    max,
+                );
+            }
             return Err(RANGE);
         }
-        Ok(n)
+        if !p.is_null() {
+            // SAFETY: p 指向 4 字节枚举字段。
+            unsafe { p.cast::<i32>().write_unaligned(fmt) };
+        }
+        Ok(())
     }
-    unsafe fn write(&self, obj: *mut c_void, p: *mut u8, s: &str) -> Fallible<()> {
+    unsafe fn write(
+        &self,
+        obj: *mut c_void,
+        target: *mut c_void,
+        p: *mut u8,
+        s: &str,
+    ) -> Fallible<()> {
+        let logctx = if p.is_null() { null_mut() } else { obj };
         // SAFETY: p 是该描述符对应字段的首地址，调用方保证字段大小、生命周期和独占写入。
         unsafe {
             match self.kind {
-                k if k & ARRAY != 0 => arrays::parse(self, obj, p, s)?,
+                k if k & ARRAY != 0 => arrays::parse(self, obj, target, p, s)?,
                 6 => {
-                    let value = duplicate(s)?;
-                    let old = p.cast::<*mut c_char>().replace(value);
-                    av_free(old.cast())
+                    if !p.is_null() {
+                        let value = duplicate(s)?;
+                        let old = p.cast::<*mut c_char>().replace(value);
+                        av_free(old.cast());
+                    }
                 }
-                7 | 15 => {
-                    let q = if self.kind == 15 {
-                        let rate = crate::eval::video_rate(s)?;
-                        Ratio {
-                            num: rate.num,
-                            den: rate.den,
+                7 => self.set_string_number(obj, target, p, s)?,
+                15 => {
+                    let rate = match crate::eval::video_rate_logged(s, true) {
+                        Ok(rate) => rate,
+                        Err(e) => {
+                            log_parse_error(logctx, self.name, s, Some(c"video rate"));
+                            return Err(e);
                         }
-                    } else {
-                        ratio_value(s)?
                     };
-                    if q.den == 0 && (q.num != 0 || self.kind == 15) {
-                        return Err(EINVAL);
-                    }
-                    if q.den != 0 {
-                        self.number(obj, &(f64::from(q.num) / f64::from(q.den)).to_string())?;
-                    }
-                    p.cast::<Ratio>().write_unaligned(q)
+                    self.write_number(obj, p, 1.0, rate.den, i64::from(rate.num), false)?;
                 }
                 8 => {
+                    if !p.is_null() {
+                        self.clear(p);
+                    }
+                    if s.is_empty() {
+                        return Ok(());
+                    }
                     if !s.len().is_multiple_of(2) || !s.is_ascii() {
                         return Err(EINVAL);
                     }
@@ -437,7 +929,9 @@ impl Descriptor {
                         .step_by(2)
                         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| EINVAL))
                         .collect::<Fallible<Vec<_>>>()?;
-                    binary(p, &data)?
+                    if !p.is_null() {
+                        binary(p, &data)?;
+                    }
                 }
                 9 => {
                     let mut copy = null_mut();
@@ -453,95 +947,89 @@ impl Descriptor {
                         av_dict_free(&mut copy);
                         return Err(ret);
                     }
-                    av_dict_free(p.cast());
-                    p.cast::<*mut Dict>().write(copy)
+                    if p.is_null() {
+                        av_dict_free(&mut copy);
+                    } else {
+                        av_dict_free(p.cast());
+                        p.cast::<*mut Dict>().write(copy);
+                    }
                 }
                 12 => {
-                    let (w, h) = if s.is_empty() || s == "none" {
+                    let (w, h) = if s == "none" {
                         (0, 0)
+                    } else if let Some(size) = crate::avformat::video_size(s) {
+                        size
                     } else {
-                        let (a, b) = s.split_once('x').ok_or(EINVAL)?;
-                        (
-                            a.parse::<i32>().map_err(|_| EINVAL)?,
-                            b.parse::<i32>().map_err(|_| EINVAL)?,
-                        )
-                    };
-                    if w < 0 || h < 0 {
+                        log_parse_error(logctx, self.name, s, Some(c"image size"));
                         return Err(EINVAL);
+                    };
+                    if !p.is_null() {
+                        p.cast::<[i32; 2]>().write_unaligned([w, h]);
                     }
-                    p.cast::<[i32; 2]>().write_unaligned([w, h])
+                }
+                13 => self.set_string_fmt(obj, p, Some(s), PIX_FMT_COUNT, c"pixel format")?,
+                14 => self.set_string_fmt(obj, p, Some(s), SAMPLE_FMT_COUNT, c"sample format")?,
+                16 => {
+                    let usecs = match crate::eval::duration(s) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log_parse_error(logctx, self.name, s, Some(c"duration"));
+                            return Err(e);
+                        }
+                    };
+                    if (usecs as f64) < self.min || (usecs as f64) > self.max {
+                        av_log(
+                            logctx,
+                            LOG_ERROR,
+                            c"Value %f for parameter '%s' out of range [%g - %g]\n".as_ptr(),
+                            usecs as f64 / 1_000_000.0,
+                            self.name,
+                            self.min / 1_000_000.0,
+                            self.max / 1_000_000.0,
+                        );
+                        return Err(RANGE);
+                    }
+                    if !p.is_null() {
+                        p.cast::<i64>().write_unaligned(usecs);
+                    }
                 }
                 17 => {
-                    let value = if s.is_empty() {
-                        [0u8; 4]
-                    } else {
-                        crate::convert::parse_color(s).ok_or(EINVAL)?
+                    let Some(value) = crate::convert::parse_color(s) else {
+                        log_parse_error(logctx, self.name, s, Some(c"color"));
+                        return Err(EINVAL);
                     };
-                    p.cast::<[u8; 4]>().write_unaligned(value)
+                    if !p.is_null() {
+                        p.cast::<[u8; 4]>().write_unaligned(value);
+                    }
+                }
+                18 => {
+                    let Some(n) = parse_bool(s)
+                        .filter(|&v| f64::from(v) >= self.min && f64::from(v) <= self.max)
+                    else {
+                        log_parse_error(logctx, self.name, s, Some(c"boolean"));
+                        return Err(EINVAL);
+                    };
+                    if !p.is_null() {
+                        p.cast::<i32>().write_unaligned(n);
+                    }
                 }
                 19 => {
                     let mut layout: ChannelLayout = std::mem::zeroed();
-                    if !s.is_empty() {
-                        let value = CString::new(s).map_err(|_| EINVAL)?;
-                        checked(av_channel_layout_from_string(&mut layout, value.as_ptr()))?
-                    }
-                    av_channel_layout_uninit(p.cast());
-                    p.cast::<ChannelLayout>().write(layout)
-                }
-                1 => {
-                    let mut value = if s.starts_with(['+', '-']) {
-                        p.cast::<u32>().read_unaligned()
-                    } else {
-                        0
-                    };
-                    let mut rest = s;
-                    if rest.is_empty() {
+                    let value = CString::new(s).map_err(|_| EINVAL)?;
+                    let ret = av_channel_layout_from_string(&mut layout, value.as_ptr());
+                    if ret < 0 {
+                        av_channel_layout_uninit(&mut layout);
+                        log_parse_error(logctx, self.name, s, Some(c"channel layout"));
                         return Err(EINVAL);
                     }
-                    while !rest.is_empty() {
-                        let remove = rest.starts_with('-');
-                        if rest.starts_with(['+', '-']) {
-                            rest = &rest[1..]
-                        }
-                        let end = rest.find(['+', '-', '|']).unwrap_or(rest.len());
-                        let num = self.number(obj, &rest[..end])?;
-                        if num < 0. || num > f64::from(u32::MAX) || num.fract() != 0. {
-                            return Err(RANGE);
-                        }
-                        if remove {
-                            value &= !(num as u32)
-                        } else {
-                            value |= num as u32
-                        }
-                        rest = rest[end..].strip_prefix('|').unwrap_or(&rest[end..])
-                    }
-                    p.cast::<u32>().write_unaligned(value)
-                }
-                2 if self.unit.is_null() => {
-                    // 无枚举组的 AV_OPT_TYPE_INT 复用命令行和输入字典的范围与舍入规则。
-                    let n = crate::access::option_i32(s, self.value.number, self.min, self.max)?;
-                    p.cast::<i32>().write_unaligned(n)
-                }
-                2 | 3 | 4 | 5 | 10 | 13 | 14 | 16 | 18 | 20 => {
-                    let n = self.number(obj, s)?;
-                    match self.kind {
-                        3 | 16 => p
-                            .cast::<i64>()
-                            .write_unaligned(s.parse().unwrap_or_else(|_| n.round() as i64)),
-                        10 if n >= 0. => p
-                            .cast::<u64>()
-                            .write_unaligned(s.parse().unwrap_or_else(|_| n.round() as u64)),
-                        10 => return Err(RANGE),
-                        4 => p.cast::<f64>().write_unaligned(n),
-                        5 => p.cast::<f32>().write_unaligned(n as f32),
-                        20 => p
-                            .cast::<u32>()
-                            .write_unaligned(u32::try_from(n.round() as i64).map_err(|_| RANGE)?),
-                        _ => p
-                            .cast::<i32>()
-                            .write_unaligned(i32::try_from(n.round() as i64).map_err(|_| RANGE)?),
+                    if p.is_null() {
+                        av_channel_layout_uninit(&mut layout);
+                    } else {
+                        av_channel_layout_uninit(p.cast());
+                        p.cast::<ChannelLayout>().write(layout);
                     }
                 }
+                1 | 2 | 3 | 4 | 5 | 10 | 20 => self.set_string_number(obj, target, p, s)?,
                 _ => return Err(EINVAL),
             }
             Ok(())
@@ -573,7 +1061,8 @@ impl Descriptor {
                     _ => "auto",
                 }
                 .into(),
-                3 | 16 => p.cast::<i64>().read_unaligned().to_string(),
+                3 => p.cast::<i64>().read_unaligned().to_string(),
+                16 => format_duration(p.cast::<i64>().read_unaligned()),
                 10 => p.cast::<u64>().read_unaligned().to_string(),
                 20 => p.cast::<u32>().read_unaligned().to_string(),
                 4 => format!("{:.6}", p.cast::<f64>().read_unaligned()),
@@ -651,14 +1140,153 @@ pub(super) unsafe fn set(
 ) -> Fallible<()> {
     // SAFETY: 查找成功后按描述符解释字段，调用者独占对象。
     unsafe {
-        let (d, p) = locate(obj, name, flags, true)?;
-        d.write(obj, p, value)
+        let (d, target, p) = locate(obj, name, flags, true)?;
+        d.write(obj, target, p, value)
+    }
+}
+pub(super) unsafe fn set_number(
+    obj: *mut c_void,
+    name: *const c_char,
+    num: f64,
+    den: i32,
+    intnum: i64,
+    flags: i32,
+    require_type: i32,
+) -> Fallible<()> {
+    // SAFETY: 查找到目标描述符后按数值写入，必要时校验精确类型。
+    unsafe {
+        let (d, _, p) = locate(obj, name, flags, true)?;
+        if require_type != 0 && d.kind != require_type {
+            return Err(EINVAL);
+        }
+        d.write_number(obj, p, num, den, intnum, false)
+    }
+}
+pub(super) unsafe fn set_image_size(
+    obj: *mut c_void,
+    name: *const c_char,
+    w: i32,
+    h: i32,
+    flags: i32,
+) -> Fallible<()> {
+    // SAFETY: 校验目标字段类型为 IMAGE_SIZE 后直接写入宽高。
+    unsafe {
+        let (d, _, p) = locate(obj, name, flags, true)?;
+        if d.kind != 12 {
+            return Err(EINVAL);
+        }
+        if w < 0 || h < 0 {
+            let logctx = if p.is_null() { null_mut() } else { obj };
+            av_log(
+                logctx,
+                LOG_ERROR,
+                c"Invalid negative size value %dx%d for size '%s'\n".as_ptr(),
+                w,
+                h,
+                d.name,
+            );
+            return Err(EINVAL);
+        }
+        if !p.is_null() {
+            p.cast::<[i32; 2]>().write_unaligned([w, h]);
+        }
+        Ok(())
+    }
+}
+pub(crate) unsafe fn set_format(
+    obj: *mut c_void,
+    name: *const c_char,
+    fmt: i32,
+    flags: i32,
+    kind: i32,
+) -> Fallible<()> {
+    let (fmt_nb, desc) = if kind == 13 {
+        (PIX_FMT_COUNT, c"pixel")
+    } else {
+        (SAMPLE_FMT_COUNT, c"sample")
+    };
+    // SAFETY: 确认类型匹配后直接核对格式范围并写入枚举值。
+    unsafe {
+        let (d, _, p) = locate(obj, name, flags, true)?;
+        if d.kind != kind {
+            return Err(EINVAL);
+        }
+        let min = d.min.max(-1.0) as i32;
+        let max = d.max.min((fmt_nb - 1) as f64) as i32;
+        if fmt < min || fmt > max {
+            let logctx = if p.is_null() { null_mut() } else { obj };
+            av_log(
+                logctx,
+                LOG_ERROR,
+                c"Value %d for parameter '%s' out of %s format range [%d - %d]\n".as_ptr(),
+                fmt,
+                name,
+                desc.as_ptr(),
+                min,
+                max,
+            );
+            return Err(RANGE);
+        }
+        if !p.is_null() {
+            p.cast::<i32>().write_unaligned(fmt);
+        }
+        Ok(())
+    }
+}
+pub(crate) unsafe fn get_sample_fmt(
+    obj: *const c_void,
+    name: *const c_char,
+    flags: i32,
+) -> Fallible<i32> {
+    // SAFETY: 校验目标类型为 SAMPLE_FMT 后读取枚举值。
+    unsafe {
+        let (d, _, p) = locate(obj.cast_mut(), name, flags, false)?;
+        if d.kind != 14 || p.is_null() {
+            return Err(EINVAL);
+        }
+        Ok(p.cast::<i32>().read_unaligned())
+    }
+}
+pub(crate) unsafe fn set_chlayout(
+    obj: *mut c_void,
+    name: *const c_char,
+    layout: *const ChannelLayout,
+    flags: i32,
+) -> Fallible<()> {
+    // SAFETY: 校验目标字段为 CHLAYOUT，再通过 av_channel_layout_copy 深复制。
+    unsafe {
+        let (d, _, p) = locate(obj, name, flags, true)?;
+        if d.kind != 19 || layout.is_null() {
+            return Err(EINVAL);
+        }
+        if !p.is_null() {
+            checked(av_channel_layout_copy(p.cast(), layout))?;
+        }
+        Ok(())
+    }
+}
+pub(crate) unsafe fn get_chlayout(
+    obj: *const c_void,
+    name: *const c_char,
+    flags: i32,
+    out: *mut ChannelLayout,
+) -> Fallible<()> {
+    // SAFETY: 校验目标字段为 CHLAYOUT，复制到调用者提供的布局结构。
+    unsafe {
+        let (d, _, p) = locate(obj.cast_mut(), name, flags, false)?;
+        if d.kind != 19 || p.is_null() || out.is_null() {
+            return Err(EINVAL);
+        }
+        checked(av_channel_layout_copy(out, p.cast()))
     }
 }
 pub(super) unsafe fn get(obj: *const c_void, name: *const c_char, flags: i32) -> Fallible<String> {
     // SAFETY: 查询只读字段，不保存对象和名称指针。
     unsafe {
-        let (d, p) = locate(obj.cast_mut(), name, flags, false)?;
+        let (d, _, p) = locate(obj.cast_mut(), name, flags, false)?;
+        if p.is_null() {
+            return Err(NOT_FOUND);
+        }
         d.read(p)
     }
 }
@@ -693,9 +1321,12 @@ pub(super) unsafe fn set_binary(
 ) -> Fallible<()> {
     // SAFETY: 仅在用户提供非负长度和有效二进制输入时读取对应字节。
     unsafe {
-        let (d, p) = locate(obj, name, flags, true)?;
+        let (d, _, p) = locate(obj, name, flags, true)?;
         if d.kind != 8 || size < 0 || (size > 0 && value.is_null()) {
             return Err(EINVAL);
+        }
+        if p.is_null() {
+            return Ok(());
         }
         binary(
             p,
@@ -758,7 +1389,10 @@ pub(super) unsafe fn numeric(
 ) -> Fallible<Number> {
     // SAFETY: 只按查找得到的描述符类型读取字段，未支持的类型不解引用。
     unsafe {
-        let (d, p) = locate(obj.cast_mut(), name, flags, false)?;
+        let (d, _, p) = locate(obj.cast_mut(), name, flags, false)?;
+        if p.is_null() {
+            return Err(NOT_FOUND);
+        }
         Ok(match d.kind {
             1 | 20 => Number::Integer(i64::from(p.cast::<u32>().read_unaligned())),
             2 | 14 | 18 => Number::Integer(i64::from(p.cast::<i32>().read_unaligned())),
@@ -778,17 +1412,64 @@ unsafe extern "C" fn av_opt_set_defaults2(obj: *mut c_void, mask: i32, flags: i3
     unsafe {
         for d in descriptors(obj) {
             let d = &*d;
-            if d.flags & mask != flags || d.flags & 128 != 0 {
+            if d.flags & mask != flags || d.flags & FLAG_READONLY != 0 {
                 continue;
             }
-            if let Ok(p) = d.address(obj)
-                && let Ok(s) = d.initial()
-            {
-                if matches!(d.kind, 6 | 8 | 9 | 19) && d.value.string.is_null() {
-                    d.clear(p)
-                } else {
-                    let _ = d.write(obj, p, &s);
+            let Ok(p) = d.address(obj) else { continue };
+            if d.kind & ARRAY != 0 {
+                if let Some(arr) = d.value.array.as_ref()
+                    && !arr.initial.is_null()
+                    && let Ok(s) = text(arr.initial)
+                {
+                    let _ = arrays::parse(d, obj, obj, p, s);
                 }
+                continue;
+            }
+            match d.kind {
+                11 => {}
+                1 | 2 | 3 | 10 | 13 | 14 | 16 | 18 | 20 => {
+                    let _ = d.write_number(obj, p, 1.0, 1, d.value.number, true);
+                }
+                4 | 5 => {
+                    let _ = d.write_number(obj, p, d.value.real, 1, 1, true);
+                }
+                7 => {
+                    let q = crate::utility::av_d2q(d.value.real, i32::MAX);
+                    let _ = d.write_number(obj, p, 1.0, q.den, i64::from(q.num), true);
+                }
+                6 | 8 | 9 | 19 => {
+                    if d.value.string.is_null() {
+                        d.clear(p);
+                    } else if let Ok(s) = text(d.value.string) {
+                        let _ = d.write(obj, obj, p, s);
+                    }
+                }
+                12 => {
+                    if d.value.string.is_null() {
+                        p.cast::<[i32; 2]>().write_unaligned([0, 0]);
+                    } else if let Ok(s) = text(d.value.string) {
+                        let _ = d.write(obj, obj, p, s);
+                    }
+                }
+                15 => {
+                    if !d.value.string.is_null()
+                        && let Ok(s) = text(d.value.string)
+                        && let Ok(rate) = crate::eval::video_rate(s)
+                    {
+                        p.cast::<Ratio>().write_unaligned(Ratio {
+                            num: rate.num,
+                            den: rate.den,
+                        });
+                    }
+                }
+                17 => {
+                    if !d.value.string.is_null()
+                        && let Ok(s) = text(d.value.string)
+                    {
+                        let _ = d.write(obj, obj, p, s);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -927,9 +1608,12 @@ unsafe extern "C" fn av_opt_set_dict_val(
 ) -> i32 {
     // SAFETY: 已确认字段为 AVDictionary* 后才提交字典副本。
     status(|| unsafe {
-        let (d, p) = locate(obj, name, flags, true)?;
+        let (d, _, p) = locate(obj, name, flags, true)?;
         if d.kind != 9 {
             return Err(EINVAL);
+        }
+        if p.is_null() {
+            return Ok(());
         }
         copy_dict(p.cast(), value)
     })
@@ -943,8 +1627,8 @@ unsafe extern "C" fn av_opt_get_dict_val(
 ) -> i32 {
     // SAFETY: 调用者提供有效的字典输出槽。
     status(|| unsafe {
-        let (d, p) = locate(obj, name, flags, false)?;
-        if d.kind != 9 || out.is_null() {
+        let (d, _, p) = locate(obj, name, flags, false)?;
+        if d.kind != 9 || p.is_null() || out.is_null() {
             return Err(EINVAL);
         }
         copy_dict(out, *p.cast::<*mut Dict>())
@@ -991,10 +1675,10 @@ unsafe extern "C" fn av_opt_flag_is_set(
 ) -> i32 {
     // SAFETY: 标志值通过同一 unit 下的命名常量获得，不解引用未匹配字段。
     unsafe {
-        let Ok((d, p)) = locate(obj, name, 1, false) else {
+        let Ok((d, _, p)) = locate(obj, name, 1, false) else {
             return 0;
         };
-        if d.kind != 1 || d.unit.is_null() {
+        if d.kind != 1 || d.unit.is_null() || p.is_null() {
             return 0;
         }
         let Some(bit) = av_opt_find(obj, flag, d.unit, 0, 1).as_ref() else {
@@ -1005,31 +1689,180 @@ unsafe extern "C" fn av_opt_flag_is_set(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn av_opt_is_set_to_default(obj: *mut c_void, d: *const Descriptor) -> i32 {
-    // SAFETY: 检查描述符属于该对象，再用对齐的临时字段按同一套规则解析默认值。
+    // SAFETY: 检查描述符属于该对象，按 AVOptionType 直接比较原字段与默认值。
     unsafe {
         if d.is_null() || !descriptors(obj).contains(&d) {
             return EINVAL;
         }
         let d = &*d;
+        if d.kind == 11 {
+            return 1;
+        }
         let Ok(p) = d.address(obj) else { return EINVAL };
-        let Ok(initial) = d.initial() else {
-            return EINVAL;
-        };
-        if d.kind == 6 && d.value.string.is_null() {
-            return i32::from((*p.cast::<*const c_char>()).is_null());
+        if d.kind & ARRAY != 0 {
+            let def = d.value.array.as_ref().map_or(null(), |a| a.initial);
+            let Ok((_, _, count)) = arrays::count_and_format(d, p) else {
+                return EINVAL;
+            };
+            return if def.is_null() {
+                i32::from(count == 0)
+            } else if count == 0 {
+                0
+            } else {
+                match (arrays::format(d, p), text(def)) {
+                    (Ok(val), Ok(expected)) => i32::from(val == expected),
+                    _ => EINVAL,
+                }
+            };
         }
-        let mut tmp = [0u64; 3];
-        let q = tmp.as_mut_ptr().cast();
-        if let Err(e) = d.write(obj, q, &initial) {
-            return e;
+        match d.kind {
+            1 | 20 => i32::from(i64::from(p.cast::<u32>().read_unaligned()) == d.value.number),
+            2 | 13 | 14 | 18 => {
+                i32::from(i64::from(p.cast::<i32>().read_unaligned()) == d.value.number)
+            }
+            3 | 10 | 16 => i32::from(p.cast::<i64>().read_unaligned() == d.value.number),
+            4 => {
+                let v = p.cast::<f64>().read_unaligned();
+                i32::from(v == d.value.real || (v.is_nan() && d.value.real.is_nan()))
+            }
+            5 => {
+                let v = p.cast::<f32>().read_unaligned();
+                let exp = d.value.real as f32;
+                i32::from(v == exp || (v.is_nan() && exp.is_nan()))
+            }
+            7 => {
+                let v = p.cast::<Ratio>().read_unaligned();
+                let q = crate::utility::av_d2q(d.value.real, i32::MAX);
+                let eq = (v.den == 0 && q.den == 0)
+                    || (v.den != 0
+                        && q.den != 0
+                        && i64::from(v.num) * i64::from(q.den)
+                            == i64::from(q.num) * i64::from(v.den));
+                i32::from(eq)
+            }
+            6 => {
+                let cur = *p.cast::<*const c_char>();
+                if cur == d.value.string {
+                    1
+                } else if cur.is_null() || d.value.string.is_null() {
+                    0
+                } else {
+                    i32::from(CStr::from_ptr(cur) == CStr::from_ptr(d.value.string))
+                }
+            }
+            8 => {
+                let len = p.add(8).cast::<i32>().read_unaligned();
+                let data = p.cast::<*const u8>().read_unaligned();
+                let def = text(d.value.string).unwrap_or("");
+                if len == 0 && def.is_empty() {
+                    return 1;
+                }
+                if len <= 0 || data.is_null() || def.is_empty() || len as usize != def.len() / 2 {
+                    return 0;
+                }
+                let Ok(cur) = d.read(p) else { return EINVAL };
+                i32::from(cur.eq_ignore_ascii_case(def))
+            }
+            9 => {
+                let mut tmp: *mut Dict = null_mut();
+                if !d.value.string.is_null() {
+                    let ret = av_dict_parse_string(
+                        &mut tmp,
+                        d.value.string,
+                        c"=".as_ptr(),
+                        c":".as_ptr(),
+                        0,
+                    );
+                    if ret < 0 {
+                        av_dict_free(&mut tmp);
+                        return ret;
+                    }
+                }
+                let cur = *p.cast::<*const Dict>();
+                let mut e1 = null();
+                let mut e2 = null();
+                let equal = loop {
+                    e1 = av_dict_iterate(tmp, e1);
+                    e2 = av_dict_iterate(cur, e2);
+                    match (e1.as_ref(), e2.as_ref()) {
+                        (None, None) => break true,
+                        (Some(a), Some(b))
+                            if CStr::from_ptr(a.key) == CStr::from_ptr(b.key)
+                                && CStr::from_ptr(a.value) == CStr::from_ptr(b.value) => {}
+                        _ => break false,
+                    }
+                };
+                av_dict_free(&mut tmp);
+                i32::from(equal)
+            }
+            12 => {
+                let [cw, ch] = p.cast::<[i32; 2]>().read_unaligned();
+                let (w, h) = if d.value.string.is_null() {
+                    (0, 0)
+                } else {
+                    let Ok(s) = text(d.value.string) else {
+                        return EINVAL;
+                    };
+                    if s == "none" {
+                        (0, 0)
+                    } else if let Some(size) = crate::avformat::video_size(s) {
+                        size
+                    } else {
+                        return EINVAL;
+                    }
+                };
+                i32::from(cw == w && ch == h)
+            }
+            15 => {
+                let cur = p.cast::<Ratio>().read_unaligned();
+                let exp = if d.value.string.is_null() {
+                    Ratio { num: 0, den: 0 }
+                } else {
+                    let Ok(s) = text(d.value.string) else {
+                        return EINVAL;
+                    };
+                    let Ok(r) = crate::eval::video_rate(s) else {
+                        return EINVAL;
+                    };
+                    Ratio {
+                        num: r.num,
+                        den: r.den,
+                    }
+                };
+                let eq = (cur.den == 0 && exp.den == 0 && cur.num == exp.num)
+                    || (cur.den != 0
+                        && exp.den != 0
+                        && i64::from(cur.num) * i64::from(exp.den)
+                            == i64::from(exp.num) * i64::from(cur.den));
+                i32::from(eq)
+            }
+            17 => {
+                let exp = if d.value.string.is_null() {
+                    [0u8; 4]
+                } else if let Ok(s) = text(d.value.string)
+                    && let Some(c) = crate::convert::parse_color(s)
+                {
+                    c
+                } else {
+                    return EINVAL;
+                };
+                i32::from(p.cast::<[u8; 4]>().read_unaligned() == exp)
+            }
+            19 => {
+                let mut exp: ChannelLayout = std::mem::zeroed();
+                if !d.value.string.is_null() {
+                    let ret = av_channel_layout_from_string(&mut exp, d.value.string);
+                    if ret < 0 {
+                        av_channel_layout_uninit(&mut exp);
+                        return ret;
+                    }
+                }
+                let eq = av_channel_layout_compare(p.cast(), &exp) == 0;
+                av_channel_layout_uninit(&mut exp);
+                i32::from(eq)
+            }
+            _ => EINVAL,
         }
-        let result = match d.kind {
-            4 => *p.cast::<f64>() == *q.cast::<f64>(),
-            5 => *p.cast::<f32>() == *q.cast::<f32>(),
-            _ => d.read(p) == d.read(q),
-        };
-        d.clear(q);
-        i32::from(result)
     }
 }
 #[unsafe(no_mangle)]
@@ -1069,7 +1902,7 @@ macro_rules! eval {
                 if $kind == 1 && s.starts_with(['+', '-']) {
                     tmp = out.read_unaligned()
                 }
-                d.write(obj, ptr::from_mut(&mut tmp).cast(), s)?;
+                d.set_string_number(obj, obj, ptr::from_mut(&mut tmp).cast(), s)?;
                 out.write_unaligned(tmp);
                 Ok(())
             })
@@ -1190,14 +2023,57 @@ pub(super) unsafe fn nullable(
     flags: i32,
     clear: bool,
 ) -> Fallible<bool> {
-    // SAFETY: 查找成功且描述符为指针类型后才能读取或销毁字段。
+    // SAFETY: 查找成功且按描述符类型处理空值清空或判空。
     unsafe {
-        let (d, p) = locate(obj.cast_mut(), name, flags, clear)?;
-        if !matches!(d.kind, 6 | 8 | 9) && d.kind & ARRAY == 0 {
-            return Err(EINVAL);
-        }
+        let (d, _, p) = locate(obj.cast_mut(), name, flags, clear)?;
         if clear {
-            d.clear(p)
+            match d.kind {
+                k if k & ARRAY != 0 => {
+                    if let Some(arr) = d.value.array.as_ref()
+                        && arr.min > 0
+                    {
+                        return Err(EINVAL);
+                    }
+                    if !p.is_null() {
+                        d.clear(p);
+                    }
+                    return Ok(true);
+                }
+                6 | 8 | 9 | 19 => {
+                    if !p.is_null() {
+                        d.clear(p);
+                    }
+                    return Ok(true);
+                }
+                12 => {
+                    if !p.is_null() {
+                        p.cast::<[i32; 2]>().write_unaligned([0, 0]);
+                    }
+                    return Ok(true);
+                }
+                13 => {
+                    d.set_string_fmt(obj.cast_mut(), p, None, PIX_FMT_COUNT, c"pixel format")?;
+                    return Ok(true);
+                }
+                14 => {
+                    d.set_string_fmt(obj.cast_mut(), p, None, SAMPLE_FMT_COUNT, c"sample format")?;
+                    return Ok(true);
+                }
+                16 => {
+                    if 0.0 < d.min || 0.0 > d.max {
+                        return Err(RANGE);
+                    }
+                    if !p.is_null() {
+                        p.cast::<i64>().write_unaligned(0);
+                    }
+                    return Ok(true);
+                }
+                17 | 18 => return Ok(true),
+                _ => return Err(EINVAL),
+            }
+        }
+        if p.is_null() || (!matches!(d.kind, 6 | 8 | 9) && d.kind & ARRAY == 0) {
+            return Err(EINVAL);
         }
         Ok(p.cast::<*const c_void>().read_unaligned().is_null())
     }
@@ -1265,7 +2141,7 @@ mod copy_tests {
                     0
                 );
                 options[4]
-                    .write(src, options[4].address(src).unwrap(), "one,two")
+                    .write(src, src, options[4].address(src).unwrap(), "one,two")
                     .unwrap();
                 let mem = av_memdup(src, size_of::<Values>());
                 assert!(!mem.is_null());
@@ -1353,6 +2229,170 @@ mod copy_tests {
                 assert_eq!(av_channel_layout_compare(&src.layout, &dst.layout), 0);
                 av_opt_free(ptr::from_mut(&mut dst).cast());
                 av_opt_free(ptr::from_mut(&mut src).cast());
+            }
+        });
+    }
+
+    #[test]
+    fn generic_options_cover_pixel_duration_size_int64_and_typed_accessors() {
+        #[repr(C)]
+        struct Full {
+            class: *const ClassDef,
+            pix: i32,
+            sample: i32,
+            dur: i64,
+            w: i32,
+            h: i32,
+            big: i64,
+            ubig: u64,
+            layout: ChannelLayout,
+        }
+        isolated(|| {
+            // SAFETY: 自建 AVClass 与 repr(C) 结构体偏移一一对应，测试结束前释放全部资源。
+            unsafe {
+                let options = [
+                    Descriptor {
+                        name: c"pix".as_ptr(),
+                        help: c"pixel".as_ptr(),
+                        offset: offset_of!(Full, pix) as i32,
+                        kind: 13,
+                        value: DefaultValue { number: -1 },
+                        min: -1.0,
+                        max: f64::from(i32::MAX),
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    Descriptor {
+                        name: c"sample".as_ptr(),
+                        help: c"sample".as_ptr(),
+                        offset: offset_of!(Full, sample) as i32,
+                        kind: 14,
+                        value: DefaultValue { number: 1 },
+                        min: -1.0,
+                        max: f64::from(i32::MAX),
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    Descriptor {
+                        name: c"dur".as_ptr(),
+                        help: c"duration".as_ptr(),
+                        offset: offset_of!(Full, dur) as i32,
+                        kind: 16,
+                        value: DefaultValue { number: 1000 },
+                        min: 0.0,
+                        max: i64::MAX as f64,
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    Descriptor {
+                        name: c"size".as_ptr(),
+                        help: c"size".as_ptr(),
+                        offset: offset_of!(Full, w) as i32,
+                        kind: 12,
+                        value: DefaultValue {
+                            string: c"pal".as_ptr(),
+                        },
+                        min: 0.0,
+                        max: 0.0,
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    Descriptor {
+                        name: c"big".as_ptr(),
+                        help: c"big".as_ptr(),
+                        offset: offset_of!(Full, big) as i32,
+                        kind: 3,
+                        value: DefaultValue { number: 0 },
+                        min: i64::MIN as f64,
+                        max: 9007199254740992.0,
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    Descriptor {
+                        name: c"ubig".as_ptr(),
+                        help: c"ubig".as_ptr(),
+                        offset: offset_of!(Full, ubig) as i32,
+                        kind: 10,
+                        value: DefaultValue { number: 0 },
+                        min: 0.0,
+                        max: u64::MAX as f64,
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    Descriptor {
+                        name: c"cl".as_ptr(),
+                        help: c"layout".as_ptr(),
+                        offset: offset_of!(Full, layout) as i32,
+                        kind: 19,
+                        value: DefaultValue {
+                            string: c"stereo".as_ptr(),
+                        },
+                        min: 0.0,
+                        max: 0.0,
+                        flags: FLAG_ENCODING,
+                        unit: null(),
+                    },
+                    std::mem::zeroed(),
+                ];
+                let mut class: ClassDef = std::mem::zeroed();
+                class.name = c"Full".as_ptr();
+                class.options = options.as_ptr();
+                let mut obj: Full = std::mem::zeroed();
+                obj.class = &class;
+                let ptr = ptr::from_mut(&mut obj).cast::<c_void>();
+
+                av_opt_set_defaults(ptr);
+                assert_eq!((obj.dur, obj.w, obj.h, obj.sample), (1000, 720, 576, 1));
+                assert_eq!(get(ptr, c"dur".as_ptr(), 0).unwrap(), "0.001");
+                assert_eq!(av_opt_is_set_to_default(ptr, &options[2]), 1);
+
+                // 非 swscale 像素格式（0bgr）与时分秒时长、命名尺寸均应可往返读写。
+                assert_eq!(av_opt_set(ptr, c"pix".as_ptr(), c"0bgr".as_ptr(), 0), 0);
+                assert_eq!(get(ptr, c"pix".as_ptr(), 0).unwrap(), "0bgr");
+                assert_eq!(av_opt_set_pixel_fmt(ptr, c"pix".as_ptr(), -1, 0), 0);
+                assert_eq!(obj.pix, -1);
+
+                assert_eq!(
+                    av_opt_set(ptr, c"dur".as_ptr(), c"1:23:45.67".as_ptr(), 0),
+                    0
+                );
+                assert_eq!(obj.dur, 5_025_670_000);
+                assert_eq!(get(ptr, c"dur".as_ptr(), 0).unwrap(), "1:23:45.67");
+                assert_eq!(av_opt_set_int(ptr, c"dur".as_ptr(), 2500, 0), 0);
+                assert_eq!(obj.dur, 2500);
+
+                assert_eq!(av_opt_set(ptr, c"size".as_ptr(), c"hd480".as_ptr(), 0), 0);
+                assert_eq!((obj.w, obj.h), (852, 480));
+                assert_eq!(av_opt_set_image_size(ptr, c"size".as_ptr(), 0, 0, 0), 0);
+                assert_eq!((obj.w, obj.h), (0, 0));
+
+                // 64 位整数字面量在双精度端点与溢出边界应遵循上游截断语义。
+                assert_eq!(
+                    av_opt_set(ptr, c"big".as_ptr(), c"9007199254740993".as_ptr(), 0),
+                    0
+                );
+                assert_eq!(obj.big, 9_007_199_254_740_992);
+                assert_eq!(
+                    av_opt_set(ptr, c"ubig".as_ptr(), c"18446744073709551616".as_ptr(), 0),
+                    0
+                );
+                assert_eq!(obj.ubig, u64::MAX);
+
+                // 通用对象的采样格式与声道布局专用读写接口不应只限于 SwrContext。
+                assert_eq!(set_format(ptr, c"sample".as_ptr(), 8, 0, 14), Ok(()));
+                assert_eq!(get_sample_fmt(ptr, c"sample".as_ptr(), 0), Ok(8));
+                let mut custom: ChannelLayout = std::mem::zeroed();
+                assert_eq!(
+                    av_channel_layout_from_string(&mut custom, c"FL@L+FR@R".as_ptr()),
+                    0
+                );
+                assert_eq!(set_chlayout(ptr, c"cl".as_ptr(), &custom, 0), Ok(()));
+                let mut readback: ChannelLayout = std::mem::zeroed();
+                assert_eq!(get_chlayout(ptr, c"cl".as_ptr(), 0, &mut readback), Ok(()));
+                assert_eq!(av_channel_layout_compare(&custom, &readback), 0);
+                av_channel_layout_uninit(&mut custom);
+                av_channel_layout_uninit(&mut readback);
+                av_opt_free(ptr);
             }
         });
     }

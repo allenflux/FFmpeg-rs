@@ -93,7 +93,7 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int {
+pub(crate) unsafe extern "C" fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int {
     if buf.is_null() && len != 0 {
         return -22;
     }

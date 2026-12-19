@@ -116,6 +116,7 @@ struct Parser<'a> {
     f2: &'a [(&'a str, Func2)],
     nodes: Vec<Node>,
     required: usize,
+    diagnostic: Option<String>,
 }
 impl Parser<'_> {
     fn consume(&mut self, c: char) -> bool {
@@ -151,9 +152,12 @@ impl Parser<'_> {
         Ok(self.nodes.len() - 1)
     }
     fn atom(&mut self, level: u8) -> Fallible<usize> {
+        let start = self.text;
         if self.consume('(') {
             let id = self.expr(0, level + 1)?;
             if !self.consume(')') {
+                self.diagnostic
+                    .get_or_insert_with(|| format!("Missing ')' in '{start}'\n"));
                 return Err(EINVAL);
             }
             return Ok(id);
@@ -168,6 +172,8 @@ impl Parser<'_> {
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         if n == 0 {
+            self.diagnostic
+                .get_or_insert_with(|| format!("Undefined constant or missing '(' in '{start}'\n"));
             return Err(EINVAL);
         }
         let name = &self.text[..n];
@@ -182,7 +188,12 @@ impl Parser<'_> {
                 "PI" => PI,
                 "PHI" => (1. + 5f64.sqrt()) * 0.5,
                 "QP2LAMBDA" => 118.,
-                _ => return Err(EINVAL),
+                _ => {
+                    self.diagnostic.get_or_insert_with(|| {
+                        format!("Undefined constant or missing '(' in '{start}'\n")
+                    });
+                    return Err(EINVAL);
+                }
             };
             return self.add(Op::Literal(n), &[]);
         }
@@ -201,11 +212,17 @@ impl Parser<'_> {
                     .find(|(_, entry)| entry.0 == name)
                     .map(|(i, &(_, f))| (Op::Binary(i, f), 2, 2))
             })
-            .ok_or(EINVAL)?;
+            .ok_or_else(|| {
+                self.diagnostic
+                    .get_or_insert_with(|| format!("Unknown function in '{start}'\n"));
+                EINVAL
+            })?;
         let mut args = [0; 3];
         let mut count = 0;
         loop {
             if count >= max {
+                self.diagnostic
+                    .get_or_insert_with(|| format!("Missing ')' or too many args in '{start}'\n"));
                 return Err(EINVAL);
             }
             args[count] = self.expr(0, level + 1)?;
@@ -214,6 +231,8 @@ impl Parser<'_> {
                 break;
             }
             if !self.consume(',') {
+                self.diagnostic
+                    .get_or_insert_with(|| format!("Missing ')' or too many args in '{start}'\n"));
                 return Err(EINVAL);
             }
         }
@@ -315,8 +334,16 @@ impl Expression {
         f1: &[(&str, Func1)],
         f2: &[(&str, Func2)],
     ) -> Fallible<Self> {
+        Self::compile_diagnosed(s, constants, f1, f2).map_err(|(code, _)| code)
+    }
+    pub(super) fn compile_diagnosed(
+        s: &str,
+        constants: &[&str],
+        f1: &[(&str, Func1)],
+        f2: &[(&str, Func2)],
+    ) -> Result<Self, (i32, Option<String>)> {
         if s.len() > 65536 {
-            return Err(EINVAL);
+            return Err((EINVAL, None));
         }
         let input: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let mut p = Parser {
@@ -326,10 +353,20 @@ impl Expression {
             f2,
             nodes: Vec::new(),
             required: 0,
+            diagnostic: None,
         };
-        let root = p.expr(0, 0)?;
+        let root = match p.expr(0, 0) {
+            Ok(root) => root,
+            Err(code) => return Err((code, p.diagnostic)),
+        };
         if !p.text.is_empty() {
-            return Err(EINVAL);
+            return Err((
+                EINVAL,
+                Some(format!(
+                    "Invalid chars '{}' at the end of expression '{}'\n",
+                    p.text, input
+                )),
+            ));
         }
         Ok(Self {
             nodes: p.nodes,

@@ -5,6 +5,7 @@ use super::*;
 
 mod catalog;
 use catalog::FORMATS;
+pub(crate) const COUNT: usize = FORMATS.len();
 const PAL: u64 = 1 << 1;
 const BITSTREAM: u64 = 1 << 2;
 const HW: u64 = 1 << 3;

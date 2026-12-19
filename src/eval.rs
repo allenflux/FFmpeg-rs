@@ -4,7 +4,7 @@
 //! 避免用户构造的 while、root 或嵌套 taylor 让服务线程永久占用处理器。
 use crate::AVRational;
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     ptr,
 };
 mod calendar;
@@ -78,22 +78,32 @@ unsafe extern "C" fn av_expr_parse(
         for (i, name) in names2.into_iter().enumerate() {
             f2.push((name, (*funcs2.add(i)).ok_or(EINVAL)?))
         }
-        let expr = Expression::compile(text(s)?, &names(constants)?, &f1, &f2)?;
+        let expr = match Expression::compile_diagnosed(text(s)?, &names(constants)?, &f1, &f2) {
+            Ok(expr) => expr,
+            Err((code, msg)) => {
+                if let Some(msg) = msg.and_then(|m| CString::new(m).ok()) {
+                    crate::utility::log::av_log(
+                        log,
+                        16i32.saturating_add(offset),
+                        c"%s".as_ptr(),
+                        msg.as_ptr(),
+                    );
+                } else {
+                    crate::utility::log::av_log(
+                        log,
+                        16i32.saturating_add(offset),
+                        c"Invalid expression\n".as_ptr(),
+                    );
+                }
+                return Err(code);
+            }
+        };
         *out = Box::into_raw(Box::new(expr));
         Ok(())
     })();
-    if let Err(e) = result {
-        // SAFETY: 消息格式为常量，日志对象由调用者指定。
-        unsafe {
-            crate::utility::log::av_log(
-                log,
-                16i32.saturating_add(offset),
-                c"Invalid expression\n".as_ptr(),
-            )
-        }
-        e
-    } else {
-        0
+    match result {
+        Err(e) => e,
+        Ok(()) => 0,
     }
 }
 #[unsafe(no_mangle)]
@@ -195,10 +205,52 @@ pub(crate) fn literal(s: &str) -> Option<f64> {
     let (v, n) = number::number(s)?;
     (s.len() == n && v.is_finite()).then_some(v)
 }
+/// 与 av_expr_parse_and_eval 相同，允许内部模块按原版格式向指定日志上下文报错。
+pub(crate) unsafe fn eval_logged(
+    s: &str,
+    constants: &[&str],
+    values: &[f64],
+    offset: i32,
+    log: *mut c_void,
+) -> Fallible<f64> {
+    let mut expr = match Expression::compile_diagnosed(s, constants, &[], &[]) {
+        Ok(expr) => expr,
+        Err((code, msg)) => {
+            // SAFETY: 仅把格式常量和有效 C 字符串传给外部或内置日志回调。
+            unsafe {
+                if let Some(msg) = msg.and_then(|m| CString::new(m).ok()) {
+                    crate::utility::log::av_log(
+                        log,
+                        16i32.saturating_add(offset),
+                        c"%s".as_ptr(),
+                        msg.as_ptr(),
+                    );
+                } else {
+                    crate::utility::log::av_log(
+                        log,
+                        16i32.saturating_add(offset),
+                        c"Invalid expression\n".as_ptr(),
+                    );
+                }
+            }
+            return Err(code);
+        }
+    };
+    // SAFETY: 内部表达式不注册外部回调，constants 与 values 一一对应。
+    let v = unsafe { expr.run(values, ptr::null_mut()) };
+    if v.is_nan() { Err(EINVAL) } else { Ok(v) }
+}
+
 pub(crate) fn value(s: &str) -> Fallible<f64> {
     Formula::compile(s, &[])?.evaluate(&[])
 }
-pub(crate) fn ratio(s: &str, max: i32) -> Fallible<AVRational> {
+fn ratio_logged(
+    s: &str,
+    max: i32,
+    offset: i32,
+    log: *mut c_void,
+    emit_log: bool,
+) -> Fallible<AVRational> {
     if max <= 0 {
         return Err(EINVAL);
     }
@@ -207,24 +259,35 @@ pub(crate) fn ratio(s: &str, max: i32) -> Fallible<AVRational> {
     {
         return Ok(crate::utility::reduce(n.into(), d.into(), max.into()).0);
     }
-    let mut e = Expression::compile(s, &[], &[], &[])?;
-    // SAFETY: 比率表达式没有外部变量或回调。无穷值按原接口保留为 1/0。
-    let n = unsafe { e.run(&[], ptr::null_mut()) };
-    if n.is_nan() {
-        return Err(EINVAL);
-    }
+    let n = if emit_log {
+        // SAFETY: 比率表达式不含外部变量，log 由调用方保证在本次调用期间有效。
+        unsafe { eval_logged(s, &[], &[], offset, log)? }
+    } else {
+        let mut e = Expression::compile(s, &[], &[], &[])?;
+        // SAFETY: 比率表达式没有外部变量或回调。无穷值按原接口保留为 1/0。
+        let n = unsafe { e.run(&[], ptr::null_mut()) };
+        if n.is_nan() {
+            return Err(EINVAL);
+        }
+        n
+    };
     Ok(crate::utility::av_d2q(n, max))
 }
 pub(crate) fn video_rate(s: &str) -> Fallible<AVRational> {
+    video_rate_logged(s, false)
+}
+pub(crate) fn video_rate_logged(s: &str, emit_log: bool) -> Fallible<AVRational> {
+    // AV_LOG_MAX_OFFSET = AV_LOG_TRACE (56) - AV_LOG_QUIET (-8) = 64，静默默认回调但保留自定义回调记录。
+    const MAX_OFFSET: i32 = 64;
     let (num, den) = match s {
         "ntsc" | "qntsc" | "sntsc" => (30000, 1001),
         "pal" | "qpal" | "spal" => (25, 1),
         "film" => (24, 1),
         "ntsc-film" => (24000, 1001),
         _ => {
-            let mut q = ratio(s, 1001000)?;
+            let mut q = ratio_logged(s, 1001000, MAX_OFFSET, ptr::null_mut(), emit_log)?;
             if q.num == 0 || q.den == 0 {
-                q = ratio(s, i32::MAX)?
+                q = ratio_logged(s, i32::MAX, MAX_OFFSET, ptr::null_mut(), emit_log)?
             }
             (q.num, q.den)
         }
@@ -239,15 +302,15 @@ unsafe extern "C" fn av_parse_ratio(
     out: *mut AVRational,
     s: *const c_char,
     max: i32,
-    _offset: i32,
-    _log: *mut c_void,
+    offset: i32,
+    log: *mut c_void,
 ) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
     // SAFETY: 传入字符串在解析期间有效，只有成功才修改目标有理数。
     unsafe {
-        match text(s).and_then(|s| ratio(s, max)) {
+        match text(s).and_then(|s| ratio_logged(s, max, offset, log, true)) {
             Ok(v) => {
                 *out = v;
                 0
@@ -263,7 +326,7 @@ unsafe extern "C" fn av_parse_video_rate(out: *mut AVRational, s: *const c_char)
     }
     // SAFETY: 调用方提供一个可写的 AVRational。
     unsafe {
-        match text(s).and_then(video_rate) {
+        match text(s).and_then(|s| video_rate_logged(s, true)) {
             Ok(v) => {
                 *out = v;
                 0

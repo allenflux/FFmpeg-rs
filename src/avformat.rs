@@ -1096,8 +1096,8 @@ impl Context {
         } else {
             self.flags |= 0x0080;
             // SAFETY: 自定义 IO 已由上层打开，按原版只继承尚未指定的列表。
-            self.protocols
-                .inherit(unsafe { &(*self.pb.cast::<avio::Avio>()).protocols })?;
+            let inherited = unsafe { &(*self.pb.cast::<avio::Avio>()).protocols };
+            self.protocols.inherit(inherited)?;
         }
         // SAFETY: 本地文件由 Input 保持存活，自定义 AVIOContext 由调用者管理。
         let (mut file, len) = unsafe { avio::Access::new(self.pb)? }.input()?;

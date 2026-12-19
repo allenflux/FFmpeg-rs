@@ -6,6 +6,7 @@ const NAMES: [&CStr; 13] = [
     c"u8", c"s16", c"s32", c"flt", c"dbl", c"u8p", c"s16p", c"s32p", c"fltp", c"dblp", c"s64",
     c"s64p", c"dsd",
 ];
+pub(crate) const COUNT: usize = NAMES.len();
 const WIDTH: [i32; 13] = [1, 2, 4, 4, 8, 1, 2, 4, 4, 8, 8, 8, 1];
 const ALT: [i32; 13] = [5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 11, 10, 12];
 
@@ -15,7 +16,7 @@ pub(crate) extern "C" fn av_get_sample_fmt_name(fmt: i32) -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn av_get_sample_fmt(name: *const c_char) -> i32 {
+pub(crate) unsafe extern "C" fn av_get_sample_fmt(name: *const c_char) -> i32 {
     if name.is_null() {
         return -1;
     }

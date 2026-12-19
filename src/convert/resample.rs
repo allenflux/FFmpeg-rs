@@ -759,16 +759,19 @@ unsafe extern "C" fn av_opt_set_chlayout(
     obj: *mut c_void,
     name: *const c_char,
     value: *const ChannelLayout,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
-    // SAFETY: value 指向调用方在本次设置期间持有的声道布局，复制后不保留引用。
+    // SAFETY: value 指向调用方在本次设置期间持有的声道布局，非重采样对象回退通用 AVOption。
     unsafe {
-        parameter(obj, name, true, |fmt, field| {
+        match parameter(obj, name, true, |fmt, field| {
             if !matches!(field, Field::Layout) {
                 return Err(EINVAL);
             }
             fmt.set_layout(value.as_ref().ok_or(EINVAL)?)
-        })
+        }) {
+            Err(NOT_FOUND) => crate::filtergraph::generic_set_chlayout(obj, name, value, flags),
+            result => result,
+        }
     }
     .err()
     .unwrap_or(0)
@@ -778,21 +781,24 @@ unsafe extern "C" fn av_opt_set_chlayout(
 unsafe extern "C" fn av_opt_get_chlayout(
     obj: *mut c_void,
     name: *const c_char,
-    _flags: i32,
+    flags: i32,
     out: *mut ChannelLayout,
 ) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
-    // SAFETY: 输出为可写布局结构，当前支持的布局不含共享映射表。
+    // SAFETY: 输出为可写布局结构，非重采样对象回退通用 AVOption。
     unsafe {
-        parameter(obj, name, false, |fmt, field| {
+        match parameter(obj, name, false, |fmt, field| {
             if !matches!(field, Field::Layout) {
                 return Err(EINVAL);
             }
             out.write(fmt.layout());
             Ok(())
-        })
+        }) {
+            Err(NOT_FOUND) => crate::filtergraph::generic_get_chlayout(obj, name, flags, out),
+            result => result,
+        }
     }
     .err()
     .unwrap_or(0)
@@ -803,17 +809,20 @@ unsafe extern "C" fn av_opt_set_sample_fmt(
     obj: *mut c_void,
     name: *const c_char,
     value: i32,
-    _flags: i32,
+    flags: i32,
 ) -> i32 {
-    // SAFETY: 仅向注册过且处于关闭状态的上下文写入有效采样格式。
+    // SAFETY: 仅向注册过且处于关闭状态的上下文写入有效采样格式，其余对象回退通用 AVOption。
     unsafe {
-        parameter(obj, name, true, |fmt, field| {
+        match parameter(obj, name, true, |fmt, field| {
             if !matches!(field, Field::Sample) || !(0..=11).contains(&value) {
                 return Err(EINVAL);
             }
             fmt.fmt = value;
             Ok(())
-        })
+        }) {
+            Err(NOT_FOUND) => crate::filtergraph::generic_set_format(obj, name, value, flags, 14),
+            result => result,
+        }
     }
     .err()
     .unwrap_or(0)
@@ -823,21 +832,26 @@ unsafe extern "C" fn av_opt_set_sample_fmt(
 unsafe extern "C" fn av_opt_get_sample_fmt(
     obj: *mut c_void,
     name: *const c_char,
-    _flags: i32,
+    flags: i32,
     out: *mut i32,
 ) -> i32 {
     if out.is_null() {
         return EINVAL;
     }
-    // SAFETY: 输出参数有一个枚举值的可写空间。
+    // SAFETY: 输出参数有一个枚举值的可写空间，非重采样对象回退通用 AVOption。
     unsafe {
-        parameter(obj, name, false, |fmt, field| {
+        match parameter(obj, name, false, |fmt, field| {
             if !matches!(field, Field::Sample) {
                 return Err(EINVAL);
             }
             out.write(fmt.fmt);
             Ok(())
-        })
+        }) {
+            Err(NOT_FOUND) => {
+                crate::filtergraph::generic_get_sample_fmt(obj, name, flags).map(|v| out.write(v))
+            }
+            result => result,
+        }
     }
     .err()
     .unwrap_or(0)

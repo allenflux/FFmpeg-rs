@@ -95,7 +95,20 @@ unsafe fn replace(
         Ok(())
     }
 }
-pub(super) unsafe fn parse(d: &Descriptor, obj: *mut c_void, p: *mut u8, s: &str) -> Fallible<()> {
+pub(super) unsafe fn count_and_format(
+    d: &Descriptor,
+    p: *const u8,
+) -> Fallible<(Descriptor, *mut u8, usize)> {
+    // SAFETY: 委托 info 校验数组布局与元素数量。
+    unsafe { info(d, p) }
+}
+pub(super) unsafe fn parse(
+    d: &Descriptor,
+    obj: *mut c_void,
+    target: *mut c_void,
+    p: *mut u8,
+    s: &str,
+) -> Fallible<()> {
     // SAFETY: 解析前只读取数组分隔符，每项经过对应类型的写入校验。
     unsafe {
         let sep = separator(d);
@@ -120,8 +133,19 @@ pub(super) unsafe fn parse(d: &Descriptor, obj: *mut c_void, p: *mut u8, s: &str
         if !s.is_empty() {
             fields.push(field)
         }
+        if p.is_null() {
+            let elem = Descriptor {
+                kind: d.kind & !ARRAY,
+                value: DefaultValue { number: 0 },
+                ..*d
+            };
+            for field in &fields {
+                elem.write(obj, target, null_mut(), field)?;
+            }
+            return Ok(());
+        }
         replace(d, p, fields.len(), |i, elem, q| {
-            elem.write(obj, q, &fields[i])
+            elem.write(obj, target, q, &fields[i])
         })
     }
 }
@@ -160,12 +184,12 @@ unsafe fn convert(
     unsafe {
         if input.kind == out.kind && !matches!(out.kind, 6 | 9 | 19) {
             if matches!(input.kind, 2..=5 | 10 | 13 | 14 | 16 | 18 | 20) {
-                out.number(obj, &input.read(from)?)?;
+                out.check_range(obj, from)?;
             }
             ptr::copy_nonoverlapping(from, to, out.size()?);
             Ok(())
         } else {
-            out.write(obj, to, &input.read(from)?)
+            out.write(obj, obj, to, &input.read(from)?)
         }
     }
 }
@@ -196,7 +220,10 @@ unsafe extern "C" fn av_opt_get_array_size(
         if out.is_null() {
             return Err(EINVAL);
         }
-        let (d, p) = locate(obj, key, flags, false)?;
+        let (d, _, p) = locate(obj, key, flags, false)?;
+        if p.is_null() {
+            return Err(NOT_FOUND);
+        }
         *out = info(d, p)?.2 as u32;
         Ok(())
     })
@@ -213,7 +240,10 @@ unsafe extern "C" fn av_opt_set_array(
 ) -> i32 {
     // SAFETY: 调用方保证输入数组包含 count 个 kind 类型的元素，目标先完成边界和预算检查。
     status(|| unsafe {
-        let (d, p) = locate(obj, key, flags, true)?;
+        let (d, _, p) = locate(obj, key, flags, true)?;
+        if p.is_null() {
+            return Err(EINVAL);
+        }
         let (elem, data, n) = info(d, p)?;
         let stride = elem.size()?;
         let start = start as usize;
@@ -261,7 +291,10 @@ unsafe extern "C" fn av_opt_get_array(
 ) -> i32 {
     // SAFETY: 调用方按 out_type 分配输出数组，转换失败只清理已经写入的元素。
     status(|| unsafe {
-        let (d, p) = locate(obj, key, flags, false)?;
+        let (d, _, p) = locate(obj, key, flags, false)?;
+        if p.is_null() {
+            return Err(NOT_FOUND);
+        }
         let (elem, data, n) = info(d, p)?;
         let stride = elem.size()?;
         let start = start as usize;
