@@ -257,7 +257,7 @@ impl Plane {
     }
 }
 
-pub(super) struct Scale {
+pub(crate) struct Scale {
     luma: Plane,
     chroma: Plane,
     fmt: PixelFormat,
@@ -267,7 +267,7 @@ pub(super) struct Scale {
 }
 
 impl Scale {
-    pub(super) fn new(
+    pub(crate) fn new(
         src: Size,
         dst: Size,
         fmt: PixelFormat,
@@ -321,7 +321,7 @@ impl Scale {
     pub(super) fn bytes(&self) -> usize {
         self.luma.bytes() + self.chroma.bytes()
     }
-    pub(super) fn apply(&self, frame: &VideoFrame) -> Result<VideoFrame> {
+    pub(crate) fn apply(&self, frame: &VideoFrame) -> Result<VideoFrame> {
         if frame.format != self.fmt || frame.planes.len() < 3 || frame.strides.len() < 3 {
             return Err("缩放需要三个 8 位 YUV 平面".into());
         }

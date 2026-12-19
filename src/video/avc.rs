@@ -268,6 +268,7 @@ pub(crate) struct Avc {
     step: i64,
     drained: bool,
     flush_error: Option<Error>,
+    pending: std::collections::VecDeque<VideoFrame>,
 }
 
 impl Avc {
@@ -287,6 +288,7 @@ impl Avc {
             step: 1,
             drained: false,
             flush_error: None,
+            pending: std::collections::VecDeque::new(),
         }
     }
 
@@ -483,6 +485,23 @@ impl Avc {
             _ => Error::invalid(format!("H.264 解码失败：{e}")),
         })
     }
+    fn reset_for_resize(&mut self, desc: Description) -> MediaResult<()> {
+        self.decode(|decoder| decoder.flush())?;
+        loop {
+            match self.receive_inner() {
+                Ok(Frame::Video(frame)) => self.pending.push_back(frame),
+                Ok(_) => return Err(Error::invalid("H.264 解码未返回视频帧")),
+                Err(Error::Again | Error::Eof) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        *self.inner = H264CodecDecoder::new(core::CodecId::new("h264"));
+        *self.headers = oxideav_h264::decoder::Decoder::new();
+        self.order = self.order.as_ref().map(|_| Order::default());
+        self.desc = desc;
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         data: &[u8],
@@ -501,10 +520,15 @@ impl Avc {
         buf.extend_from_slice(&self.prefix);
         buf.extend_from_slice(data);
         if let Some(d) = inspect_checked(&buf, self.encoder_bytes)? {
-            if d.format != self.desc.format || d.size != self.desc.size {
+            if d.format != self.desc.format || (d.size != self.desc.size && self.display.is_some())
+            {
                 return Err(Error::invalid("不支持 H.264 中途改变图像格式"));
             }
-            self.desc.monochrome = d.monochrome;
+            if d.size != self.desc.size {
+                self.reset_for_resize(d)?;
+            } else {
+                self.desc.monochrome = d.monochrome;
+            }
         }
         catch_unwind(AssertUnwindSafe(|| self.check_headers(&buf)))
             .map_err(|_| Error::invalid("H.264 图像头解析异常"))??;
@@ -609,7 +633,8 @@ impl Avc {
 
 impl Decoder for Avc {
     fn send_packet(&mut self, packet: &Packet) -> MediaResult<()> {
-        if self.display.as_ref().is_some_and(compact::Display::waiting) {
+        if !self.pending.is_empty() || self.display.as_ref().is_some_and(compact::Display::waiting)
+        {
             return Err(Error::Again);
         }
         self.submit(&packet.data, packet.pts, packet.duration, packet.time_base)?;
@@ -632,6 +657,9 @@ impl Decoder for Avc {
     }
 
     fn receive_frame(&mut self) -> MediaResult<Frame> {
+        if let Some(frame) = self.pending.pop_front() {
+            return Ok(Frame::Video(frame));
+        }
         if let Some(error) = self.flush_error.take() {
             return Err(error);
         }
@@ -794,5 +822,36 @@ mod tests {
         let mut decoder = Avc::new(&stream).unwrap();
         let packet = Packet::from_data(0, vec![0, 0, 1, 0x65, 0x80, 0x80]);
         assert!(decoder.send_packet(&packet).is_err());
+    }
+
+    #[test]
+    fn avc_resize_resets_desc_and_guards_pending_queue() {
+        let mut decoder = Avc::from_description(Description {
+            size: (256, 128),
+            format: PixelFormat::Yuv420p,
+            monochrome: false,
+        });
+        // 新尺寸触发重置并更新描述，随后因缺少切片报错（但 desc 已完成切换）。
+        let resized = sps(8, 8, 0, 0);
+        assert!(decoder.send_packet(&Packet::from_data(0, resized)).is_err());
+        assert_eq!(decoder.desc.size, (128, 128));
+        // 若 pending 尚未取空，send_packet 必须返回 Again 防止无界堆积。
+        decoder.pending.push_back(VideoFrame {
+            width: 128,
+            height: 128,
+            format: PixelFormat::Yuv420p,
+            strides: vec![128, 64, 64],
+            planes: vec![vec![0; 128 * 128], vec![128; 64 * 64], vec![128; 64 * 64]],
+            pts: Some(0),
+        });
+        assert!(matches!(
+            decoder.send_packet(&Packet::from_data(0, sps(8, 8, 0, 0))),
+            Err(Error::Again)
+        ));
+        let Frame::Video(frame) = decoder.receive_frame().unwrap() else {
+            panic!("expected video frame");
+        };
+        assert_eq!((frame.width, frame.height), (128, 128));
+        assert!(decoder.pending.is_empty());
     }
 }

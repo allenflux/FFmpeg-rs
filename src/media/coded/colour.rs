@@ -5,6 +5,51 @@ use rff_core::Error;
 use rusty_h264_common::{BitWriter, nal::emulation_prevent_into};
 use rusty_h265::{Result, bits::BitReader, ps};
 
+const HEVC_SAR: [(u32, u32); 17] = [
+    (0, 1),
+    (1, 1),
+    (12, 11),
+    (10, 11),
+    (16, 11),
+    (40, 33),
+    (24, 11),
+    (20, 11),
+    (32, 11),
+    (80, 33),
+    (18, 11),
+    (15, 11),
+    (64, 33),
+    (160, 99),
+    (4, 3),
+    (3, 2),
+    (2, 1),
+];
+
+/// 从 Annex B 缓冲中的 HEVC SPS VUI 读取标准 `aspect_ratio_idc`（1..=16）或扩展 SAR（255）。
+pub(crate) fn hevc_vui_sar(annexb: &[u8]) -> Option<(u32, u32)> {
+    let nal = rff_format::avc::split_annexb(annexb)
+        .into_iter()
+        .find(|n| {
+            (3..=65535).contains(&n.len())
+                && n[0] & 128 == 0
+                && ((n[0] >> 1) & 63) == 33
+                && n[1] & 7 != 0
+        })?;
+    let rbsp = super::checked_rbsp(&nal[2..]).ok()?;
+    let mut input = BitReader::new(&rbsp);
+    skip_sps(&mut input).ok()?;
+    if !input.read_flag().ok()? || !input.read_flag().ok()? {
+        return None;
+    }
+    let idc = input.read_bits(8).ok()? as usize;
+    let (num, den) = if idc == 255 {
+        (input.read_bits(16).ok()?, input.read_bits(16).ok()?)
+    } else {
+        *HEVC_SAR.get(idc)?
+    };
+    (num > 0 && den > 0).then_some((num, den))
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub(super) struct Colour {
     format: Option<u8>,
@@ -213,5 +258,80 @@ mod tests {
         assert!(edit.rewrite(&[66, 1, 0]).is_err());
         assert!(edit.rewrite(&[68, 1, 0]).is_err());
         Ok(())
+    }
+
+    fn build_hevc_sps_annexb(vui_sar: Option<(u8, Option<(u16, u16)>)>) -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        // sps_video_parameter_set_id(4) + max_sub_layers_minus1(3) + temporal_id_nesting(1)
+        bw.write_bits(0, 4);
+        bw.write_bits(0, 3);
+        bw.write_bit(true);
+        // general_profile_tier_level (96 bits)
+        for _ in 0..3 {
+            bw.write_bits(0, 32);
+        }
+        bw.write_ue(0); // sps_seq_parameter_set_id
+        bw.write_ue(1); // chroma_format_idc = 4:2:0
+        bw.write_ue(128); // pic_width_in_luma_samples
+        bw.write_ue(128); // pic_height_in_luma_samples
+        bw.write_bit(false); // conformance_window_flag
+        bw.write_ue(0); // bit_depth_luma_minus8
+        bw.write_ue(0); // bit_depth_chroma_minus8
+        bw.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4
+        bw.write_bit(false); // sps_sub_layer_ordering_info_present_flag
+        for _ in 0..3 {
+            bw.write_ue(0); // ordering info
+        }
+        for _ in 0..6 {
+            bw.write_ue(0); // log2_min/diff coding & transform block sizes
+        }
+        bw.write_bit(false); // scaling_list_enabled_flag
+        bw.write_bits(0, 2); // amp_enabled + sao_enabled
+        bw.write_bit(false); // pcm_enabled_flag
+        bw.write_ue(0); // num_short_term_ref_pic_sets
+        bw.write_bit(false); // long_term_ref_pics_present_flag
+        bw.write_bits(0, 2); // temporal_mvp + strong_intra_smoothing
+        if let Some((idc, extended)) = vui_sar {
+            bw.write_bit(true); // vui_parameters_present_flag
+            bw.write_bit(true); // aspect_ratio_info_present_flag
+            bw.write_bits(u32::from(idc), 8);
+            if idc == 255
+                && let Some((w, h)) = extended
+            {
+                bw.write_bits(u32::from(w), 16);
+                bw.write_bits(u32::from(h), 16);
+            }
+            bw.write_bits(0, 7);
+        } else {
+            bw.write_bit(false);
+        }
+        bw.write_bit(false); // sps_extension_present_flag
+        bw.rbsp_trailing_bits();
+        let rbsp = bw.into_bytes();
+        let mut nal = vec![0, 0, 0, 1, 33 << 1, 1];
+        emulation_prevent_into(&rbsp, &mut nal);
+        nal
+    }
+
+    #[test]
+    fn hevc_vui_sar_parses_standard_and_extended_idc() {
+        assert_eq!(hevc_vui_sar(&build_hevc_sps_annexb(None)), None);
+        assert_eq!(hevc_vui_sar(&build_hevc_sps_annexb(Some((0, None)))), None);
+        assert_eq!(
+            hevc_vui_sar(&build_hevc_sps_annexb(Some((1, None)))),
+            Some((1, 1))
+        );
+        assert_eq!(
+            hevc_vui_sar(&build_hevc_sps_annexb(Some((14, None)))),
+            Some((4, 3))
+        );
+        assert_eq!(
+            hevc_vui_sar(&build_hevc_sps_annexb(Some((255, Some((16, 9)))))),
+            Some((16, 9))
+        );
+        assert_eq!(
+            hevc_vui_sar(&build_hevc_sps_annexb(Some((255, Some((0, 9)))))),
+            None
+        );
     }
 }

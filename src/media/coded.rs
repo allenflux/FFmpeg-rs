@@ -6,6 +6,7 @@ use rff_core::Result as AvResult;
 use rff_format::Output;
 
 mod colour;
+pub(crate) use colour::hevc_vui_sar;
 mod discard;
 pub(super) mod elementary;
 pub(super) mod ivf;

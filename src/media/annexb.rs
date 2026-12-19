@@ -268,6 +268,8 @@ pub(super) fn open(
         if let Some(v) = s.vui {
             if v.sar_width > 0 && v.sar_height > 0 {
                 stream.pixel_aspect = Some((v.sar_width.into(), v.sar_height.into()));
+            } else if let Some(sar) = coded::hevc_vui_sar(data) {
+                stream.pixel_aspect = Some(sar);
             }
             if v.timing_info_present && v.time_scale > 0 && v.num_units_in_tick > 0 {
                 let gcd = crate::av_gcd(v.time_scale.into(), v.num_units_in_tick.into()) as u32;

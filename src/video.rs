@@ -25,15 +25,129 @@ pub(crate) fn register(registry: &mut CodecRegistry) {
     rff_codec_avif::register(registry);
 }
 
+enum MultiStsdBsfKind {
+    Avc(crate::avformat::decoder::bsf::h264::H264Mp4ToAnnexB),
+    Hevc(crate::avformat::decoder::bsf::hevc::Config),
+}
+
+struct MultiStsdBsf {
+    kind: MultiStsdBsfKind,
+    stsd: crate::avformat::StsdSwitch,
+    last_stsd_index: usize,
+    sample_index: u64,
+}
+
+impl MultiStsdBsf {
+    fn new(input: &Stream, stsd: crate::avformat::StsdSwitch) -> Result<Option<Self>> {
+        let kind = match input.codec_id {
+            CodecId::H264 if input.extradata.first() == Some(&1) => {
+                let (state, _) =
+                    crate::avformat::decoder::bsf::h264::H264Mp4ToAnnexB::from_extradata(
+                        &input.extradata,
+                    )
+                    .map_err(|_| "无效的 avcC 参数集")?;
+                if !state.is_active() {
+                    return Ok(None);
+                }
+                MultiStsdBsfKind::Avc(state)
+            }
+            CodecId::Hevc
+                if input.extradata.len() >= 23
+                    && crate::avformat::decoder::bsf::hevc::is_hvcc(&input.extradata[..3]) =>
+            {
+                let cfg = crate::avformat::decoder::bsf::hevc::Config::parse(&input.extradata)
+                    .map_err(|_| "无效的 hvcC 参数集")?;
+                MultiStsdBsfKind::Hevc(cfg)
+            }
+            _ => return Ok(None),
+        };
+        let last_stsd_index = stsd.index_for_sample(0);
+        Ok(Some(Self {
+            kind,
+            stsd,
+            last_stsd_index,
+            sample_index: 0,
+        }))
+    }
+
+    fn filter(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let n = self.sample_index;
+        self.sample_index = n.saturating_add(1);
+        let idx = self.stsd.index_for_sample(n);
+        if idx != self.last_stsd_index {
+            if let Some(extra) = self.stsd.extradata_for_index(idx) {
+                match &mut self.kind {
+                    MultiStsdBsfKind::Avc(state) if extra.first() == Some(&1) => {
+                        state
+                            .update_extradata(extra)
+                            .map_err(|_| "无效的新 avcC 参数集")?;
+                    }
+                    MultiStsdBsfKind::Hevc(cfg)
+                        if extra.len() >= 23
+                            && crate::avformat::decoder::bsf::hevc::is_hvcc(&extra[..3]) =>
+                    {
+                        *cfg = crate::avformat::decoder::bsf::hevc::Config::parse(extra)
+                            .map_err(|_| "无效的新 hvcC 参数集")?;
+                    }
+                    _ => {}
+                }
+            }
+            self.last_stsd_index = idx;
+        }
+        match &mut self.kind {
+            MultiStsdBsfKind::Avc(state) => state
+                .filter(data)
+                .map_err(|_| "H.264 多配置样本转换失败".into()),
+            MultiStsdBsfKind::Hevc(cfg) => cfg
+                .convert(data)
+                .map_err(|_| "HEVC 多配置样本转换失败".into()),
+        }
+    }
+}
+
+fn normalize_sws_flags(flags: &str) -> Result<String> {
+    let trimmed = flags.trim_start_matches('+');
+    if trimmed.is_empty() {
+        return Err("-sws_flags 只支持单个 scale 的缩放选项".into());
+    }
+    let mut out = Vec::new();
+    let mut algos = 0usize;
+    for part in trimmed.split('+') {
+        match part {
+            "accurate_rnd" => {}
+            "bitexact" => out.push(part),
+            "bicubic" | "bilinear" | "neighbor" => {
+                algos += 1;
+                if algos > 1 {
+                    return Err("-sws_flags 只支持单个 scale 的缩放选项".into());
+                }
+                out.push(part);
+            }
+            _ => return Err("-sws_flags 只支持单个 scale 的缩放选项".into()),
+        }
+    }
+    if out.is_empty() {
+        Ok("bicubic".to_owned())
+    } else {
+        Ok(out.join("+"))
+    }
+}
+
 pub struct Video {
     packed: Option<rff_filter::FilterChain>,
     decoder: Box<dyn Decoder>,
+    multi_stsd: Option<MultiStsdBsf>,
     h264: bool,
     hevc: bool,
     encoder: Box<dyn Encoder>,
     // VP9 后端只接收像素，输出顺序号，不能直接当作容器时间戳。
     vp9_pts: Option<std::collections::VecDeque<i64>>,
     filters: Pipeline,
+    auto_scaler: Option<((u32, u32), PixelFormat, crate::filtergraph::scale::Scale)>,
+    auto_scale_flags: String,
+    auto_scale_left: bool,
+    target_size: (u32, u32),
+    allow_resize: bool,
     dual: Option<Box<dual::Dual>>,
     pub pending: bool,
     raw_planes: Option<vp9::Raw>,
@@ -181,7 +295,13 @@ impl Video {
         codec: CodecId,
         job: &Job,
         raw: bool,
+        stsd: Option<crate::avformat::StsdSwitch>,
     ) -> Result<(Self, Stream)> {
+        let multi_stsd = stsd
+            .filter(crate::avformat::StsdSwitch::is_multi)
+            .map(|s| MultiStsdBsf::new(input, s))
+            .transpose()?
+            .flatten();
         let nvenc = matches!(job.video.as_deref(), Some("h264_nvenc" | "hevc_nvenc"));
         let software = !nvenc
             && codec == CodecId::H264
@@ -192,6 +312,7 @@ impl Video {
         let direct = software
             && input.codec_id == CodecId::H264
             && job.xerror
+            && multi_stsd.is_none()
             && matches!(job.hwaccel.as_deref(), None | Some("auto" | "none"))
             && job.complex.is_none()
             && job.video_filter.is_empty()
@@ -200,7 +321,11 @@ impl Video {
         let encoder_bytes = direct
             .then(|| crate::avc_encoder::working_set(job, input))
             .transpose()?;
-        let avc = avc::Avc::transcode(input, job.xerror, encoder_bytes)?;
+        let multi_stsd_avc = matches!(
+            multi_stsd.as_ref().map(|m| &m.kind),
+            Some(MultiStsdBsfKind::Avc(_))
+        );
+        let avc = avc::Avc::transcode(input, job.xerror || multi_stsd_avc, encoder_bytes)?;
         let internal =
             avc.is_some() && matches!(job.hwaccel.as_deref(), None | Some("auto" | "none"));
         let source_format = avc
@@ -239,28 +364,34 @@ impl Video {
         encoder.configure(&job.vopts)?;
         encoder.set_color_range(input.color_range);
         let resize;
-        let spec = if job.sws_flags.as_deref() == Some("bitexact")
-            && raw_planes.is_some()
-            && job.video_filter.is_empty()
-        {
-            "null"
-        } else if let Some(flags) = &job.sws_flags {
-            if job.complex.is_some()
-                || !job.video_filter.starts_with("scale=")
-                || job.video_filter.contains([',', ';'])
-                || job.video_filter.contains("flags=")
-                || !flags
-                    .split('+')
-                    .all(|v| matches!(v, "bitexact" | "bicubic" | "bilinear" | "neighbor"))
-            {
+        let (spec, auto_scale_flags) = if let Some(flags) = &job.sws_flags {
+            let norm = normalize_sws_flags(flags)?;
+            if job.complex.is_some() {
                 return Err("-sws_flags 只支持单个 scale 的缩放选项".into());
             }
-            resize = format!("{}:flags={flags}", job.video_filter);
-            &resize
-        } else if job.video_filter.is_empty() {
-            "null"
+            if job.video_filter.is_empty() {
+                ("null", norm)
+            } else if job.video_filter.starts_with("scale=")
+                && !job.video_filter.contains([',', ';'])
+                && !job.video_filter.contains("flags=")
+            {
+                resize = format!("{}:flags={norm}", job.video_filter);
+                (resize.as_str(), norm)
+            } else {
+                return Err("-sws_flags 只支持单个 scale 的缩放选项".into());
+            }
         } else {
-            &job.video_filter
+            let spec = if job.video_filter.is_empty() {
+                "null"
+            } else {
+                &job.video_filter
+            };
+            let default_flags = if job.bitexact {
+                "bitexact".to_owned()
+            } else {
+                "bicubic".to_owned()
+            };
+            (spec, default_flags)
         };
         let simple;
         let graph = if let Some(graph) = &job.complex {
@@ -355,6 +486,7 @@ impl Video {
         Ok((
             Self {
                 decoder,
+                multi_stsd,
                 h264: !internal && validated_externally(input, job) == Some(CodecId::H264),
                 hevc: validated_externally(input, job) == Some(CodecId::Hevc),
                 dual,
@@ -366,6 +498,13 @@ impl Video {
                 encoder,
                 vp9_pts: (codec == CodecId::Vp9).then(std::collections::VecDeque::new),
                 filters,
+                auto_scaler: None,
+                auto_scale_flags,
+                auto_scale_left: matches!(input.codec_id, CodecId::H264 | CodecId::Hevc),
+                target_size: (input.width, input.height),
+                allow_resize: matches!(input.codec_id, CodecId::H264 | CodecId::Hevc)
+                    && job.complex.is_none()
+                    && matches!(job.video_filter.as_str(), "" | "null"),
                 packed,
                 tb: output.time_base,
                 input_tb: tb,
@@ -405,6 +544,10 @@ impl Video {
         }
     }
 
+    pub(crate) fn needs_raw_samples(&self) -> bool {
+        self.multi_stsd.is_some()
+    }
+
     pub fn process(&mut self, packet: Option<&Packet>) -> Result<Vec<Packet>> {
         if let Some(p) = packet {
             if self.done {
@@ -423,6 +566,15 @@ impl Video {
             if self.dual.is_none() && p.duration > 0 {
                 self.frame_duration = p.duration;
             }
+            let owned;
+            let p = if let Some(bsf) = &mut self.multi_stsd {
+                let mut converted = p.clone();
+                converted.data = bsf.filter(&p.data)?;
+                owned = converted;
+                &owned
+            } else {
+                p
+            };
             validate_packet(self.h264, self.hevc, p)?;
             if let Some(guard) = &mut self.vp9_guard {
                 guard.check(&p.data)?;
@@ -474,6 +626,33 @@ impl Video {
                     .checked_sub(self.start)
                     .ok_or("视频起始时间戳溢出")?,
             );
+            if self.allow_resize
+                && (frame.width, frame.height) != self.target_size
+                && matches!(
+                    frame.format,
+                    PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv444p
+                )
+            {
+                let src_size = (frame.width, frame.height);
+                let scaler = match &mut self.auto_scaler {
+                    Some((cached, cached_fmt, scaler))
+                        if *cached == src_size && *cached_fmt == frame.format =>
+                    {
+                        scaler
+                    }
+                    slot => {
+                        let created = crate::filtergraph::scale::Scale::new(
+                            src_size,
+                            self.target_size,
+                            frame.format,
+                            &self.auto_scale_flags,
+                            self.auto_scale_left,
+                        )?;
+                        &slot.insert((src_size, frame.format, created)).2
+                    }
+                };
+                frame = scaler.apply(&frame)?;
+            }
             if let Some(raw) = &mut self.raw_planes {
                 out.push(raw.packet(frame, self.index, self.tb, self.frame_duration)?);
                 self.frames += 1;
@@ -594,5 +773,27 @@ impl Video {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_sws_flags;
+
+    #[test]
+    fn normalize_sws_flags_accepts_bitexact_and_accurate_rnd() {
+        assert_eq!(normalize_sws_flags("bitexact").unwrap(), "bitexact");
+        assert_eq!(
+            normalize_sws_flags("+accurate_rnd+bitexact").unwrap(),
+            "bitexact"
+        );
+        assert_eq!(normalize_sws_flags("+accurate_rnd").unwrap(), "bicubic");
+        assert_eq!(
+            normalize_sws_flags("bilinear+bitexact").unwrap(),
+            "bilinear+bitexact"
+        );
+        for bad in ["", "+", "lanczos", "bicubic+bilinear", "bitexact+"] {
+            assert!(normalize_sws_flags(bad).is_err(), "{bad} should fail");
+        }
     }
 }

@@ -259,6 +259,49 @@ fn input_probed(
     Ok((inputs::framed(fmt, demux), mp4))
 }
 
+fn sync_multi_stsd_sps(stream: &mut Stream) {
+    match stream.codec_id {
+        CodecId::H264 if stream.extradata.first() == Some(&1) => {
+            if let Some(avcc) = rff_format::avc::parse_avcc(&stream.extradata) {
+                if let Ok(Some(desc)) = crate::video::avc::inspect(&avcc.headers_annexb) {
+                    (stream.width, stream.height) = desc.size;
+                    stream.pixel_format = Some(desc.format);
+                }
+                let saved_sar = stream.pixel_aspect;
+                let _ =
+                    crate::avformat::decoder::avc_sequence_with_delay(&avcc.headers_annexb, stream);
+                if saved_sar.is_some_and(|(n, d)| n > 0 && d > 0) {
+                    stream.pixel_aspect = saved_sar;
+                }
+            }
+        }
+        CodecId::Hevc
+            if stream.extradata.len() >= 23
+                && crate::avformat::decoder::bsf::hevc::is_hvcc(&stream.extradata[..3]) =>
+        {
+            if let Some(hvcc) = rff_format::hvc::parse_hvcc(&stream.extradata)
+                && let Ok(Some((sps, fmt))) =
+                    crate::avformat::decoder::check_hevc_sequence(&hvcc.headers_annexb, true)
+            {
+                (stream.width, stream.height) = sps.output_size();
+                stream.pixel_format = Some(fmt);
+                if stream.pixel_aspect.is_none_or(|(n, d)| n == 0 || d == 0) {
+                    let sar = sps
+                        .vui
+                        .as_ref()
+                        .filter(|v| v.sar_width > 0 && v.sar_height > 0)
+                        .map(|v| (u32::from(v.sar_width), u32::from(v.sar_height)))
+                        .or_else(|| coded::hevc_vui_sar(&hvcc.headers_annexb));
+                    if let Some(sar) = sar {
+                        stream.pixel_aspect = Some(sar);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 enum Mode {
     Copy {
         begin: i64,
@@ -295,7 +338,7 @@ impl Channel {
         index: usize,
         fmt: &str,
         demux: &mut dyn Demuxer,
-        stsd: Option<crate::avformat::StsdSwitch>,
+        mut stsd: Option<crate::avformat::StsdSwitch>,
         timing: &Timing,
     ) -> Result<Self> {
         let mut audio_shift = 0;
@@ -481,6 +524,7 @@ impl Channel {
                 codec,
                 job,
                 checksum::Kind::parse(fmt).is_some(),
+                stsd.take(),
             )?;
             (Mode::Video(Box::new(v)), o)
         } else {
@@ -538,7 +582,9 @@ impl Channel {
             superframes,
             annex: if name == "copy" && video {
                 coded::Syntax::from_format(fmt)
-                    .map(|syntax| coded::AnnexB::new(syntax, job, stream, stsd).map(Box::new))
+                    .map(|syntax| {
+                        coded::AnnexB::new(syntax, job, stream, stsd.take()).map(Box::new)
+                    })
                     .transpose()?
             } else {
                 None
@@ -895,8 +941,10 @@ fn execute(mut job: Job) -> Result<()> {
     };
     let mut streams = demux.read_header()?;
     job.access.header(&streams)?;
-    // 对齐上游 mov_read_header：多 stsd 输入首样本引用非首条目时同步更新流 extradata。
+    // 对齐上游 mov_read_header：多 stsd 输入首样本引用非首条目时同步更新流 extradata；
+    // 解码多 stsd 的 H.264/HEVC 时以首样本有效 SPS 的尺寸和 SAR 为准，避免容器头旧尺寸覆盖。
     if mp4 && !stsd_tracks.is_empty() {
+        let decode_video = job.video.as_deref() != Some("copy");
         for stream in &mut streams {
             if let Some(stsd) = stsd_tracks.get(stream.index)
                 && stsd.is_multi()
@@ -906,6 +954,9 @@ fn execute(mut job: Job) -> Result<()> {
                     && let Some(extra) = stsd.extradata_for_index(first_idx)
                 {
                     stream.extradata = extra.to_vec();
+                }
+                if decode_video {
+                    sync_multi_stsd_sps(stream);
                 }
             }
         }
@@ -1033,12 +1084,18 @@ fn execute(mut job: Job) -> Result<()> {
     if channels.is_empty() {
         return Err("剪切范围内没有可写样本".into());
     }
-    if job.dct_opts
-        && !used_pixels
-        && channels
-            .iter()
-            .any(|c| !matches!(c.mode, Mode::Copy { .. }))
-    {
+    let allow_dct_decode = channels.iter().all(|c| match c.mode {
+        Mode::Copy { .. } => true,
+        Mode::Video(_) => {
+            c.output.codec_id == CodecId::RawVideo
+                && matches!(
+                    streams[c.source].codec_id,
+                    CodecId::H264 | CodecId::Hevc | CodecId::Vp9
+                )
+        }
+        Mode::Audio(_) => false,
+    });
+    if job.dct_opts && !used_pixels && !allow_dct_decode {
         return Err("暂不支持该输入输出组合的像素参数".into());
     }
     if let Some(spec) = job.generic_bsf.as_deref()
@@ -1120,8 +1177,11 @@ fn execute(mut job: Job) -> Result<()> {
             c.output.extradata.len() >= 23
                 && crate::avformat::decoder::bsf::hevc::is_hvcc(&c.output.extradata[..3])
         });
-    if (need_raw_h264 || need_raw_hevc)
-        && job.video.as_deref() == Some("copy")
+    let need_raw_decode = channels
+        .iter()
+        .any(|c| matches!(&c.mode, Mode::Video(v) if v.needs_raw_samples()));
+    if (((need_raw_h264 || need_raw_hevc) && job.video.as_deref() == Some("copy"))
+        || need_raw_decode)
         && !demux.set_raw_samples(true)
     {
         return Err("无法取得原始 AVC/HEVC 样本".into());
