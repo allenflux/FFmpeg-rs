@@ -436,6 +436,7 @@ fn wave_format(s: &Stream) -> rff_core::Result<(u16, u16)> {
         (CodecId::PcmAlaw, _) => Ok((6, 8)),
         (CodecId::PcmMulaw, _) => Ok((7, 8)),
         (CodecId::Pcm, Some(SampleFormat::F32)) => Ok((3, 32)),
+        (CodecId::Pcm, Some(SampleFormat::F64)) => Ok((3, 64)),
         (
             CodecId::Pcm,
             Some(
@@ -443,8 +444,6 @@ fn wave_format(s: &Stream) -> rff_core::Result<(u16, u16)> {
                 @ (SampleFormat::U8 | SampleFormat::S16 | SampleFormat::S24 | SampleFormat::S32),
             ),
         ) => Ok((1, fmt.bytes_per_sample() as u16 * 8)),
-        _ => Err(Error::unsupported(
-            "WAV 需要交错整数、单精度浮点或 G.711 音频",
-        )),
+        _ => Err(Error::unsupported("WAV 需要交错整数、浮点或 G.711 音频")),
     }
 }

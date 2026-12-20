@@ -69,6 +69,7 @@ mod details;
 pub(super) use details::display;
 mod flv;
 mod frame;
+mod headers;
 mod input;
 mod raw;
 mod sdp;
@@ -180,6 +181,13 @@ impl<'a, W: Write> Events<'a, W> {
         }
         self.out.write_all(b"}\n")
     }
+}
+
+// 每个包独立计算摘要，不保留上一个包的状态，也不需要构造十六进制转储。
+fn data_hash(initial: &crate::hashes::DigestState, data: &[u8]) -> String {
+    let mut state = initial.clone();
+    state.update(data);
+    format!("{}:{}", state.name(), state.hex())
 }
 
 // 每行 16 字节，十六进制部分按两个字节成组，右栏只输出可打印的 ASCII。
@@ -307,7 +315,7 @@ fn scan(
     };
     let mut remaining = interval.packets.unwrap_or(u64::MAX);
     while remaining != 0 {
-        let Some((packet, mut info)) = source.next()? else {
+        let Some((mut packet, mut info)) = source.next()? else {
             break;
         };
         let i = packet.stream_index;
@@ -351,10 +359,7 @@ fn scan(
             counts[i].packets = counts[i].packets.saturating_add(1);
         }
         if opts.packet.enabled() {
-            let mut row = info.packet(s, opts);
-            if opts.show_data && opts.packet.entries.contains("data") {
-                row.add("data", dump(&packet.data, opts)?);
-            }
+            let row = info.packet(s, opts, &packet.data)?;
             events.emit(info.serial, "packet", row)?;
         }
         if let Some(dec) = &mut readers[i] {
@@ -364,6 +369,7 @@ fn scan(
                 info.skip = discard[i].min(n);
                 discard[i] = discard[i].saturating_sub(n);
             }
+            source.prepare_decode(&mut packet)?;
             dec.submit(s, Some((&packet, info)), events, &mut counts[i])?;
         }
     }
@@ -384,6 +390,12 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         Ok(e) => *e,
         Err(e) => io::Error::other(e.to_string()),
     })?;
+    if opts.no_parse {
+        if opts.forced != Some("aac") {
+            return Err(invalid("noparse 当前需要显式指定 ADTS AAC 输入"));
+        }
+        return audio_timing::no_parse(file, opts, out);
+    }
     if opts.forced == Some("sdp") {
         sdp::inspect(file, opts)?.write(opts, out)?;
         return Ok(0);
@@ -391,6 +403,11 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
     if let Some(report) = signature::inspect(&mut file, opts)? {
         report.write(opts, out)?;
         return Ok(0);
+    }
+    if headers::enabled(opts)
+        && let Some(codec) = headers::detect(&mut file, opts)?
+    {
+        return headers::elementary(file, codec, opts, out);
     }
     // 必须在两条探测路径分流之前验证，不得经由备用读取器绕过白名单。
     if opts.access.restricted_format() && opts.forced.is_none() {
@@ -436,6 +453,7 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         .any(|key| opts.stream.entries.contains(key));
     if opts.forced.is_none()
         && !opts.show_data
+        && opts.data_hash.is_none()
         && !wants_audio
         && !packets
         && !details
@@ -481,6 +499,12 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
             }
         }
     };
+    if headers::enabled(opts)
+        && let [i] = source.selected.as_slice()
+        && matches!(source.streams[*i].codec_id, CodecId::H264 | CodecId::Hevc)
+    {
+        return headers::container(source, opts, out);
+    }
     let mut counts = vec![Counts::default(); source.streams.len()];
     details::metadata(&mut source, opts, &mut report, &movie)?;
     let mut events = Events::new(opts, out)?;
@@ -523,6 +547,9 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
             }
         }
     }
+    if let Some(ts) = &source.ts {
+        transport::complete(&source, ts, opts, &mut report)?;
+    }
     for (&i, row) in source.selected.iter().zip(&mut report.streams) {
         let stat = counts[i];
         let section = &opts.stream.entries;
@@ -532,7 +559,12 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
             .position(|(key, _)| {
                 matches!(
                     *key,
-                    "extradata_size" | "disposition" | "tags" | "side_data_list"
+                    "extradata"
+                        | "extradata_size"
+                        | "extradata_hash"
+                        | "disposition"
+                        | "tags"
+                        | "side_data_list"
                 )
             })
             .unwrap_or(row.0.len());

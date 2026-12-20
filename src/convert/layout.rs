@@ -942,6 +942,28 @@ unsafe extern "C" fn av_channel_layout_describe_bprint(
     }
 }
 
+// 命令行路由仅保留声道编号与显示名称，解析过程不把自定义映射表的指针交给调用者。
+pub(crate) fn audio_routes(text: &str) -> Option<(Vec<i32>, String)> {
+    let mut layout = parse(text, false).ok()?;
+    // SAFETY: 布局由本次解析独占，视图在释放前已经转换为自有数据。
+    unsafe {
+        let result = View::get(&layout)
+            .filter(|_| (1..=64).contains(&layout.nb_channels))
+            .and_then(|view| {
+                let channels = (0..layout.nb_channels as usize)
+                    .map(|i| view.channel(i).max(-1))
+                    .collect();
+                Some((channels, view.describe().ok()?))
+            });
+        av_channel_layout_uninit(&mut layout);
+        result
+    }
+}
+
+pub(crate) fn audio_route_label(id: i32) -> String {
+    channel_name(if id < 0 { UNKNOWN } else { id }, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -198,6 +198,173 @@ pub(crate) fn mp3_padding(head: &[u8]) -> Option<u32> {
     itunes_padding(&id3[pos + name.len()..]).map(|n| n + 529)
 }
 
+// 关闭解析器时直接按 ADTS 帧长输出，保留 CRC 与完整帧头。即使流从上一帧
+// 中间开始，也只在有界前缀内重新同步。尾部 ID3v1 不属于音频帧。
+pub(super) fn no_parse(mut file: File, opts: &Options, out: &mut impl Write) -> io::Result<i32> {
+    use symphonia::core::meta::MetadataReader;
+    if opts.frame.enabled() || opts.count_frames || !opts.intervals.is_empty() {
+        return Err(invalid("未实现 ADTS noparse 解码或区间定位"));
+    }
+    opts.access.count(1)?;
+    let size = file.metadata()?.len();
+    let mut head = [0u8; 10];
+    file.read_exact(&mut head)?;
+    let start = id3_len(&head).ok_or_else(|| invalid("无效的 ID3v2 长度"))? as u64;
+    let mut end = size;
+    let mut tags = Vec::new();
+    if size >= 128 {
+        file.seek(SeekFrom::End(-128))?;
+        let mut buf = [0; 128];
+        file.read_exact(&mut buf)?;
+        if buf.starts_with(b"TAG") {
+            end -= 128;
+            let input = MediaSourceStream::new(Box::new(io::Cursor::new(buf)), Default::default());
+            let mut reader =
+                symphonia::default::meta::Id3v1Reader::try_new(input, Default::default())
+                    .map_err(invalid)?;
+            for tag in &reader.read_all().map_err(invalid)?.revision.media.tags {
+                let mut k = tag.raw.key.to_lowercase();
+                if k == "year" {
+                    k = "date".to_string();
+                }
+                if let RawValue::String(s) = &tag.raw.value
+                    && !s.trim_end().is_empty()
+                    && opts.format.tags.contains(&k)
+                {
+                    tags.push((k, s.trim_end().to_string()));
+                }
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let cap = (end.saturating_sub(start) as usize)
+        .min(65536)
+        .min(crate::limits::memory_bytes() / 64);
+    opts.access.allocation(cap)?;
+    let mut prefix = vec![0; cap];
+    file.read_exact(&mut prefix)?;
+    let (shift, header) = prefix
+        .windows(7)
+        .enumerate()
+        .find_map(|(i, h)| {
+            let v = parse_adts(h).ok()?;
+            (v.frame_length > v.header_len).then_some((i, v))
+        })
+        .ok_or_else(|| invalid("未找到 ADTS 同步字"))?;
+    let offset = start + shift as u64;
+    let (mut reader, _) = AdtsReader::open(file, offset)?;
+    let stream = &reader.stream.clone();
+    opts.access.header(std::slice::from_ref(stream))?;
+    let mut report = Report::default();
+    let mut events = Events::new(opts, out)?;
+    let mut count = 0u64;
+    if opts.select.matches("audio", &mut 0) {
+        if opts.count_packets || opts.packet.enabled() {
+            while reader.next_pos < end {
+                let p = reader.read_packet().map_err(invalid)?;
+                if reader.next_pos > end {
+                    return Err(invalid("ADTS 包跨过音频结束位置"));
+                }
+                count += 1;
+                if opts.packet.enabled() {
+                    let mut info = Info::new(&p, stream, Some(reader.pos), p.data.len());
+                    info.key = true;
+                    events.write_row("packet", info.packet(stream, opts, &p.data)?)?;
+                }
+            }
+        }
+        if opts.stream.enabled() {
+            let mut row = Row::default();
+            row.add("index", 0);
+            row.add("codec_name", "aac");
+            if !opts.bitexact {
+                row.add("codec_long_name", "AAC (Advanced Audio Coding)");
+            }
+            if opts.bitexact {
+                row.add("profile", header.object_type - 1);
+            } else {
+                row.add(
+                    "profile",
+                    ["Main", "LC", "SSR", "LTP"][usize::from(header.object_type - 1)],
+                );
+            }
+            row.add("level", -99);
+            row.add("codec_type", "audio");
+            row.add("codec_tag_string", "[0][0][0][0]");
+            row.add("codec_tag", "0x0000");
+            row.add(
+                "mime_codec_string",
+                format!("mp4a.40.{}", header.object_type),
+            );
+            row.add("sample_fmt", "fltp");
+            row.add("sample_rate", stream.sample_rate.to_string());
+            row.add("channels", stream.channels);
+            row.add(
+                "channel_layout",
+                match stream.channels {
+                    1 => "mono",
+                    2 => "stereo",
+                    3 => "3.0",
+                    4 => "4.0",
+                    5 => "5.0",
+                    6 => "5.1",
+                    8 => "7.1",
+                    _ => "unknown",
+                },
+            );
+            row.add("bits_per_sample", 0);
+            row.add("initial_padding", 0);
+            row.add("seek_preroll", preroll(stream, "aac", false));
+            row.add("id", Value::Null);
+            row.add("r_frame_rate", "0/0");
+            row.add("avg_frame_rate", "0/0");
+            row.add("time_base", stream.time_base.to_string());
+            for k in [
+                "start_pts",
+                "start_time",
+                "duration_ts",
+                "duration",
+                "bit_rate",
+                "max_bit_rate",
+                "bits_per_raw_sample",
+                "nb_frames",
+                "nb_read_frames",
+            ] {
+                row.add(k, Value::Null);
+            }
+            row.add("nb_read_packets", (count > 0).then(|| count.to_string()));
+            let flags = DISPOSITIONS
+                .into_iter()
+                .filter(|k| opts.stream.disposition.contains(k))
+                .map(|k| (k.to_string(), json!(0)))
+                .collect();
+            row.finish(&opts.stream, Map::new(), flags);
+            report.streams.push(row);
+        }
+    }
+    let mut fmt = Row::default();
+    fmt.add("filename", opts.filename());
+    fmt.add("nb_streams", 1);
+    fmt.add("nb_programs", 0);
+    fmt.add("nb_stream_groups", 0);
+    fmt.add("format_name", "aac");
+    if !opts.bitexact {
+        fmt.add("format_long_name", "raw ADTS AAC (Advanced Audio Coding)");
+    }
+    fmt.add("start_time", Value::Null);
+    fmt.add("duration", Value::Null);
+    fmt.add("size", size.to_string());
+    fmt.add("bit_rate", Value::Null);
+    fmt.add("probe_score", 0);
+    fmt.finish(&opts.format, Map::new(), Map::new());
+    for (k, v) in tags {
+        add_tag(&mut fmt, &k, &v, opts);
+    }
+    report.format = Some(fmt);
+    events.finish(report)?;
+    Ok(0)
+}
+
 pub(crate) struct AdtsReader<F: Read + Seek + Send> {
     reader: BufReader<F>,
     start: u64,
@@ -307,6 +474,8 @@ impl<F: Read + Seek + Send> Demuxer for AdtsReader<F> {
         data.truncate(filled);
         self.next_pos = self.next_pos.saturating_add(data.len() as u64);
         let mut packet = Packet::from_data(0, data);
+        packet.time_base = self.stream.time_base;
+        packet.flags.keyframe = true;
         packet.pts = Some(self.next);
         packet.dts = packet.pts;
         packet.duration =

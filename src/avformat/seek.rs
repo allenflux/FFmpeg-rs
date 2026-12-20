@@ -295,6 +295,14 @@ impl Input {
         if stream == -1 {
             w = w.convert(base)?;
         }
+        if let Source::Wave(reader) = &mut self.demux {
+            reader.seek(w.ts)?;
+            if let Some(state) = self.tracks[0].stream.aux.as_mut() {
+                state.flush();
+            }
+            self.clear_packets();
+            return Ok(());
+        }
         if let Source::Ogg(reader) = &mut self.demux {
             reader.seek(w.min, w.ts, w.max, false, flags & PREROLL != 0);
             self.clear_packets();

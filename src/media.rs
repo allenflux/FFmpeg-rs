@@ -1,7 +1,9 @@
 //! 转码、裁剪和流复制共享同一条读包、分发、排空、封装路径。
 pub(crate) mod adts;
+pub(crate) mod afgraph;
 mod amix;
 mod annexb;
+mod au;
 mod checksum;
 mod coded;
 mod concat;
@@ -17,10 +19,14 @@ mod openexr;
 pub(crate) mod pixels;
 mod psd;
 pub(crate) mod raw;
+pub(crate) mod scc;
 mod sine;
 mod staging;
 mod still;
+pub(crate) mod subtitles;
 mod testsrc2;
+pub(crate) mod trim;
+mod wavpack;
 use staging::Staging;
 pub(crate) mod webm;
 use crate::avformat::audio_seek::{self, Timing};
@@ -194,6 +200,9 @@ fn input_probed(
     if job.raw.fps.is_some() && job.input_fmt.as_deref() != Some("image2") {
         return Err("输入帧率只适用于裸视频和图片序列".into());
     }
+    if matches!(job.input_fmt.as_deref(), None | Some("wv")) && head[..n].starts_with(b"wvpk") {
+        return Ok((wavpack::open(file, job)?, false));
+    }
     if let Some(format) = crate::audio::adpcm::detect(job.input_fmt.as_deref(), &head[..n]) {
         job.access.format(format)?;
         return Ok((
@@ -209,6 +218,18 @@ fn input_probed(
         timing.sbr = sbr;
         timing.format = Some("aac");
         return Ok((Box::new(reader), false));
+    }
+    if job.input_fmt.as_deref() == Some("au")
+        || (job.input_fmt.is_none() && head[..n].starts_with(b".snd"))
+    {
+        job.access.format("au")?;
+        return Ok((crate::avformat::wave::au(file, &head[..n])?, false));
+    }
+    if job.input_fmt.as_deref() == Some("nut")
+        || (job.input_fmt.is_none() && head[..n].starts_with(b"nut/multimedia container\0"))
+    {
+        job.access.format("nut")?;
+        return Ok((nut::pcm::open(file)?, false));
     }
     let fmt = job
         .input_fmt
@@ -251,7 +272,10 @@ fn input_probed(
     let mp4 = matches!(fmt, "mp4" | "mov");
     if mp4 {
         *stsd_tracks = crate::avformat::mp4_stsd_tracks(&mut file, &job.access)?;
-        if !job.no_audio && job.audio.as_deref() != Some("copy") {
+        if !job.no_audio
+            && (job.audio.as_deref() != Some("copy")
+                || job.audio_bsf.as_deref().is_some_and(trim::handles))
+        {
             let len = file.metadata()?.len();
             timing.init(fmt, &mut file, &head[..n], len)?;
         }
@@ -265,9 +289,17 @@ fn input_probed(
         return Err(format!("{fmt} 输入超过缓冲预算").into());
     }
     let demux = reg.open_demuxer_seekable(fmt, Box::new(BufReader::new(file)))?;
+    if fmt == "wav" {
+        return Ok((afgraph::wave(demux, job.input_max_size), false));
+    }
     if fmt == "yuv4mpegpipe" {
         return Ok((inputs::y4m(demux, &head[..n])?, false));
     }
+    let demux = if fmt == "matroska" && !job.no_audio {
+        wavpack::matroska(demux, &head[..n], job)?
+    } else {
+        demux
+    };
     Ok((inputs::framed(fmt, demux), mp4))
 }
 
@@ -340,6 +372,7 @@ struct Channel {
     superframes: Option<crate::video::vp9::Superframes>,
     annex: Option<Box<coded::AnnexB>>,
     adts_to_asc: bool,
+    trim: Option<trim::Chain>,
 }
 
 impl Channel {
@@ -379,9 +412,11 @@ impl Channel {
             job.audio.as_deref().unwrap_or(match fmt {
                 "null" | "avi" | "wav" | "s16le" => "pcm_s16le",
                 "f32le" => "pcm_f32le",
+                "f64le" => "pcm_f64le",
                 "u8" => "pcm_u8",
+                "s8" => "pcm_s8",
                 "alaw" => "pcm_alaw",
-                "mulaw" => "pcm_mulaw",
+                "mulaw" | "au" => "pcm_mulaw",
                 "s24le" => "pcm_s24le",
                 "s32le" => "pcm_s32le",
                 f if checksum::Kind::parse(f).is_some() => "pcm_s16le",
@@ -410,7 +445,10 @@ impl Channel {
                     None
                 }
             } else if let Some(spec) = effective_video_bsf {
-                if spec == "null" || (job.video_bsf.is_none() && spec == "aac_adtstoasc") {
+                if spec == "null"
+                    || trim::handles(spec)
+                    || (job.video_bsf.is_none() && spec == "aac_adtstoasc")
+                {
                     None
                 } else if stream.codec_id != CodecId::Vp9 || name != "copy" {
                     return Err("视频位流滤镜与编码或封装不匹配".into());
@@ -434,6 +472,7 @@ impl Channel {
                     }
                     true
                 }
+                Some(v) if trim::handles(v) => false,
                 Some(_) if job.audio_bsf.is_some() => {
                     return Err(CliFailure(-22, "无效或暂不支持的位流滤镜参数").into());
                 }
@@ -555,17 +594,25 @@ impl Channel {
                 "mp3" | "libmp3lame" => CodecId::Mp3,
                 "pcm_alaw" => CodecId::PcmAlaw,
                 "pcm_mulaw" => CodecId::PcmMulaw,
-                "pcm_s16le" | "pcm_f32le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8" => {
+                "pcm_s16le" | "pcm_f32le" | "pcm_f64le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8"
+                | "pcm_s8" => {
                     opts.set(
                         "sample_fmt",
                         match name {
                             "pcm_f32le" => "flt",
-                            "pcm_u8" => "u8",
+                            "pcm_f64le" => "dbl",
+                            "pcm_s8" | "pcm_u8" => "u8",
                             "pcm_s24le" => "s24",
                             "pcm_s32le" => "s32",
                             _ => "s16",
                         },
                     );
+                    CodecId::Pcm
+                }
+                _ if matches!(fmt, "nut" | "au")
+                    && let Some(spec) = nut::pcm::Spec::parse(name) =>
+                {
+                    opts.set("sample_fmt", spec.sample_fmt());
                     CodecId::Pcm
                 }
                 _ => return Err(format!("不支持音频编码器 {name}").into()),
@@ -602,6 +649,13 @@ impl Channel {
                 None
             },
             adts_to_asc,
+            trim: trim::Chain::new(
+                job,
+                stream,
+                name == "copy",
+                fmt,
+                timing.copy_padding(stream.index),
+            )?,
             output,
             mode,
             written: 0,
@@ -668,6 +722,8 @@ impl Channel {
                 p.pts = p.pts.map(|n| n.saturating_sub(*shift));
                 p.dts = p.dts.map(|n| n.saturating_sub(*shift));
                 p.stream_index = self.output.index;
+                // 输入包的时间戳始终在轨道时间基中，部分解复用器会保留默认毫秒标签。
+                p.time_base = self.output.time_base;
                 if let Some(filter) = &mut self.annex
                     && !filter.process(&mut p)?
                 {
@@ -714,6 +770,19 @@ impl Channel {
             packet.pts = packet.pts.map(|v| v.saturating_add(self.audio_shift));
             packet.dts = packet.dts.map(|v| v.saturating_add(self.audio_shift));
         }
+        if let Some(filter) = &mut self.trim {
+            if !filter.apply(&mut packet)? {
+                self.copy_done |= filter.ended();
+                return Ok(());
+            }
+            for p in filter.take_preroll() {
+                if mux.full() {
+                    return Ok(());
+                }
+                mux.write_packet(p)?;
+                self.written += 1;
+            }
+        }
         if let Some(edit) = &mut self.edit {
             edit.observe(&mut packet)
         }
@@ -751,6 +820,22 @@ fn adts_header(s: &Stream, size: usize) -> rff_core::Result<[u8; 7]> {
         0xfc,
     ])
 }
+// PCM 内部按无符号八位存储，写入有符号裸流时只翻转符号位。
+struct SignedBytes(Box<dyn Write + Send>);
+impl Write for SignedBytes {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut temp = [0; 4096];
+        let n = buf.len().min(temp.len());
+        for (t, b) in temp.iter_mut().zip(buf) {
+            *t = b ^ 128;
+        }
+        self.0.write(&temp[..n])
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 struct Elementary {
     writer: Box<dyn Write + Send>,
     adts: bool,
@@ -833,6 +918,12 @@ fn seek_input(
 fn execute(mut job: Job) -> Result<()> {
     let md5 = checksum::Md5Writer::open(&mut job);
     job.access.start(&job.input, job.input_fmt.as_deref())?;
+    if scc::detect(&job)? {
+        return scc::execute(&job, md5);
+    }
+    if subtitles::detect(&job)? {
+        return subtitles::execute(&job, md5);
+    }
     if job.input_fmt.is_none() && job.raw.pgmyuv {
         job.access.format("image2")?;
     }
@@ -850,6 +941,7 @@ fn execute(mut job: Job) -> Result<()> {
         },
         "null" => "null",
         "nut" => "nut",
+        "au" => "au",
         f if coded::elementary::Format::parse(f).is_some()
             && job.video.as_deref() == Some("copy") =>
         {
@@ -862,11 +954,13 @@ fn execute(mut job: Job) -> Result<()> {
         f if checksum::Kind::parse(f).is_some() => f,
         "s16le" => "s16le",
         "u8" => "u8",
+        "s8" => "s8",
         "alaw" => "alaw",
         "mulaw" => "mulaw",
         "s24le" => "s24le",
         "s32le" => "s32le",
         "f32le" => "f32le",
+        "f64le" => "f64le",
         "ipod" | "m4a" => "mp4",
         s => {
             reg.by_name(s)
@@ -884,6 +978,9 @@ fn execute(mut job: Job) -> Result<()> {
             && !matches!(fmt, "framehash" | "framemd5" | "streamhash" | "hash"))
     {
         return Err("校验参数与输出格式不匹配".into());
+    }
+    if job.audio_graph.is_some() {
+        return afgraph::run(job, fmt, md5);
     }
     if job.audio_mix.is_some() {
         return amix::run(job, fmt);
@@ -914,13 +1011,16 @@ fn execute(mut job: Job) -> Result<()> {
     let audio_only = matches!(
         fmt,
         "wav"
+            | "au"
             | "mp3"
             | "adts"
             | "s16le"
             | "s24le"
             | "s32le"
             | "f32le"
+            | "f64le"
             | "u8"
+            | "s8"
             | "alaw"
             | "mulaw"
             | "flac"
@@ -983,7 +1083,8 @@ fn execute(mut job: Job) -> Result<()> {
     }
     if mp4
         && !job.no_audio
-        && job.audio.as_deref() != Some("copy")
+        && (job.audio.as_deref() != Some("copy")
+            || job.audio_bsf.as_deref().is_some_and(trim::handles))
         && let Some(index) = demux.sample_index()
     {
         for stream in &mut streams {
@@ -1113,7 +1214,8 @@ fn execute(mut job: Job) -> Result<()> {
                     CodecId::H264 | CodecId::Hevc | CodecId::Vp9
                 )
         }
-        Mode::Audio(_) => false,
+        // 视频用的 -idct/-dct 不影响音频编码，允许复用同一组全局参数。
+        Mode::Audio(_) => true,
     });
     if job.dct_opts && !used_pixels && !allow_dct_decode {
         return Err("暂不支持该输入输出组合的像素参数".into());
@@ -1122,7 +1224,7 @@ fn execute(mut job: Job) -> Result<()> {
         && spec != "null"
         && !channels
             .iter()
-            .any(|c| c.output.media_type == MediaType::Video || c.adts_to_asc)
+            .any(|c| c.output.media_type == MediaType::Video || c.adts_to_asc || c.trim.is_some())
     {
         return Err(CliFailure(-22, "无效或暂不支持的位流滤镜参数").into());
     }
@@ -1200,7 +1302,15 @@ fn execute(mut job: Job) -> Result<()> {
     let need_raw_decode = channels
         .iter()
         .any(|c| matches!(&c.mode, Mode::Video(v) if v.needs_raw_samples()));
-    if (((need_raw_h264 || need_raw_hevc) && job.video.as_deref() == Some("copy"))
+    // MOV 中的校验输出保留长度前缀和容器外带的参数集。解码和 Annex B 输出仍使用各自的转换。
+    let copy_samples = mp4
+        && checksum::Kind::parse(fmt).is_some()
+        && channels.iter().any(|ch| {
+            matches!(ch.mode, Mode::Copy { video: true, .. })
+                && matches!(ch.output.codec_id, CodecId::H264 | CodecId::Hevc)
+        });
+    if (copy_samples
+        || ((need_raw_h264 || need_raw_hevc) && job.video.as_deref() == Some("copy"))
         || need_raw_decode)
         && !demux.set_raw_samples(true)
     {
@@ -1274,6 +1384,7 @@ fn execute(mut job: Job) -> Result<()> {
         })
     };
     // -fs 计入 WAV 的 LIST/INFO、扩展格式等头部字节，使用与管道相同的布局。
+    let au_file = fmt == "au" && md5.is_none();
     let wave_file = fmt == "wav"
         && md5.is_none()
         && !pipe
@@ -1329,8 +1440,25 @@ fn execute(mut job: Job) -> Result<()> {
             destination,
             effective_video_bsf == Some("vp9_metadata"),
         ))
+    } else if fmt == "au" {
+        if job.audio.as_deref().is_some_and(|name| {
+            !matches!(
+                name,
+                "pcm_s8"
+                    | "pcm_s16be"
+                    | "pcm_s24be"
+                    | "pcm_s32be"
+                    | "pcm_f32be"
+                    | "pcm_f64be"
+                    | "pcm_mulaw"
+                    | "pcm_alaw"
+            )
+        }) {
+            return Err("AU 仅支持大端 PCM 或 G.711 编码".into());
+        }
+        Box::new(au::Writer::new(sink()?))
     } else if fmt == "nut" {
-        Box::new(nut::RawVideo::new(sink()?, &job)?)
+        Box::new(nut::Writer::new(sink()?, &job)?)
     } else if let Some(kind) = checksum::Kind::parse(fmt) {
         let writer = sink()?;
         Box::new(checksum::Output::new(
@@ -1346,13 +1474,22 @@ fn execute(mut job: Job) -> Result<()> {
         reg.open_muxer(fmt, meter.sink(rff_io::create(label)?))?
     } else if matches!(
         fmt,
-        "adts" | "s16le" | "s24le" | "s32le" | "f32le" | "u8" | "alaw" | "mulaw"
+        "adts" | "s16le" | "s24le" | "s32le" | "f32le" | "f64le" | "s8" | "u8" | "alaw" | "mulaw"
     ) || (fmt == "wav" && (pipe || md5.is_some()))
         || wave_file
     {
+        if (job.audio.as_deref() == Some("pcm_s8") && fmt != "s8")
+            || (fmt == "s8" && job.audio.as_ref().is_some_and(|a| a != "pcm_s8"))
+        {
+            return Err("有符号 8 位裸音频需要 pcm_s8 编码".into());
+        }
         let writer = sink()?;
         Box::new(Elementary {
-            writer,
+            writer: if fmt == "s8" {
+                Box::new(SignedBytes(writer))
+            } else {
+                writer
+            },
             adts: fmt == "adts",
             wave: (fmt == "wav").then_some((job.bitexact, wave_file)),
             codec: match fmt {
@@ -1370,10 +1507,11 @@ fn execute(mut job: Job) -> Result<()> {
                 _ => CodecId::Pcm,
             },
             pcm: match fmt {
-                "u8" => rff_core::SampleFormat::U8,
+                "s8" | "u8" => rff_core::SampleFormat::U8,
                 "s24le" => rff_core::SampleFormat::S24,
                 "s32le" => rff_core::SampleFormat::S32,
                 "f32le" => rff_core::SampleFormat::F32,
+                "f64le" => rff_core::SampleFormat::F64,
                 _ => rff_core::SampleFormat::S16,
             },
             stream: None,
@@ -1551,7 +1689,14 @@ fn execute(mut job: Job) -> Result<()> {
         let audio_empty = streams[ch.source].media_type == MediaType::Audio
             && streams[ch.source].nb_frames == Some(0)
             && streams[ch.source].duration == Some(0);
-        if ch.written == 0 && !raw_empty && !full && !empty_copy && !signal_empty && !audio_empty {
+        if ch.written == 0
+            && ch.trim.is_none()
+            && !raw_empty
+            && !full
+            && !empty_copy
+            && !signal_empty
+            && !audio_empty
+        {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }
     }
@@ -1581,6 +1726,9 @@ fn execute(mut job: Job) -> Result<()> {
         }
         if relocate {
             rff_format_mp4::faststart_in_place(&mut &file)?;
+        }
+        if au_file {
+            au::finish(&file)?;
         }
         if wave_file {
             mux::finish_wave(&file, &channels[0].output, job.bitexact)?;

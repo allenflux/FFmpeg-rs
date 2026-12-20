@@ -169,6 +169,101 @@ fn raw_sample_index(index: &dyn SampleIndex, stream: usize, edited_n: u64, offse
     edited_n
 }
 
+// 带重排的可变帧率视频，STTS 存的是解码间隔。与 mov_update_sample_durations
+// 一致，只有完整的显示时间序列能推导出有效间隔时才替换整张表。
+#[derive(Default)]
+pub(crate) struct MovTiming {
+    duration: Vec<u32>,
+    window: Option<(i64, i64)>,
+}
+
+impl MovTiming {
+    pub(crate) fn read(index: &dyn SampleIndex, stream: usize, tb: Ratio) -> Self {
+        let Some(scale) = index.movie_timescale().filter(|&v| v != 0) else {
+            return Self::default();
+        };
+        let edits = index.edit_list(stream);
+        let window = (|| {
+            // 前导空编辑只平移起点。多段媒体的重叠范围不能当成单个连续窗口。
+            let mut list = edits.iter();
+            let mut delay = 0i64;
+            let edit = loop {
+                let e = list.next()?;
+                if e.media_time != -1 {
+                    break e;
+                }
+                delay = delay.checked_add(e.segment_duration)?;
+            };
+            if list.next().is_some() || edit.segment_duration <= 0 || edit.media_rate != 65536 {
+                return None;
+            }
+            let convert = |n| rescale(n, tb.den.into(), i128::from(scale) * i128::from(tb.num));
+            let start = convert(delay)?;
+            let end = start.checked_add(convert(edit.segment_duration)?)?;
+            (start < end).then_some((start, end))
+        })();
+        Self {
+            duration: Self::durations(index, stream).unwrap_or_default(),
+            window,
+        }
+    }
+
+    fn durations(index: &dyn SampleIndex, stream: usize) -> Option<Vec<u32>> {
+        let n = usize::try_from(index.sample_count(stream)).ok()?;
+        if n < 2 || n > crate::limits::memory_bytes() / 32 / 20 {
+            return None;
+        }
+        let first = index.sample_info(stream, 0)?;
+        let mut variable = false;
+        let mut offset = false;
+        for i in 0..n {
+            let s = index.sample_info(stream, i as u64)?;
+            variable |= s.duration != first.duration;
+            offset |= s.pts != s.dts;
+            if variable && offset {
+                break;
+            }
+        }
+        if !variable || !offset {
+            return None;
+        }
+        let mut pts = Vec::new();
+        pts.try_reserve_exact(n).ok()?;
+        for i in 0..n {
+            let t = index.sample_info(stream, i as u64)?.pts;
+            if t == NOPTS {
+                return None;
+            }
+            pts.push((t, i));
+        }
+        pts.sort_unstable();
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).ok()?;
+        out.resize(n, 0);
+        for w in pts.windows(2) {
+            let delta = u32::try_from(w[1].0.checked_sub(w[0].0)?).ok()?;
+            if delta == 0 {
+                return None;
+            }
+            out[w[0].1] = delta;
+        }
+        // 最后显示的样本没有下一个 PTS，保留它在 STTS 中的时长。
+        Some(out)
+    }
+
+    pub(crate) fn duration(&self, n: u64) -> Option<i64> {
+        self.duration
+            .get(usize::try_from(n).ok()?)
+            .copied()
+            .filter(|&d| d > 0)
+            .map(i64::from)
+    }
+
+    pub(crate) fn discard(&self, pts: i64) -> bool {
+        pts != NOPTS && self.window.is_some_and(|(a, b)| pts < a || pts >= b)
+    }
+}
+
 fn samples(ticks: i64, tb: Ratio, rate: i32) -> i32 {
     rescale(ticks, i128::from(tb.num) * i128::from(rate), tb.den.into())
         .and_then(|v| v.try_into().ok())
@@ -332,6 +427,12 @@ impl Track {
             return Ok(());
         }
         pkt.pos = i64::try_from(info.offset).unwrap_or(-1);
+        if let Some(duration) = self.mov_timing.duration(n) {
+            pkt.duration = duration;
+        }
+        if self.mov_timing.discard(pkt.pts) {
+            pkt.flags |= 4; // AV_PKT_FLAG_DISCARD
+        }
         if let Some(&flags) = usize::try_from(n).ok().and_then(|idx| self.sdtp.get(idx))
             && ((flags >> 2) & 0x3) == 2
         {
@@ -496,6 +597,33 @@ mod tests {
     }
 
     #[test]
+    fn display_durations_are_atomic_and_edits_exclude_the_end() {
+        let tb = Ratio { num: 1, den: 1000 };
+        let mut mov = FakeMov {
+            raw: vec![],
+            edited: vec![info(-1, 0), info(0, 125), info(50, 50)],
+            edits: vec![EditEntry {
+                segment_duration: 125,
+                media_time: 1,
+                media_rate: 65536,
+            }],
+            movie_scale: 1000,
+        };
+        mov.edited[0].duration = 1;
+        let timing = MovTiming::read(&mov, 0, tb);
+        assert_eq!(timing.duration(0), Some(50));
+        assert_eq!(timing.duration(1), None);
+        assert_eq!(timing.duration(2), Some(75));
+        assert!(timing.discard(-1) && timing.discard(125));
+        assert!(!timing.discard(0) && !timing.discard(124));
+        // 重复或超范围的 PTS 应保留整张 STTS，不能只覆盖部分时长。
+        for pts in [125, i64::MAX, NOPTS] {
+            mov.edited[2].pts = pts;
+            assert!(MovTiming::read(&mov, 0, tb).duration.is_empty());
+        }
+    }
+
+    #[test]
     fn mov_seek_shift_covers_ctts_edits_and_empty_edits() {
         let tb = Ratio { num: 1, den: 16384 };
         // 无编辑表、负 CTTS 引入 dts_shift = 32768。
@@ -638,6 +766,7 @@ mod tests {
             seek_skip: 0,
             mov_seek_shift: 0,
             sdtp: tracks[0].sdtp.clone(),
+            mov_timing: MovTiming::default(),
             stsd: StsdSwitch::default(),
             last_stsd_index: usize::MAX,
             mkv_pts: Vec::new(),
@@ -740,6 +869,7 @@ mod tests {
                 seek_skip: 0,
                 mov_seek_shift: 0,
                 sdtp: Vec::new(),
+                mov_timing: MovTiming::default(),
                 stsd: StsdSwitch::default(),
                 last_stsd_index: usize::MAX,
                 mkv_pts: Vec::new(),
@@ -811,6 +941,7 @@ mod tests {
                 seek_skip: 0,
                 mov_seek_shift: 0,
                 sdtp: Vec::new(),
+                mov_timing: MovTiming::default(),
                 stsd: StsdSwitch::default(),
                 last_stsd_index: usize::MAX,
                 mkv_pts: Vec::new(),

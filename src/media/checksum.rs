@@ -121,19 +121,13 @@ impl Output {
         channels: &[Channel],
         periods: &[Option<Rational>],
     ) -> Result<Self> {
-        let default = if matches!(fmt, "md5" | "framemd5") {
-            "md5"
-        } else {
-            "sha256"
-        };
-        let hash =
-            DigestState::new(job.hash.as_deref().unwrap_or(default)).ok_or("不支持该摘要算法")?;
         if kind == Kind::Raw
             && (channels.len() != 1 || channels[0].output.media_type != MediaType::Video)
         {
             return Err("裸视频输出必须恰有一条视频轨".into());
         }
-        let tracks = channels
+        let mut out = Self::empty(writer, fmt, kind, job)?;
+        out.tracks = channels
             .iter()
             .map(|ch| Track {
                 audio_layout: if let Mode::Audio(a) = &ch.mode {
@@ -175,9 +169,49 @@ impl Output {
                     'v'
                 },
                 size: 0,
-                hash: hash.clone(),
+                hash: out.hash.clone(),
             })
             .collect();
+        Ok(out)
+    }
+
+    pub(super) fn audio(
+        writer: Box<dyn Write + Send>,
+        fmt: &str,
+        kind: Kind,
+        job: &Job,
+        streams: &[Stream],
+        layouts: &[String],
+    ) -> Result<Self> {
+        if kind == Kind::Raw || streams.len() != layouts.len() {
+            return Err("校验格式和音轨数量不匹配".into());
+        }
+        let mut out = Self::empty(writer, fmt, kind, job)?;
+        out.tracks = streams
+            .iter()
+            .zip(layouts)
+            .map(|(s, layout)| Track {
+                audio_layout: Some(layout.clone()),
+                tb: s.time_base,
+                raw: false,
+                fallback_duration: 0,
+                origin: Some(0),
+                letter: 'a',
+                size: 0,
+                hash: out.hash.clone(),
+            })
+            .collect();
+        Ok(out)
+    }
+
+    fn empty(writer: Box<dyn Write + Send>, fmt: &str, kind: Kind, job: &Job) -> Result<Self> {
+        let default = if matches!(fmt, "md5" | "framemd5") {
+            "md5"
+        } else {
+            "sha256"
+        };
+        let hash =
+            DigestState::new(job.hash.as_deref().unwrap_or(default)).ok_or("不支持该摘要算法")?;
         Ok(Self {
             writer,
             kind,
@@ -185,7 +219,7 @@ impl Output {
             version: job.format_version.unwrap_or(2),
             hash,
             crc: 1,
-            tracks,
+            tracks: Vec::new(),
         })
     }
 }
@@ -263,11 +297,13 @@ impl Muxer for Output {
             let codec = match s.codec_id {
                 CodecId::Pcm => match s.sample_format {
                     Some(SampleFormat::F32) => "pcm_f32le",
+                    Some(SampleFormat::F64) => "pcm_f64le",
                     Some(SampleFormat::U8) => "pcm_u8",
                     Some(SampleFormat::S24) => "pcm_s24le",
                     Some(SampleFormat::S32) => "pcm_s32le",
                     _ => "pcm_s16le",
                 },
+                CodecId::None if s.codec_tag == Some(*b"rle ") => "qtrle",
                 CodecId::Jpeg => "mjpeg",
                 other => other.name(),
             };
@@ -343,8 +379,25 @@ impl Muxer for Output {
                 )?;
                 if self.kind == Kind::FrameCrc {
                     write!(w, "0x{:08x}", adler(0, &p.data))?;
-                    if !track.raw && !p.flags.keyframe {
+                    if p.additions
+                        .last()
+                        .is_some_and(|a| a.id == super::trim::DISCARD && a.data.is_empty())
+                    {
+                        write!(w, ", F=0x{:x}", 4 + u8::from(p.flags.keyframe))?;
+                    } else if !track.raw && !p.flags.keyframe {
                         write!(w, ", F=0x0")?;
+                    }
+                    if let Some(skip) = p
+                        .additions
+                        .last()
+                        .filter(|s| s.id == super::trim::SKIP && s.data.len() == 10)
+                    {
+                        write!(
+                            w,
+                            ", S=1, Skip Samples, {:8}, 0x{:08x}",
+                            skip.data.len(),
+                            adler(0, &skip.data)
+                        )?;
                     }
                     writeln!(w)?;
                 } else {

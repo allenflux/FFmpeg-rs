@@ -16,19 +16,21 @@ pub(super) struct Source {
     pub programs: Vec<transport::Program>,
     pub pids: Vec<u16>,
     adts: Option<transport::Adts>,
-    ts: Option<transport::Timeline>,
+    pub ts: Option<transport::Timeline>,
     trim: Option<(f64, f64)>,
     pub fmt: &'static str,
     pub streams: Vec<Stream>,
     pub selected: Vec<usize>,
     pub demux: Box<dyn Demuxer>,
     cursor: Option<Cursor>,
+    raw_nals: bool,
     // Matroska 索引记录的是 PTS，含 B 帧的素材需按容器块位置交错读取。
     blocks: BTreeSet<(u64, usize)>,
     video_order: Vec<Vec<i64>>,
     laces: Vec<Option<Lace>>,
     y4m_pos: Option<u64>,
     position: Vec<u64>,
+    mov_timing: Vec<crate::avformat::MovTiming>,
     wav: Option<Wave>,
     mp3_offset: Option<u64>,
 }
@@ -376,6 +378,14 @@ impl Source {
                 pending: None,
             }
         });
+        let trim = trim.or_else(|| {
+            if fmt != "mp3" {
+                return None;
+            }
+            let (skip, samples) = id3::itunes(&head[..n])?;
+            let rate = f64::from(streams.first()?.sample_rate);
+            (rate > 0.).then_some((skip as f64 / rate, samples as f64 / rate))
+        });
         let mut padding = Vec::with_capacity(streams.len());
         let mut preroll = Vec::with_capacity(streams.len());
         for s in &mut streams {
@@ -440,6 +450,29 @@ impl Source {
         } else {
             None
         };
+        let mut mov_timing = Vec::new();
+        if matches!(fmt, "mov" | "mp4")
+            && (opts.packet.enabled() || opts.frame.enabled() || opts.count_frames)
+            && let Some(index) = demux.sample_index()
+        {
+            mov_timing.resize_with(streams.len(), Default::default);
+            for &i in &selected {
+                let s = &streams[i];
+                if s.media_type == MediaType::Video {
+                    let tb = crate::avformat::Ratio {
+                        num: s.time_base.num,
+                        den: s.time_base.den,
+                    };
+                    mov_timing[i] = crate::avformat::MovTiming::read(index, i, tb);
+                }
+            }
+        }
+        // 探测压缩包需要容器原始字节，解码时才需要 Annex B 及 PCM 字节序转换。
+        let raw_nals = fmt == "flv"
+            || (opts.show_data || opts.data_hash.is_some())
+                && (!opts.frame.enabled() && !opts.count_frames
+                    || streams.iter().all(|s| s.codec_id != CodecId::Pcm))
+                && demux.set_raw_samples(true);
         let position = vec![0; streams.len()];
         Ok(Self {
             size: metadata.len(),
@@ -459,11 +492,13 @@ impl Source {
             selected,
             demux,
             cursor: None,
+            raw_nals,
             blocks: BTreeSet::new(),
             laces: (0..video_order.len()).map(|_| None).collect(),
             video_order,
             y4m_pos,
             position,
+            mov_timing,
             wav,
             mp3_offset,
         })
@@ -558,6 +593,38 @@ impl Source {
         }
         self.cursor = Some(Cursor::new(index, tracks).map_err(invalid)?);
         Ok(None)
+    }
+
+    // -show_packets 与 -show_frames 可同时启用。先对原始包计算摘要，
+    // 随后才把长度前缀转换成解码器使用的 Annex B 开始码。
+    pub fn prepare_decode(&self, packet: &mut Packet) -> io::Result<()> {
+        if !self.raw_nals {
+            return Ok(());
+        }
+        let stream = &self.streams[packet.stream_index];
+        let cfg = match stream.codec_id {
+            CodecId::H264 => rff_format::avc::parse_avcc(&stream.extradata),
+            CodecId::Hevc => rff_format::hvc::parse_hvcc(&stream.extradata),
+            _ => None,
+        };
+        if let Some(cfg) = cfg {
+            // 长度字段最小一字节，转换后单元总长度最多为原来的四倍。
+            let cap = packet
+                .data
+                .len()
+                .saturating_mul(4)
+                .saturating_add(cfg.headers_annexb.len());
+            if cap > crate::limits::memory_bytes() / 4 {
+                return Err(invalid("Annex B 包超过探测预算"));
+            }
+            let mut data = Vec::new();
+            if packet.flags.keyframe {
+                data.extend_from_slice(&cfg.headers_annexb);
+            }
+            rff_format::avc::avcc_to_annexb(&packet.data, cfg.nal_len, &mut data);
+            packet.data = data;
+        }
+        Ok(())
     }
 
     pub fn next(&mut self) -> io::Result<Option<(Packet, Info)>> {
@@ -708,6 +775,9 @@ impl Source {
                     offset = self.opus_pages.get(page).map(|&(_, pos)| pos);
                     if page + 1 == self.opus_pages.len() {
                         packet.duration = packet.duration.min(self.opus_pages[page].0 - granule);
+                        packet.discard_padding =
+                            u32::try_from(ticks.saturating_sub(packet.duration))
+                                .unwrap_or_default();
                     }
                     *pts = pts.saturating_add(ticks);
                 }
@@ -731,25 +801,23 @@ impl Source {
                 packet.dts = packet.dts.or(packet.pts);
                 packet.flags.keyframe = true;
             }
-            if self.fmt == "flv" && stream.codec_id == CodecId::H264 {
-                if packet
+            if self.fmt == "flv"
+                && stream.codec_id == CodecId::H264
+                && packet
                     .pts
                     .zip(packet.dts)
-                    .is_some_and(|(p, d)| p - d >= 0x800000)
-                {
-                    packet.pts = packet.pts.map(|p| p - 0x1000000);
-                }
-                if let Some(cfg) = rff_format::avc::parse_avcc(&stream.extradata) {
-                    let mut data = Vec::new();
-                    if packet.flags.keyframe {
-                        data.extend_from_slice(&cfg.headers_annexb);
-                    }
-                    rff_format::avc::avcc_to_annexb(&packet.data, cfg.nal_len, &mut data);
-                    packet.data = data;
-                }
+                    .is_some_and(|(p, d)| p.saturating_sub(d) >= 0x800000)
+            {
+                packet.pts = packet.pts.map(|p| p.saturating_sub(0x1000000));
             }
             packet.time_base = stream.time_base;
             let mut info = Info::new(&packet, stream, offset, size);
+            if let Some(timing) = self.mov_timing.get(i) {
+                info.discard |= info.pts.is_some_and(|t| timing.discard(t));
+                if let Some(d) = timing.duration(self.position[i].saturating_sub(1)) {
+                    info.duration = d;
+                }
+            }
             if self.fmt == "caf" {
                 info.discard = false;
                 info.skip = 0;

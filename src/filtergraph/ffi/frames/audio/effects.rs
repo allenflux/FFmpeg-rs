@@ -169,7 +169,7 @@ impl Fade {
         Ok(f)
     }
 
-    fn gain(&self, x: f64) -> f64 {
+    pub(super) fn gain(&self, x: f64) -> f64 {
         let cube = |x: f64| x * x * x;
         let y = match self.curve {
             "nofade" => 1.,

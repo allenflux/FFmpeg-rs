@@ -89,7 +89,7 @@ impl Info {
         row.add("duration", duration);
         row.add("duration_time", timestamp(duration, tb));
     }
-    pub fn packet(&self, s: &Stream, opts: &Options) -> Row {
+    pub fn packet(&self, s: &Stream, opts: &Options, data: &[u8]) -> io::Result<Row> {
         let mut row = Row::default();
         row.add("codec_type", s.media_type.to_string());
         row.add("stream_index", self.index);
@@ -108,6 +108,14 @@ impl Info {
             },
         );
         row.finish(&opts.packet, Map::new(), Map::new());
+        if opts.show_data && opts.packet.entries.contains("data") {
+            row.add("data", dump(data, opts)?);
+        }
+        if let Some(initial) = &opts.data_hash
+            && opts.packet.entries.contains("data_hash")
+        {
+            row.add("data_hash", data_hash(initial, data));
+        }
         if let Some(id) = self.stream_id {
             side(
                 &mut row,
@@ -127,7 +135,7 @@ impl Info {
                 }),
             );
         }
-        row
+        Ok(row)
     }
     fn frame(&self, s: &Stream, f: &Frame, opts: &Options, samples: usize) -> Row {
         let mut row = Row::default();
@@ -378,10 +386,20 @@ impl Reader {
                         samples = samples
                             .saturating_sub(info.skip as usize)
                             .saturating_sub(info.padding as usize);
-                        let skipped = info.skip.min(i64::MAX as u64) as i64;
+                        // 跳过量按输出采样率计数。HE-AAC 开启 SBR 后，轨道时钟仍可能
+                        // 使用核心采样率，不能直接将采样数加到 pts 上。
+                        let ticks = |n: i64| {
+                            let scale = i64::from(a.sample_rate) * i64::from(s.time_base.num);
+                            if scale > 0 && s.time_base.den > 0 {
+                                crate::av_rescale(n, i64::from(s.time_base.den), scale)
+                            } else {
+                                n
+                            }
+                        };
+                        let skipped = ticks(info.skip.min(i64::MAX as u64) as i64);
                         info.pts = info.pts.map(|ts| ts.saturating_add(skipped));
                         info.dts = info.pts;
-                        info.duration = samples as i64;
+                        info.duration = ticks(samples as i64);
                     }
                     if samples == 0 {
                         continue;

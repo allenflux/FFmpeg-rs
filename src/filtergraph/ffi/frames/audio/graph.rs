@@ -35,6 +35,15 @@ unsafe fn node(graph: *mut RawGraph, kind: &str, args: &str) -> Fallible<*mut Co
 }
 
 impl AudioGraph {
+    // acrossfade 只需要在归一化位置求增益，曲线选择和计算与 afade 共用。
+    pub(crate) fn fade_curve(name: &str) -> Result<impl Fn(f64) -> f64 + use<>, String> {
+        if name.contains([':', '=']) {
+            return Err("无效的淡入淡出曲线".into());
+        }
+        let curve = effects::Fade::parse(&format!("c={name}"), 44100).map_err(message)?;
+        Ok(move |x| curve.gain(x))
+    }
+
     pub(crate) fn trim_has_end(args: &str, rate: i32) -> bool {
         time::Trim::parse(args, rate).is_ok_and(|trim| trim.has_end())
     }

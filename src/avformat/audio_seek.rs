@@ -39,6 +39,9 @@ pub(crate) struct Timing {
 }
 
 impl Timing {
+    pub(crate) fn copy_padding(&self, index: usize) -> Option<(u32, u32, u64)> {
+        self.trim.filter(|_| self.aac_track == Some(index))
+    }
     pub(crate) fn init(
         &mut self,
         fmt: &str,

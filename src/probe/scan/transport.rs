@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(in crate::probe) struct Program {
     pub id: u16,
+    transport_id: u16,
     pub pmt: u16,
     pub pcr: u16,
     pub service: Option<(String, String)>,
@@ -95,6 +96,7 @@ fn parse(
                 programs.entry(id).or_insert_with(|| Program {
                     id,
                     pmt: pid(&item[2..]),
+                    transport_id: pair(&section[3..]),
                     ..Default::default()
                 });
             }
@@ -288,6 +290,8 @@ pub(super) use crate::media::adts::Adts;
 // 不再复制媒体内容；表超过预算后其余包的 pos 将保持未知。
 #[derive(Default)]
 pub(super) struct Timeline {
+    range: BTreeMap<usize, (i64, i64)>,
+    avc: BTreeMap<usize, Vec<u8>>,
     offsets: BTreeMap<u16, std::collections::VecDeque<(u64, u8)>>,
     pub ids: BTreeMap<usize, u8>,
     pub adts_pos: Option<u64>,
@@ -362,6 +366,17 @@ impl Timeline {
             let Some(s) = streams.get(i) else {
                 return Err(Error::invalid("TS 包索引越界"));
             };
+            if let Some(t) = current.pts {
+                let range = self.range.entry(i).or_insert((t, t));
+                range.0 = range.0.min(t);
+                range.1 = range.1.max(t);
+            }
+            if s.codec_id == CodecId::H264
+                && !self.avc.contains_key(&i)
+                && let Some(data) = parameter_sets(&current.data)
+            {
+                self.avc.insert(i, data);
+            }
             if !matches!(s.codec_id, CodecId::H264 | CodecId::Hevc) {
                 return Ok(current);
             }
@@ -434,7 +449,14 @@ impl OpusTs {
                     Error::invalid("PES 包截断")
                 });
             }
-            self.reader.read_exact(&mut pkt[1..])?;
+            if let Err(e) = self.reader.read_exact(&mut pkt[1..]) {
+                // 录制在传输包中间结束时，没有完整的下一个 PES 可交付。
+                // 若已有待拼接的有效载荷，仍按 PES 截断报告错误。
+                if e.kind() == io::ErrorKind::UnexpectedEof && data.is_empty() {
+                    return Err(Error::Eof);
+                }
+                return Err(e.into());
+            }
             if pkt[0] != 0x47 {
                 return Err(Error::invalid("TS 同步字丢失"));
             }
@@ -478,6 +500,29 @@ impl rff_format::Demuxer for OpusTs {
     fn read_header(&mut self) -> rff_core::Result<Vec<Stream>> {
         let mut stream = Stream::new(0, CodecId::Opus);
         stream.channels = self.channels;
+        // DVB 扩展描述符的 Opus 通道配置对应 RFC 7845 的第一映射族。
+        const MAPS: [&[u8]; 8] = [
+            &[0],
+            &[0, 1],
+            &[0, 2, 1],
+            &[0, 1, 2, 3],
+            &[0, 4, 1, 2, 3],
+            &[0, 4, 1, 2, 3, 5],
+            &[0, 4, 1, 2, 3, 5, 6],
+            &[0, 6, 1, 2, 3, 4, 5, 7],
+        ];
+        let channels = usize::from(self.channels);
+        if (1..=8).contains(&channels) {
+            let mut extra = b"OpusHead\x01\0\0\0\x80\xbb\0\0\0\0\0".to_vec();
+            extra[9] = channels as u8;
+            if channels > 2 {
+                extra[18] = 1;
+                let streams = [1, 1, 2, 2, 3, 4, 4, 5][channels - 1];
+                extra.extend([streams, channels as u8 - streams]);
+                extra.extend_from_slice(MAPS[channels - 1]);
+            }
+            stream.extradata = extra;
+        }
         stream.sample_rate = 48000;
         stream.time_base = rff_core::Rational::new(1, 90000);
         Ok(vec![stream])
@@ -542,6 +587,281 @@ impl rff_format::Demuxer for OpusTs {
         self.next_pts = pts.saturating_add(pkt.duration);
         Ok(pkt)
     }
+}
+
+// 与 extract_extradata 一致，以三字节开始码截取原始 NAL，输出统一使用四字节开始码。
+// 下一个四字节开始码多出的前导零属于前一单元的 trailing_zero_8bits。
+fn parameter_sets(data: &[u8]) -> Option<Vec<u8>> {
+    let mut it = data
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, w)| (w == [0, 0, 1]).then_some(i + 3))
+        .peekable();
+    let mut result = Vec::new();
+    let mut sps = false;
+    let mut pps = false;
+    while let Some(pos) = it.next() {
+        let ty = *data.get(pos)? & 31;
+        if !matches!(ty, 7 | 8) {
+            continue;
+        }
+        let end = it.peek().map_or(data.len(), |&n| n - 3);
+        let raw = data.get(pos..end)?;
+        if result.len() + raw.len() > 65535 {
+            return None;
+        }
+        sps |= ty == 7;
+        pps |= ty == 8;
+        result.extend_from_slice(&[0, 0, 0, 1]);
+        result.extend_from_slice(raw);
+    }
+    (sps && pps).then_some(result)
+}
+
+// MPEG-TS 的节目编号与传输流编号来自不同字段。保存扫描时取得的参数集及时间范围，
+// 既可避免为附加数据再次读文件，也可让未附带容器时长的私有音轨报告正确的范围。
+pub(super) fn complete(
+    source: &Source,
+    timeline: &Timeline,
+    opts: &Options,
+    report: &mut Report,
+) -> io::Result<()> {
+    if let Some(row) = &mut report.format {
+        if opts.bitexact {
+            row.0.retain(|(k, _)| *k != "format_long_name");
+        }
+        if opts.format.entries.contains("probe_score") && source.size >= 2048 {
+            let i = row
+                .0
+                .iter()
+                .position(|(k, _)| *k == "tags")
+                .unwrap_or(row.0.len());
+            row.0.insert(
+                i,
+                (
+                    "probe_score",
+                    json!(if opts.forced.is_some() { 0 } else { 50 }),
+                ),
+            );
+        }
+    }
+    for (&i, row) in source.selected.iter().zip(&mut report.streams) {
+        let s = &source.streams[i];
+        let Some(pid) = source.pids.get(i) else {
+            continue;
+        };
+        let Some(program) = source.programs.iter().find(|p| p.pids.contains(pid)) else {
+            continue;
+        };
+        let add = |row: &mut Row, k: &'static str, v: Value| {
+            if opts.stream.entries.contains(k) && !row.0.iter().any(|x| x.0 == k) {
+                row.add(k, v)
+            }
+        };
+        match s.codec_id {
+            CodecId::Opus => {
+                add(row, "profile", json!("unknown"));
+                add(row, "level", json!(-99));
+                add(row, "codec_tag_string", json!("Opus"));
+                add(row, "codec_tag", json!("0x7375704f"));
+                add(row, "bits_per_sample", json!(0));
+                let layout = match s.channels {
+                    1 => "mono",
+                    2 => "stereo",
+                    3 => "3.0",
+                    4 => "quad",
+                    5 => "5.0",
+                    6 => "5.1",
+                    7 => "6.1",
+                    8 => "7.1",
+                    _ => "unknown",
+                };
+                for (k, v) in &mut row.0 {
+                    match *k {
+                        "sample_fmt" => *v = json!("fltp"),
+                        "channel_layout" => *v = json!(layout),
+                        _ => {}
+                    }
+                }
+                add(row, "channel_layout", json!(layout));
+                if opts.intervals.is_empty()
+                    && let Some(&(start, end)) = timeline.range.get(&i)
+                    && end > start
+                {
+                    let clock = |t: i64| format!("{:.6}", t as f64 * s.time_base.as_f64());
+                    let ticks = end.saturating_sub(start);
+                    row.0.retain(|(k, _)| {
+                        !matches!(*k, "duration_ts" | "duration" | "start_pts" | "start_time")
+                    });
+                    add(row, "start_pts", json!(start));
+                    add(row, "start_time", json!(clock(start)));
+                    add(row, "duration_ts", json!(ticks));
+                    add(row, "duration", json!(clock(ticks)));
+                    if source.streams.len() == 1
+                        && let Some(fmt) = &mut report.format
+                    {
+                        fmt.0
+                            .retain(|(k, _)| !matches!(*k, "duration" | "start_time" | "bit_rate"));
+                        let mut pos = fmt
+                            .0
+                            .iter()
+                            .position(|(k, _)| matches!(*k, "size" | "probe_score" | "tags"))
+                            .unwrap_or(fmt.0.len());
+                        for (k, v) in [("start_time", clock(start)), ("duration", clock(ticks))] {
+                            if opts.format.entries.contains(k) {
+                                fmt.0.insert(pos, (k, json!(v)));
+                                pos += 1;
+                            }
+                        }
+                        if opts.format.entries.contains("bit_rate") {
+                            let pos = fmt
+                                .0
+                                .iter()
+                                .position(|(k, _)| matches!(*k, "probe_score" | "tags"))
+                                .unwrap_or(fmt.0.len());
+                            fmt.0.insert(
+                                pos,
+                                (
+                                    "bit_rate",
+                                    json!(rate(source.size, ticks as f64 * s.time_base.as_f64())),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            CodecId::H264 => {
+                let Some(extra) = timeline.avc.get(&i) else {
+                    continue;
+                };
+                let Some(nal) = rff_format::avc::find_sps_annexb(extra) else {
+                    continue;
+                };
+                let Ok((sps, _)) = crate::video::avc::parse_sequence(nal) else {
+                    continue;
+                };
+                let mut profile = u32::from(sps.profile_idc);
+                if profile == 66 && nal[2] & 0x40 != 0 {
+                    profile |= 512;
+                }
+                if opts.bitexact {
+                    add(row, "profile", json!(profile));
+                }
+                add(row, "level", json!(sps.level_idc));
+                add(row, "codec_tag_string", json!("[27][0][0][0]"));
+                add(row, "codec_tag", json!("0x001b"));
+                add(
+                    row,
+                    "mime_codec_string",
+                    json!(format!("avc1.{:02x}{:02x}{:02x}", nal[1], nal[2], nal[3])),
+                );
+                add(row, "coded_width", json!(s.width));
+                add(row, "coded_height", json!(s.height));
+                let delay = sps
+                    .vui
+                    .as_ref()
+                    .and_then(|v| v.bitstream_restriction.as_ref())
+                    .map_or(0, |b| b.max_num_reorder_frames);
+                add(row, "has_b_frames", json!(delay));
+                if sps.chroma_format_idc == 1 {
+                    add(row, "chroma_location", json!("left"));
+                }
+                if sps.frame_mbs_only_flag {
+                    add(row, "field_order", json!("progressive"));
+                }
+                add(row, "is_avc", json!("false"));
+                add(row, "nal_length_size", json!("0"));
+                add(
+                    row,
+                    "bits_per_raw_sample",
+                    json!((8 + sps.bit_depth_luma_minus8).to_string()),
+                );
+                add(row, "extradata_size", json!(extra.len()));
+                if opts.show_data && opts.stream.entries.contains("extradata") {
+                    add(row, "extradata", json!(dump(extra, opts)?));
+                }
+                if let Some(initial) = &opts.data_hash
+                    && opts.stream.entries.contains("extradata_hash")
+                {
+                    add(row, "extradata_hash", json!(data_hash(initial, extra)));
+                }
+            }
+            _ => continue,
+        }
+        add(row, "ts_id", json!(program.transport_id));
+        add(row, "ts_packetsize", json!(188));
+        add(row, "id", json!(format!("0x{pid:x}")));
+        add(row, "r_frame_rate", json!("0/0"));
+        add(row, "avg_frame_rate", json!("0/0"));
+        for k in ["bit_rate", "max_bit_rate", "bits_per_raw_sample"] {
+            add(row, k, Value::Null);
+        }
+        if opts.stream.disposition.enabled() && !row.0.iter().any(|(k, _)| *k == "disposition") {
+            let flags = DISPOSITIONS
+                .into_iter()
+                .filter(|k| opts.stream.disposition.contains(k))
+                .map(|k| (k.to_string(), json!(0)))
+                .collect();
+            row.add("disposition", Value::Object(flags));
+        }
+        const ORDER: &[&str] = &[
+            "index",
+            "codec_name",
+            "codec_long_name",
+            "profile",
+            "level",
+            "codec_type",
+            "codec_tag_string",
+            "codec_tag",
+            "mime_codec_string",
+            "width",
+            "height",
+            "coded_width",
+            "coded_height",
+            "has_b_frames",
+            "sample_aspect_ratio",
+            "display_aspect_ratio",
+            "pix_fmt",
+            "color_range",
+            "color_space",
+            "color_transfer",
+            "color_primaries",
+            "chroma_location",
+            "field_order",
+            "is_avc",
+            "nal_length_size",
+            "sample_fmt",
+            "sample_rate",
+            "channels",
+            "channel_layout",
+            "bits_per_sample",
+            "initial_padding",
+            "seek_preroll",
+            "ts_id",
+            "ts_packetsize",
+            "id",
+            "r_frame_rate",
+            "avg_frame_rate",
+            "time_base",
+            "start_pts",
+            "start_time",
+            "duration_ts",
+            "duration",
+            "bit_rate",
+            "max_bit_rate",
+            "bits_per_raw_sample",
+            "nb_frames",
+            "extradata",
+            "extradata_size",
+            "extradata_hash",
+            "disposition",
+            "tags",
+            "side_data_list",
+        ];
+        row.0
+            .sort_by_key(|(k, _)| ORDER.iter().position(|key| key == k).unwrap_or(ORDER.len()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ pub(crate) struct Job {
     pub input_max_size: Option<usize>,
     pub more_inputs: Vec<ExtraInput>,
     pub audio_mix: Option<String>,
+    pub audio_graph: Option<String>,
+    pub input_layouts: Vec<Option<String>>,
     pub input_period: Option<rff_core::Rational>,
     pub file_size: Option<u64>,
     pub xerror: bool,
@@ -84,6 +86,8 @@ pub(crate) struct Job {
     pub no_audio: bool,
     pub no_subtitles: bool,
     pub subtitle: Option<String>,
+    pub scc: crate::media::scc::Options,
+    pub text_sub: crate::media::subtitles::Options,
     pub shortest: bool,
     pub safe: Option<bool>,
     pub progress: Option<u8>,
@@ -149,6 +153,7 @@ impl Job {
         let mut pending = crate::access::Input::default();
         let mut has_pending = false;
         let mut pending_ss: Option<f64> = None;
+        let mut pending_layout = None;
         let mut pending_max_size: Option<usize> = None;
         let mut xerror = false;
         let mut max_alloc = None;
@@ -156,7 +161,7 @@ impl Job {
             let prev_output = last_output;
             last_output = false;
             let Some(key) = arg.to_str().filter(|v| v.starts_with('-') && *v != "-") else {
-                if has_pending || pending_max_size.is_some() {
+                if has_pending || pending_max_size.is_some() || pending_layout.is_some() {
                     return Err("输入限制必须放在相应的 -i 前".into());
                 }
                 if let Some(t) = pending_ss.take() {
@@ -173,8 +178,12 @@ impl Job {
                     input_max_size: job.input_max_size,
                     more_inputs: job.more_inputs.clone(),
                     audio_mix: job.audio_mix.clone(),
+                    audio_graph: job.audio_graph.clone(),
+                    input_layouts: job.input_layouts.clone(),
                     extra_input: job.extra_input.clone(),
                     input_fmt: job.input_fmt.clone(),
+                    scc: job.scc.clone(),
+                    text_sub: job.text_sub.for_next_output(),
                     video_trim: job.video_trim,
                     raw: job.raw,
                     safe: job.safe,
@@ -200,9 +209,14 @@ impl Job {
             };
             let mut next = || it.next().ok_or_else(|| format!("缺少 {key} 的值"));
             let mut value = || next()?.to_str().ok_or_else(|| format!("无效的 {key} 参数"));
+            if key == "-i" {
+                job.input_layouts.push(pending_layout.take());
+            }
             match key {
+                "-channel_layout" | "-ch_layout" => pending_layout = Some(value()?.into()),
                 "-i" if job.input.as_os_str().is_empty() => {
                     // -bitexact 属于紧随其后的文件，输入端设置不应隐藏输出的软件标识。
+                    job.scc.bitexact = job.bitexact;
                     job.bitexact = false;
                     job.input = next()?.into();
                     job.access = std::mem::take(&mut pending);
@@ -229,7 +243,7 @@ impl Job {
                     });
                     has_pending = false;
                 }
-                "-i" if job.audio_mix.is_some() && 1 + job.more_inputs.len() < 16 => {
+                "-i" if 1 + job.more_inputs.len() < 16 => {
                     job.bitexact = false;
                     let path: PathBuf = next()?.into();
                     let access = std::mem::take(&mut pending);
@@ -305,6 +319,21 @@ impl Job {
                 }),
                 "-thread_type" if matches!(value()?, "frame+slice" | "slice+frame") => {}
                 "-sn" => job.no_subtitles = true,
+                "-subfps" | "-sub_charenc" | "-itsoffset" if job.input.as_os_str().is_empty() => {
+                    job.text_sub.set(key, value()?)?
+                }
+                "-precision" if !job.input.as_os_str().is_empty() => {
+                    job.text_sub.set(key, value()?)?
+                }
+                "-data_field"
+                | "-data_channel"
+                | "-real_time"
+                | "-real_time_latency_msec"
+                | "-bsf:s"
+                    if job.input.as_os_str().is_empty() =>
+                {
+                    job.scc.set(key, value()?)?
+                }
                 "-c:s" | "-scodec" | "-codec:s" => job.subtitle = Some(value()?.into()),
                 "-safe" => {
                     job.safe = Some(match value()? {
@@ -357,8 +386,9 @@ impl Job {
                     last_output = prev_output;
                 }
                 "-v" | "-loglevel" => {
-                    job.quiet =
-                        matches!(value()?, "quiet" | "error" | "fatal" | "panic" | "warning")
+                    let level = value()?;
+                    job.text_sub.suppress_errors = matches!(level, "quiet" | "panic" | "fatal");
+                    job.quiet = matches!(level, "quiet" | "error" | "fatal" | "panic" | "warning")
                 }
                 "-layer" if job.input.as_os_str().is_empty() => {
                     job.exr_layer = Some(value()?.into())
@@ -381,7 +411,7 @@ impl Job {
                 "-an" => job.no_audio = true,
                 "-c" | "-codec" => {
                     let codec = value()?;
-                    if codec != "copy" {
+                    if codec != "copy" && !codec.starts_with("pcm_") {
                         return Err("请用 -c:v 或 -c:a 指定编码器".into());
                     }
                     job.video = Some(codec.into());
@@ -437,6 +467,17 @@ impl Job {
                     } else {
                         value()?.to_owned()
                     };
+                    if let Some(chain) = crate::media::afgraph::single_output(&spec)? {
+                        job.aopts.set("af", &chain);
+                        continue;
+                    }
+                    if crate::media::afgraph::accepts(&spec) {
+                        if job.audio_graph.is_some() {
+                            return Err("不能重复指定音频滤镜图".into());
+                        }
+                        job.audio_graph = Some(spec);
+                        continue;
+                    }
                     if job.input.as_os_str().is_empty() && crate::media::pixels::signal(&spec) {
                         job.input = spec.into();
                         job.input_fmt = Some("lavfi".into());
@@ -557,7 +598,18 @@ impl Job {
                         .ok_or("无效的最大推断声道数")?;
                     job.aopts.set("guess_layout_max", v)
                 }
-                "-af" | "-filter:a" => job.aopts.set("af", value()?),
+                "-af" | "-filter:a" => {
+                    let spec = value()?;
+                    if let Some(chain) = crate::media::afgraph::single_output(spec)? {
+                        job.aopts.set("af", &chain);
+                    } else if crate::media::afgraph::accepts(spec)
+                        && spec.starts_with("channelmap=")
+                    {
+                        job.audio_graph = Some(spec.into());
+                    } else {
+                        job.aopts.set("af", spec);
+                    }
+                }
                 "-page_duration" => {
                     job.page_duration = Some(
                         value()?
@@ -628,6 +680,12 @@ impl Job {
     }
     fn validate(&mut self, duration: Option<f64>, never_overwrite: bool) -> Result<()> {
         let job = self;
+        if job.audio_graph.is_none()
+            && (job.input_layouts.iter().any(Option::is_some)
+                || (job.more_inputs.len() > 1 && job.audio_mix.is_none()))
+        {
+            return Err("该输入布局或输入数量需要音频滤镜图".into());
+        }
         if (job.raw.rate.is_some() || job.raw.channels.is_some())
             && !matches!(
                 job.input_fmt.as_deref(),
@@ -652,8 +710,23 @@ impl Job {
         {
             return Err("该输出编码器不支持所请求的 H.264 参数".into());
         }
-        if job.copy_ts && job.input_fmt.as_deref() != Some("lavfi") {
-            return Err("-copyts 当前只支持合成输入".into());
+        if job.copy_ts
+            && !(job.start == 0.
+                && job.audio.as_deref() == Some("copy")
+                && job
+                    .audio_bsf
+                    .as_deref()
+                    .is_some_and(crate::media::trim::handles))
+            && job.input_fmt.as_deref() != Some("lavfi")
+            && !(job.subtitle.as_deref() == Some("copy")
+                && (job.input_fmt.as_deref() == Some("sup")
+                    || job.input_fmt.is_none()
+                        && job
+                            .input
+                            .extension()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("sup"))))
+        {
+            return Err("-copyts 当前只支持合成输入或未定位的音频位流裁剪".into());
         }
         if never_overwrite && job.overwrite {
             return Err("-y 与 -n 不能同时出现".into());

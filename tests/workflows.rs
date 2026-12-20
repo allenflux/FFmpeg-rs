@@ -274,12 +274,22 @@ fn separate_inputs_outputs_and_subtitles() {
     assert_eq!(t.probe("combined.mp4", "format=duration"), "3.000000");
     fs::write(
         t.0.join("captions.srt"),
-        "1\n00:00:00,100 --> 00:00:01,100\n中文\n\n",
+        concat!(
+            "1\n00:00:00,100 --> 00:00:01,100\n中文\n\n",
+            "2\n01:02:03,456 --> 01:03:04,567\n跨小时\n\n",
+        ),
     )
     .unwrap();
     t.ok(&["-i", "captions.srt", "test.vtt"]);
     let vtt = fs::read_to_string(t.0.join("test.vtt")).unwrap();
-    assert!(vtt.contains("00:00:00.100 --> 00:00:01.100\n中文"));
+    // 与原版 WebVTT 输出逐字节对照，小时为零时省略，非零时必须保留。
+    assert_eq!(
+        vtt,
+        concat!(
+            "WEBVTT\n\n00:00.100 --> 00:01.100\n中文\n",
+            "\n01:02:03.456 --> 01:03:04.567\n跨小时\n",
+        )
+    );
     t.ok(&[
         "-i",
         SAMPLE,

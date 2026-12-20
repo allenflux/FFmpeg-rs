@@ -270,12 +270,10 @@ fn stream(s: &Stream, section: &Section, timing: Option<&mov::Timing>) -> Row {
     }
     let count = timing.map_or(s.nb_frames, |t| t.frames);
     row.add("nb_frames", count.map(|n| n.to_string()));
-    if let Some(t) = timing
-        && !s.extradata.is_empty()
-    {
+    if !s.extradata.is_empty() {
         row.add(
             "extradata_size",
-            s.extradata.len() as u64 + t.layer_bytes.unwrap_or_default(),
+            s.extradata.len() as u64 + timing.and_then(|t| t.layer_bytes).unwrap_or_default(),
         );
     }
     let mut tags = Map::new();
@@ -411,6 +409,20 @@ pub(super) fn metadata(
                 })
                 .unwrap_or(row.0.len());
             row.0.insert(pos, ("extradata", json!(text)));
+        }
+        if let Some(initial) = &opts.data_hash
+            && opts.stream.entries.contains("extradata_hash")
+            && !s.extradata.is_empty()
+        {
+            let pos = row
+                .0
+                .iter()
+                .position(|(key, _)| matches!(*key, "tags" | "side_data_list" | "disposition"))
+                .unwrap_or(row.0.len());
+            row.0.insert(
+                pos,
+                ("extradata_hash", json!(data_hash(initial, &s.extradata))),
+            );
         }
         let want_mime = opts.stream.entries.contains("mime_codec_string");
         let want_delay = s.media_type == MediaType::Video

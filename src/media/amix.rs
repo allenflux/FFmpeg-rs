@@ -6,16 +6,16 @@ use rff_core::{AudioFrame, Frame, Rational, SampleFormat};
 use std::collections::VecDeque;
 use std::io::Write;
 
-struct AudioSource {
+pub(super) struct AudioSource {
     demux: Box<dyn Demuxer>,
     decoder: Box<dyn Decoder>,
     stream_index: usize,
-    rate: u32,
-    channels: u16,
-    format: SampleFormat,
+    pub(super) rate: u32,
+    pub(super) channels: u16,
+    pub(super) format: SampleFormat,
     sample_width: usize,
     skip_samples: u64,
-    chunk_samples: Option<usize>,
+    pub(super) chunk_samples: Option<usize>,
     pending: VecDeque<u8>,
     eof_demux: bool,
     eof_dec: bool,
@@ -63,7 +63,7 @@ fn pack_interleaved(frame: &AudioFrame) -> Result<Vec<u8>> {
 }
 
 impl AudioSource {
-    fn open(
+    pub(super) fn open(
         reg: &FormatRegistry,
         codecs: &CodecRegistry,
         input_job: &Job,
@@ -169,7 +169,7 @@ impl AudioSource {
         })
     }
 
-    fn next_frame(&mut self) -> Result<Option<AudioFrame>> {
+    pub(super) fn next_frame(&mut self) -> Result<Option<AudioFrame>> {
         let block = usize::from(self.channels) * self.sample_width;
         let target_bytes = self.chunk_samples.map(|s| s * block);
         loop {

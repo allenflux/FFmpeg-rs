@@ -233,6 +233,11 @@ struct Options {
     preroll: bool,
     custom_io: bool,
     show_data: bool,
+    bitexact: bool,
+    no_parse: bool,
+    skip_pred: bool,
+    skip_idct: bool,
+    data_hash: Option<crate::hashes::DigestState>,
     probe_size: Option<usize>,
     analyze_duration: Option<u64>,
     format: Section,
@@ -462,8 +467,35 @@ impl Options {
                     }
                 }
                 // 本实现没有原版构建字符串和按线程改变的探测结果，线程数仍受预算限制。
-                "-bitexact" => {}
+                "-bitexact" => opts.bitexact = true,
+                "-fflags" => {
+                    opts.no_parse = match next()?.to_string_lossy().as_ref() {
+                        "+noparse" | "noparse" => true,
+                        "-noparse" | "0" => false,
+                        _ => return Err("暂不支持该输入格式标志".into()),
+                    };
+                }
+                "-skip_pred" | "-skip_idct" => {
+                    let all = match next()?.to_string_lossy().as_ref() {
+                        "all" | "48" => true,
+                        "default" | "none" | "0" | "-16" => false,
+                        _ => return Err(format!("{name} 不支持该跳过策略")),
+                    };
+                    if name == "-skip_pred" {
+                        opts.skip_pred = all;
+                    } else {
+                        opts.skip_idct = all;
+                    }
+                }
                 "-show_data" => opts.show_data = true,
+                "-show_data_hash" => {
+                    let alg = next()?;
+                    let name = alg.to_string_lossy();
+                    opts.data_hash = Some(
+                        crate::hashes::DigestState::new(&name)
+                            .ok_or_else(|| format!("未知的摘要算法 {name}"))?,
+                    );
+                }
                 "-threads" => {
                     let n = next()?
                         .to_string_lossy()
@@ -553,6 +585,20 @@ impl Options {
         }
         if opts.program.entries.all && !opts.program_stream.enabled() {
             opts.program_stream.show_all();
+        }
+        if requested.contains("-show_streams") {
+            if !opts.stream.disposition.enabled() {
+                opts.stream.disposition.all = true;
+            }
+            if !opts.stream.tags.enabled() {
+                opts.stream.tags.all = true;
+            }
+        }
+        if requested.contains("-show_format") && !opts.format.tags.enabled() {
+            opts.format.tags.all = true;
+        }
+        if requested.contains("-show_frames") && !opts.frame.side.enabled() {
+            opts.frame.side.all = true;
         }
         Ok(opts)
     }
@@ -724,8 +770,16 @@ impl Row {
                     (_, true) => "DISPOSITION:",
                     (_, false) => "disposition:",
                 };
-                for (k, v) in nested {
-                    emit(prefix, k, v)?;
+                if *key == "disposition" {
+                    for k in DISPOSITIONS {
+                        if let Some(v) = nested.get(k) {
+                            emit(prefix, k, v)?;
+                        }
+                    }
+                } else {
+                    for (k, v) in nested {
+                        emit(prefix, k, v)?;
+                    }
                 }
             } else {
                 emit("", key, value)?;
@@ -882,6 +936,29 @@ fn codec_names(codec: Option<&CodecParameters>) -> (&'static str, &'static str, 
     }
 }
 
+// 按 AV_DISPOSITION 位号输出，不能使用 JSON 键的字母顺序。
+const DISPOSITIONS: [&str; 19] = [
+    "default",
+    "dub",
+    "original",
+    "comment",
+    "lyrics",
+    "karaoke",
+    "forced",
+    "hearing_impaired",
+    "visual_impaired",
+    "clean_effects",
+    "attached_pic",
+    "timed_thumbnails",
+    "non_diegetic",
+    "captions",
+    "descriptions",
+    "metadata",
+    "dependent",
+    "still_image",
+    "multilayer",
+];
+
 fn disposition(track: &Track, mp4: Option<&mp4::Track>, fields: &Fields) -> Map<String, Value> {
     let mut values = Map::new();
     for (name, flag) in [
@@ -910,6 +987,11 @@ fn disposition(track: &Track, mp4: Option<&mp4::Track>, fields: &Fields) -> Map<
             "multilayer".into(),
             Value::from(u8::from(entry.layer_bytes.is_some())),
         );
+    }
+    for name in DISPOSITIONS {
+        if fields.contains(name) {
+            values.entry(name).or_insert(json!(0));
+        }
     }
     values
 }
@@ -1056,15 +1138,18 @@ fn stream_row(
     track: &Track,
     mp4: Option<&mp4::Track>,
     format: &str,
-    section: &Section,
+    opts: &Options,
     first_packet: Option<(i64, u64)>,
     period: Option<rff_core::Rational>,
 ) -> Row {
+    let section = &opts.stream;
     let (kind, name, long) = track_names(track, mp4);
     let mut row = Row::default();
     row.add("index", index);
     row.add("codec_name", name);
-    row.add("codec_long_name", long);
+    if !opts.bitexact {
+        row.add("codec_long_name", long);
+    }
     let profile = match track.codec_params.as_ref() {
         Some(CodecParameters::Video(video)) => video.profile.map(|p| p.get()),
         Some(CodecParameters::Audio(audio)) => audio.profile.map(|p| p.get()),
@@ -1082,15 +1167,19 @@ fn stream_row(
     // 没有可用访问单元时，AAC 对象类型不足以证明解码器实际采用的配置。
     let empty_aac =
         name == "aac" && mp4.is_some_and(|t| t.media_ticks.is_some() && t.count.is_none());
-    row.add(
-        "profile",
-        if empty_aac {
-            Some("unknown")
-        } else {
-            profile_name
-        },
-    );
-    if empty_aac {
+    if opts.bitexact {
+        row.add("profile", profile.map_or(json!("unknown"), |v| json!(v)));
+    } else {
+        row.add(
+            "profile",
+            if empty_aac {
+                Some("unknown")
+            } else {
+                profile_name
+            },
+        );
+    }
+    if empty_aac || kind == "audio" {
         row.add("level", -99);
     }
     if let Some(CodecParameters::Video(video)) = &track.codec_params {
@@ -1226,6 +1315,8 @@ fn stream_row(
     row.add("duration_ts", ticks);
     row.add("duration", seconds.map(|s| format!("{s:.6}")));
     row.add("bit_rate", bit_rate);
+    row.add("max_bit_rate", Value::Null);
+    row.add("bits_per_raw_sample", Value::Null);
     row.add("nb_frames", count.map(|n| n.to_string()));
     if let Some(size) = extra_size
         .or_else(|| mp4?.extra_size.map(|n| n as usize))
@@ -1290,10 +1381,20 @@ impl MediaSource for ProbeSource {
     }
 }
 
+fn add_tag(row: &mut Row, k: &str, v: &str, opts: &Options) {
+    if matches!(opts.output.style, Style::Json)
+        && let Some((_, Value::Object(tags))) = row.0.iter_mut().find(|t| t.0 == "tags")
+    {
+        tags.entry(k).or_insert(json!(v));
+    } else {
+        row.add("tags", json!({(k):v}));
+    }
+}
+
 fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result<Report> {
     let len = file.metadata()?.len();
     let mut periods = Vec::new();
-    let mut head = [0u8; 564];
+    let mut head = [0u8; 8192];
     let n = len.min(head.len() as u64) as usize;
     file.rewind()?;
     file.read_exact(&mut head[..n])?;
@@ -1355,6 +1456,9 @@ fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result
         index,
         &periods,
     )?;
+    if head.starts_with(b"ID3") || head.first() == Some(&0xff) {
+        id3::mp3(&head[..n], &mut report, opts, len);
+    }
     index.groups(opts, &mut report)?;
     if !wave.is_empty() {
         report.chapters = wave;
@@ -1364,13 +1468,7 @@ fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result
             row.0.retain(|(key, _)| *key != "tags");
         }
         for (key, value) in ape.into_iter().flatten().chain(private) {
-            if matches!(opts.output.style, Style::Json)
-                && let Some((_, Value::Object(tags))) = row.0.iter_mut().find(|t| t.0 == "tags")
-            {
-                tags.entry(key).or_insert(json!(value));
-            } else {
-                row.add("tags", json!({(key):value}));
-            }
+            add_tag(row, &key, &value, opts);
         }
     }
     Ok(report)
@@ -1459,7 +1557,7 @@ fn inspect_source(
                     track,
                     index.tracks.get(&track.id),
                     format,
-                    &opts.stream,
+                    opts,
                     first.get(&track.id).copied(),
                     periods.get(i).copied().flatten(),
                 );
@@ -1526,7 +1624,9 @@ fn inspect_source(
     row.add("nb_programs", 0);
     row.add("nb_stream_groups", 0);
     row.add("format_name", name);
-    row.add("format_long_name", long);
+    if !opts.bitexact {
+        row.add("format_long_name", long);
+    }
     row.add("start_time", start.map(|s| format!("{s:.6}")));
     row.add("duration", duration.map(|s| format!("{s:.6}")));
     row.add("size", size.map(|s| s.to_string()));
@@ -1535,17 +1635,31 @@ fn inspect_source(
         size.zip(duration)
             .and_then(|(bytes, secs)| rate(bytes, secs)),
     );
+    if format == "ogg" {
+        row.add("probe_score", if opts.forced.is_some() { 0 } else { 100 });
+    }
     let mut tags = Map::new();
     for (k, v) in &index.tags {
         if opts.format.tags.contains(k) {
             tags.insert(k.clone(), Value::String(v.clone()));
         }
     }
-    if opts.format.tags.enabled()
+    if (opts.format.tags.enabled() || format == "ogg" && opts.stream.tags.enabled())
         && let Some(metadata) = reader.metadata().skip_to_latest()
     {
         let mut remaining = budget / 4;
         for tag in &metadata.media.tags {
+            if format == "ogg" {
+                if let RawValue::String(value) = &tag.raw.value
+                    && opts.stream.tags.contains(&tag.raw.key)
+                    && let Some(row) = report.streams.first_mut()
+                    && let Some(rest) = remaining.checked_sub(tag.raw.key.len() + value.len() + 64)
+                {
+                    add_tag(row, &tag.raw.key, value.as_ref(), opts);
+                    remaining = rest;
+                }
+                continue;
+            }
             let key = match &tag.std {
                 Some(StandardTag::Encoder(_)) => "encoder",
                 Some(StandardTag::TrackTitle(_)) => "title",

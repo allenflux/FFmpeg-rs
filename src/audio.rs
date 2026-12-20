@@ -277,6 +277,7 @@ pub struct Audio {
     decoder: Box<dyn Decoder>,
     raw_s32: Option<(u16, u32)>,
     integer_decode: bool,
+    planar_float: bool,
     encoder: Output,
     filters: Option<AudioGraph>,
     // 滤镜保留的时间戳可能不从零开始，不能混入编码器的已送采样计数。
@@ -386,6 +387,13 @@ impl Audio {
             }
             _ => SampleFormat::F32,
         };
+        // WavPack 在读包时已经交织。等速转换仍按原版平面浮点的分组方式量化。
+        let planar_float = input.codec_id == CodecId::Pcm
+            && input.codec_tag == Some(*b"wvpk")
+            && decoded_format == SampleFormat::F32
+            && rate.unwrap_or(input.sample_rate) == input.sample_rate
+            && channels.unwrap_or(input.channels) == input.channels
+            && matches!(options.get("af"), None | Some("" | "aresample"));
         let mut filters = options
             .get("af")
             .filter(|s| !s.is_empty())
@@ -393,6 +401,7 @@ impl Audio {
                 // 将输出约束交给图协商，避免中间 planar 或浮点格式多做一次量化。
                 let output;
                 let final_format = match (codec, options.get("sample_fmt")) {
+                    (CodecId::Pcm, Some("s16" | "pcm_s16le") | None) if planar_float => None,
                     (CodecId::Pcm, Some("s16" | "pcm_s16le") | None)
                     | (CodecId::PcmAlaw | CodecId::PcmMulaw, _) => Some("s16"),
                     (CodecId::Pcm, Some("s24" | "s32" | "pcm_s24le" | "pcm_s32le")) => Some("s32"),
@@ -458,6 +467,7 @@ impl Audio {
         }
         let format = match (codec, options.get("sample_fmt")) {
             (CodecId::Pcm, Some("flt" | "f32" | "pcm_f32le")) => SampleFormat::F32,
+            (CodecId::Pcm, Some("dbl" | "f64" | "pcm_f64le")) => SampleFormat::F64,
             (CodecId::PcmAlaw | CodecId::PcmMulaw, _) | (CodecId::Pcm, Some("u8" | "pcm_u8")) => {
                 SampleFormat::U8
             }
@@ -518,7 +528,7 @@ impl Audio {
             Output::Aac(Box::new(enc))
         } else if matches!(
             format,
-            SampleFormat::U8 | SampleFormat::S24 | SampleFormat::S32
+            SampleFormat::U8 | SampleFormat::S24 | SampleFormat::S32 | SampleFormat::F64
         ) {
             Output::Packed(None)
         } else {
@@ -545,6 +555,7 @@ impl Audio {
                 decoder,
                 raw_s32,
                 integer_decode: decoded_format == SampleFormat::S32,
+                planar_float,
                 encoder,
                 filters,
                 pcm_offset: 0,
@@ -882,6 +893,46 @@ impl Audio {
         }
         if rate == self.rate
             && frame.channels == self.channels
+            && self.format == SampleFormat::F64
+            && let Output::Packed(slot) = &mut self.encoder
+        {
+            // S32 直接提升到双精度，避免以单精度为中介丢失低位。
+            let size = frame
+                .samples
+                .checked_mul(usize::from(self.channels) * 8)
+                .filter(|&n| n <= *available)
+                .ok_or("双精度 PCM 输出超过内存预算")?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(size)
+                .map_err(|_| "无法分配双精度 PCM 缓冲")?;
+            for bytes in frame.planes[0][..frame.samples * stride]
+                .chunks_exact(frame.format.bytes_per_sample())
+            {
+                let value = match frame.format {
+                    SampleFormat::S16 => {
+                        f64::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.
+                    }
+                    SampleFormat::S32 => {
+                        f64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                            / 2147483648.
+                    }
+                    SampleFormat::F32 => {
+                        f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                    }
+                    SampleFormat::F64 => {
+                        data.extend_from_slice(bytes);
+                        continue;
+                    }
+                    _ => return Err("不支持的双精度 PCM 来源".into()),
+                };
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            *slot = Some(Packet::from_data(self.index, data));
+            self.sent += frame.samples as i64;
+            return self.drain(packets, available);
+        }
+        if rate == self.rate
+            && frame.channels == self.channels
             && frame.format == SampleFormat::S32
             && let Output::Packed(slot) = &mut self.encoder
         {
@@ -1071,7 +1122,11 @@ impl Audio {
                 let mut data = Vec::new();
                 data.try_reserve_exact(size)
                     .map_err(|_| "无法分配 PCM 缓冲")?;
-                if width == 1 {
+                if self.format == SampleFormat::F64 {
+                    for &sample in samples {
+                        data.extend_from_slice(&f64::from(sample).to_le_bytes());
+                    }
+                } else if width == 1 {
                     if let Some(table) = companding_table(self.codec) {
                         for &sample in samples {
                             let pcm = (sample * 32768.).round_ties_even() as i16;
@@ -1096,10 +1151,10 @@ impl Audio {
                 .map_err(|e| e.to_string())?,
             Output::Other(enc) => {
                 let mut plane = Vec::with_capacity(samples.len() * self.format.bytes_per_sample());
-                // AAC 解码器输出平面浮点，原版按各声道的帧数取 16 的整倍数。
-                let group_end = if self.input_codec == CodecId::Aac
-                    && self.resampler.is_none()
-                    && self.filters.is_none()
+                // 平面浮点按各声道的样本数取 16 的整倍数，尾部使用标量舍入。
+                let group_end = if self.resampler.is_none()
+                    && (self.planar_float
+                        || (self.input_codec == CodecId::Aac && self.filters.is_none()))
                 {
                     (count & !15) * usize::from(self.channels)
                 } else {

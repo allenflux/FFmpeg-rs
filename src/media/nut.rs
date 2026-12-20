@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! NUT v3 单轨裸视频输出。按 libavformat/nutenc.c 的帧码规则生成包头，
+//! NUT v3 单轨裸视频或 PCM 输出。按 libavformat/nutenc.c 的帧码规则生成包头，
 //! 逐包写出图像，只保留同步点位置和时间戳，支持不可寻址的管道和摘要协议。
 use super::*;
+pub(super) mod pcm;
 use crate::convert::pixels::Format;
 use crate::hashes::{crc, table};
 use rff_core::Result as AvResult;
@@ -44,14 +45,22 @@ fn entry(b: &mut Vec<u8>, name: &str, value: &str) {
 }
 
 // 每条记录只写与上一条不同的字段。保留 0、255 和 'N'，为普通帧分配 249 个余数码。
-fn frame_codes(b: &mut Vec<u8>, step: u64) {
+fn frame_codes(b: &mut Vec<u8>, step: u64, audio: Option<usize>) {
     let invalid = [INVALID, 6, 0, 0, 0, 0, 0, 1];
     fields(b, &invalid);
     fields(b, &[CODED, 2, 1, 1]);
     fields(b, &[SIZE | PTS, 1, 0]);
     fields(b, &[KEY | SIZE | PTS, 0]);
-    fields(b, &[KEY | SIZE, 1, 2 * step - 1]);
-    fields(b, &[SIZE, 2, 2 * step - 1, 249]);
+    if let Some(align) = audio {
+        // 音频预留四个帧码，分别预测零或一个采样点的时间增量和两种块大小。
+        for delta in [0, 1] {
+            fields(b, &[KEY, 4, delta, align as u64 + 2, 0, align as u64]);
+        }
+        fields(b, &[KEY | SIZE, 2, 1, 246]);
+    } else {
+        fields(b, &[KEY | SIZE, 1, 2 * step - 1]);
+        fields(b, &[SIZE, 2, 2 * step - 1, 249]);
+    }
     fields(b, &invalid);
     // NUT 的公共前缀表，与帧数据本身无关。
     let prefixes: [&[u8]; 6] = [
@@ -68,10 +77,16 @@ fn frame_codes(b: &mut Vec<u8>, step: u64) {
     }
 }
 
-pub(super) struct RawVideo {
+#[derive(Clone, Copy)]
+enum Track {
+    Video(Format),
+    Audio(pcm::Spec),
+}
+
+pub(super) struct Writer {
     writer: rff_format::Output,
     crc: &'static [u32],
-    fmt: Format,
+    track: Track,
     exact: bool,
     metadata: Vec<(String, String)>,
     frame_bytes: usize,
@@ -82,17 +97,21 @@ pub(super) struct RawVideo {
     index: Vec<(u64, u64)>,
 }
 
-impl RawVideo {
+impl Writer {
     pub fn new(writer: rff_format::Output, job: &Job) -> Result<Self> {
-        let fmt = Format::parse(
-            job.output_pixel_format
-                .as_deref()
-                .ok_or("NUT 需要指定裸视频像素格式")?,
-        )?;
+        let track = if let Some(spec) = job.audio.as_deref().and_then(pcm::Spec::parse) {
+            Track::Audio(spec)
+        } else {
+            Track::Video(Format::parse(
+                job.output_pixel_format
+                    .as_deref()
+                    .ok_or("NUT 需要指定裸视频像素格式")?,
+            )?)
+        };
         Ok(Self {
             writer,
             crc: table(3).ok_or("无法初始化 NUT 校验表")?,
-            fmt,
+            track,
             exact: job.bitexact,
             metadata: job
                 .metadata
@@ -107,6 +126,20 @@ impl RawVideo {
             last: 0,
             index: vec![],
         })
+    }
+    fn global_info(&mut self) -> AvResult<()> {
+        let mut info = vec![0, 0, 0, 0];
+        put(
+            &mut info,
+            self.metadata.len() as u64 + u64::from(!self.exact),
+        );
+        for (key, value) in &self.metadata {
+            entry(&mut info, key, value);
+        }
+        if !self.exact {
+            entry(&mut info, "encoder", "Lavf63.21.102");
+        }
+        self.block(INFO, &info)
     }
     fn write(&mut self, data: &[u8]) -> AvResult<()> {
         self.writer.write_all(data)?;
@@ -125,16 +158,57 @@ impl RawVideo {
         self.write(&crc(self.crc, 0, body).to_le_bytes())
     }
 }
-impl Muxer for RawVideo {
+impl Muxer for Writer {
     fn write_header(&mut self, streams: &[Stream]) -> AvResult<()> {
         let [s] = streams else {
-            return Err(Error::unsupported("NUT 暂时只支持单轨裸视频"));
+            return Err(Error::unsupported("NUT 暂时只支持单轨输出"));
+        };
+        let fmt = match self.track {
+            Track::Video(fmt) => fmt,
+            Track::Audio(spec) => {
+                if s.codec_id != CodecId::Pcm
+                    || s.channels == 0
+                    || s.sample_rate == 0
+                    || s.sample_format != Some(spec.format())
+                {
+                    return Err(Error::invalid("NUT PCM 输出格式或采样参数不匹配"));
+                }
+                self.frame_bytes = usize::from(s.channels) * spec.width();
+                self.shift = if s.sample_rate <= 1000 { 7 } else { 14 };
+                let rate = u64::from(s.sample_rate);
+                let mut body = Vec::new();
+                fields(&mut body, &[3, 1, MAX_DISTANCE, 1, 1, rate]);
+                frame_codes(&mut body, 1, Some(self.frame_bytes));
+                let mut data = vec![0, 1, 4];
+                data.extend_from_slice(&spec.tag);
+                fields(
+                    &mut data,
+                    &[
+                        0,
+                        u64::from(self.shift),
+                        rate,
+                        0,
+                        0,
+                        0,
+                        rate,
+                        1,
+                        u64::from(s.channels),
+                    ],
+                );
+                let mut info = vec![1, 0, 0, 0, 1];
+                let version = if self.exact { "Lavc" } else { "Lavc63.31.101" };
+                entry(&mut info, "encoder", &format!("{version} {}", spec.name()));
+                self.write(b"nut/multimedia container\0")?;
+                self.block(MAIN, &body)?;
+                self.block(STREAM, &data)?;
+                self.global_info()?;
+                return self.block(INFO, &info);
+            }
         };
         if s.codec_id != CodecId::RawVideo || s.time_base.num <= 0 || s.time_base.den <= 0 {
             return Err(Error::unsupported("NUT 需要裸视频及有效的帧周期"));
         }
-        self.frame_bytes = self
-            .fmt
+        self.frame_bytes = fmt
             .bytes((s.width as usize, s.height as usize))
             .map_err(|_| Error::invalid("无效的裸视频尺寸"))?;
         let (mut num, mut den) = (s.time_base.num as u64, s.time_base.den as u64);
@@ -155,12 +229,12 @@ impl Muxer for RawVideo {
         self.write(b"nut/multimedia container\0")?;
         let mut body = vec![];
         fields(&mut body, &[3, 1, MAX_DISTANCE, 1, num, den]);
-        frame_codes(&mut body, self.step);
+        frame_codes(&mut body, self.step, None);
         self.block(MAIN, &body)?;
 
         let mut video = vec![0, 0, 4];
         // 无专用标签时沿用原版 ff_nut_video_tags 中第一个裸视频标签。
-        let tag = self.fmt.codec_tag();
+        let tag = fmt.codec_tag();
         video.extend_from_slice(&if tag == 0 {
             *b"RGB\x0f"
         } else {
@@ -187,18 +261,7 @@ impl Muxer for RawVideo {
             ],
         );
         self.block(STREAM, &video)?;
-        let mut info = vec![0, 0, 0, 0];
-        put(
-            &mut info,
-            self.metadata.len() as u64 + u64::from(!self.exact),
-        );
-        for (key, value) in &self.metadata {
-            entry(&mut info, key, value);
-        }
-        if !self.exact {
-            entry(&mut info, "encoder", "Lavf63.21.102");
-        }
-        self.block(INFO, &info)?;
+        self.global_info()?;
         let mut stream = vec![1, 0, 0, 0, 2];
         entry(
             &mut stream,
@@ -220,10 +283,16 @@ impl Muxer for RawVideo {
     fn write_packet(&mut self, p: &Packet) -> AvResult<()> {
         if p.stream_index != 0
             || !p.flags.keyframe
-            || p.data.len() != self.frame_bytes
+            || self.frame_bytes == 0
+            || match self.track {
+                Track::Video(_) => p.data.len() != self.frame_bytes,
+                Track::Audio(_) => {
+                    p.data.is_empty() || !p.data.len().is_multiple_of(self.frame_bytes)
+                }
+            }
             || p.pts != p.dts
         {
-            return Err(Error::invalid("NUT 裸视频帧大小、顺序或关键帧标记无效"));
+            return Err(Error::invalid("NUT 帧大小、顺序或关键帧标记无效"));
         }
         let pts = p
             .pts
@@ -263,7 +332,12 @@ impl Muxer for RawVideo {
             put(&mut header, coded);
             put(&mut header, size);
             header.extend_from_slice(&crc(self.crc, 0, &header).to_le_bytes());
-        } else if delta == self.step {
+        } else if matches!(self.track, Track::Audio(_))
+            && size == self.frame_bytes as u64
+            && delta <= 1
+        {
+            header.push(4 + 2 * delta as u8);
+        } else if matches!(self.track, Track::Video(_)) && delta == self.step {
             header.push(4);
             put(&mut header, size);
         } else {
@@ -272,7 +346,10 @@ impl Muxer for RawVideo {
             put(&mut header, size);
         }
         self.write(&header)?;
-        self.write(&p.data)?;
+        match self.track {
+            Track::Video(_) => self.write(&p.data)?,
+            Track::Audio(spec) => self.write(&spec.convert(&p.data, self.frame_bytes, true)?)?,
+        }
         self.last = pts;
         Ok(())
     }

@@ -13,11 +13,12 @@ mod helpers;
 pub(crate) use helpers::video_size;
 pub(crate) mod audio_seek;
 mod mov;
-pub(crate) use mov::StsdSwitch;
+pub(crate) use mov::{MovTiming, StsdSwitch};
 pub(crate) mod ogg;
 mod output;
 mod queues;
 mod seek;
+pub(crate) mod wave;
 use crate::avutil::{av_free, av_mallocz};
 use rff_core::{CodecId, Error, MediaType, PixelFormat, SampleFormat};
 use rff_format::{Demuxer, Stream};
@@ -530,6 +531,7 @@ struct Track {
     mov_seek_shift: i64,
     sdtp: Vec<u8>,
     stsd: mov::StsdSwitch,
+    mov_timing: MovTiming,
     last_stsd_index: usize,
     mkv_pts: Vec<i64>,
 }
@@ -561,6 +563,7 @@ impl Track {
 }
 
 enum Source {
+    Wave(Box<wave::Reader>),
     Other(Box<dyn Demuxer>),
     Ogg(Box<ogg::Reader<LimitedFile>>),
     Adts(Box<crate::probe::AdtsReader<LimitedFile>>),
@@ -570,6 +573,7 @@ impl Deref for Source {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Other(d) => &**d,
+            Self::Wave(d) => &**d,
             Self::Adts(d) => &**d,
             Self::Ogg(d) => &**d,
         }
@@ -579,6 +583,7 @@ impl DerefMut for Source {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Other(d) => &mut **d,
+            Self::Wave(d) => &mut **d,
             Self::Adts(d) => &mut **d,
             Self::Ogg(d) => &mut **d,
         }
@@ -642,7 +647,9 @@ macro_rules! codecs {
                 65549 => c"pcm_s24be",
                 65544 => c"pcm_s32le",
                 65545 => c"pcm_s32be",
+                65556 => c"pcm_f32be",
                 65557 => c"pcm_f32le",
+                65558 => c"pcm_f64be",
                 65559 => c"pcm_f64le",
                 0 => c"none",
                 _ => decoder::catalog::name(id),
@@ -738,7 +745,11 @@ fn track(mut s: Stream) -> Result<Track, i32> {
             _ => -1,
         },
     };
-    if s.codec_id == CodecId::Pcm
+    if matches!(s.codec_id, CodecId::PcmAlaw | CodecId::PcmMulaw) {
+        p.bits_per_coded_sample = 8;
+        p.block_align = p.ch_layout.nb_channels;
+        p.bit_rate = i64::from(p.block_align) * 8 * i64::from(p.sample_rate);
+    } else if s.codec_id == CodecId::Pcm
         && let Some(f) = s.sample_format
     {
         p.bits_per_coded_sample = 8 * f.bytes_per_sample() as i32;
@@ -791,6 +802,7 @@ fn track(mut s: Stream) -> Result<Track, i32> {
         mov_seek_shift: 0,
         sdtp: Vec::new(),
         stsd: mov::StsdSwitch::default(),
+        mov_timing: MovTiming::default(),
         last_stsd_index: usize::MAX,
         mkv_pts: Vec::new(),
         stream: st,
@@ -1221,9 +1233,11 @@ impl Context {
         let adts = audio_seek::adts_offset(&header[..n]);
         let magic = adts
             .map(|_| &audio_seek::AAC)
+            .or_else(|| header[..n].starts_with(b".snd").then_some(&wave::AU))
             .or_else(|| reg.probe(&header[..n]));
         let fmt = match forced {
             Some("aac") => Some(&audio_seek::AAC),
+            Some("au") => Some(&wave::AU),
             Some(name) => reg.by_name(name),
             None => magic.or_else(|| reg.by_extension(path.extension()?.to_str()?)),
         }
@@ -1271,7 +1285,16 @@ impl Context {
             } else {
                 None
             };
-        let mut demux = if fmt.name == "aac" {
+        let mut demux = if fmt.name == "wav"
+            && let Some(layout) = wave::Header::parse(&header[..n], len)
+        {
+            Source::Wave(Box::new(wave::Reader::new(source, layout)?))
+        } else if fmt.name == "au" {
+            Source::Wave(Box::new(wave::Reader::new(
+                source,
+                wave::Header::au(&header[..n], len).ok_or(INVALID)?,
+            )?))
+        } else if fmt.name == "aac" {
             let (reader, sbr) =
                 crate::probe::AdtsReader::open(source, adts.ok_or(INVALID)?).map_err(io_error)?;
             adts_sbr = sbr;
@@ -1340,11 +1363,25 @@ impl Context {
                 s.duration = Some(d);
             }
             let mut t = track(s)?;
+            if fmt.name == "au" {
+                t.params.codec_id = match t.params.codec_tag {
+                    2 => 65540,
+                    3 => 65537,
+                    4 => 65549,
+                    5 => 65545,
+                    6 => 65556,
+                    7 => 65558,
+                    _ => t.params.codec_id,
+                };
+            }
             if let Source::Ogg(reader) = &demux {
                 reader.configure(&mut t)?;
             }
             if let Some(index) = demux.sample_index() {
                 t.mov_info(index, mov_tracks.get_mut(i));
+                if matches!(fmt.name, "mov" | "mp4") && t.params.codec_type == 0 {
+                    t.mov_timing = MovTiming::read(index, i, t.stream.time_base);
+                }
             }
             if t.params.codec_id == 86018 {
                 let p = &mut t.params;
@@ -1744,6 +1781,8 @@ impl Input {
         pkt.flags = i32::from(packet.flags.keyframe || t.params.codec_type == 1);
         if let Source::Ogg(reader) = &mut self.demux {
             reader.decorate(t, pkt, &packet)?;
+        } else if let Source::Wave(reader) = &self.demux {
+            pkt.pos = reader.pos;
         } else if let Source::Adts(reader) = &mut self.demux {
             pkt.pos = reader.pos as i64;
             decoder::packet::skip_samples(pkt, std::mem::take(&mut t.seek_skip), 0)?;
