@@ -17,7 +17,7 @@ cp src/aac-compat/LICENSE target/dist/LICENSE.aac-compat
 cp src/aac-compat/NOTICE target/dist/NOTICE.aac-compat
 mkdir -p target/dist/rust target/dist/scripts
 cp scripts/abi_coverage.py scripts/check_elf_abi.py scripts/check_imports.sh target/dist/scripts/
-cp rust/MAP.md rust/FATE.md rust/fate-results.tsv rust/VALIDATION.md rust/ENDURANCE.md rust/SERVICE.md rust/service-recheck.json rust/UHD.md rust/uhd-results.json rust/unreferenced-client-symbols.txt rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
+cp rust/MAP.md rust/FATE.md rust/fate-results.tsv rust/VALIDATION.md rust/ENDURANCE.md rust/SERVICE.md rust/service-recheck.json rust/UHD.md rust/uhd-results.json rust/UHD-MATRIX.md rust/uhd-matrix.json rust/unreferenced-client-symbols.txt rust/exports.txt rust/linux-exports.txt rust/missing-exports.txt target/dist/rust/
 for name in avcodec avformat avutil avdevice avfilter swscale swresample; do
     ln -sf "libffmpeg_rs.$suffix" "target/dist/lib/lib$name.$suffix"
 done

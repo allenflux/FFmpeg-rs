@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess as sp
 import tempfile
 import time
+import threading
 
 from compression_service import FIELDS, OPTIONS, parameters, probe, stream
 
@@ -45,22 +46,32 @@ def run(args):
         raise RuntimeError("请为每路配置最多一核及 512 MiB 组配额，并确保有足够的可用核")
     if (args.reference / 'ffprobe').samefile(args.bin / 'ffprobe'):
         raise RuntimeError("需要独立的参考解码器")
-    info = probe(args.reference, args.input, True)
-    video = stream(info, 'video')
-    frames = verify(args.reference, args.input)
-    if not frames or min(video['width'], video['height']) < 2160 or max(video['width'], video['height']) < 3840:
-        raise RuntimeError("请输入 4K 视频")
-    prefix, tail, target, budget = parameters(args.input, info)
+    # 原版只用于测前准备和测后核验，所有待测输出都经完整服务路径。
+    cases = []
+    for path in args.input:
+        info = probe(args.reference, path, True)
+        video = stream(info, 'video')
+        frames = verify(args.reference, path)
+        if not frames or min(video['width'], video['height']) < 2160 or max(video['width'], video['height']) < 3840:
+            raise RuntimeError(f"{path.name} 需要可解码的 4K 视频")
+        cases.append((path, info, frames, *parameters(path, info)))
+    if len({p.name for p in args.input}) != len(cases):
+        raise ValueError("样片文件名不能重复")
+    descriptions = [dict(file=p.name, input=digest(p), frames=len(frames), target_kbps=rate,
+                         input_bytes=p.stat().st_size, budget=budget)
+                    for p, _, frames, _, _, rate, budget in cases]
     before = events()
     env = dict(os.environ, FFMPEG_RS_NETWORK='0', FFMPEG_RS_GPU='0',
                FFMPEG_RS_CPU_CORES='1', FFMPEG_RS_MEMORY_MB='512', MALLOC_ARENA_MAX='2')
     query = [*OPTIONS, '-show_entries', FIELDS, '-of', 'json=compact=1']
-    print(json.dumps(dict(input=digest(args.input), frames=len(frames), target_kbps=target,
+    details = descriptions[0] if len(cases) == 1 else dict(inputs=descriptions)
+    print(json.dumps(dict(**details, allowed=cpus,
                           ffmpeg=digest(args.bin / 'ffmpeg'), ffprobe=digest(args.bin / 'ffprobe'),
                           workers=args.workers, deadline=args.timeout, quota=quota, period=period,
                           memory_max=mem, pin=not args.scheduler)), flush=True)
 
-    def compress(lane):
+    def compress(lane, case):
+        path, info, frames, prefix, tail, target, budget = case
         guard = [] if args.scheduler else ['taskset', '-c', str(cpus[lane])]
         guard += ['chrt', '--idle', '0', 'ionice', '-t', '-c', '3', 'prlimit', '--as=536870912', '--']
         started = time.monotonic()
@@ -88,6 +99,9 @@ def run(args):
                                     stat = Path(f'/proc/{p.pid}/stat').read_text().rsplit(')', 1)[1].split()
                                     activity['cpu_seconds'] = (int(stat[11]) + int(stat[12])) / os.sysconf('SC_CLK_TCK')
                                     activity['cpus'] = sorted(os.sched_getaffinity(p.pid))
+                                    status = Path(f'/proc/{p.pid}/status').read_text().splitlines()
+                                    rss = next((int(row.split()[1]) for row in status if row.startswith('VmHWM:')), 0)
+                                    activity['rss_kib'] = max(activity.get('rss_kib', 0), rss)
                                 except (FileNotFoundError, ProcessLookupError):
                                     continue
                     else:
@@ -103,10 +117,11 @@ def run(args):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / 'output.mp4'
             try:
-                if json.loads(invoke('ffprobe', [*query, args.input])) != info:
+                if json.loads(invoke('ffprobe', [*query, path])) != info:
                     raise RuntimeError("输入元数据不符")
                 kbps = target
                 for attempt in range(2):
+                    activity['attempts'] = attempt + 1
                     invoke('ffmpeg', [*prefix, '-b:v', f'{kbps}k', *tail, out])
                     size = out.stat().st_size
                     if 0 < size <= budget:
@@ -125,43 +140,66 @@ def run(args):
                     or abs(float(result['format']['duration']) - float(info['format']['duration'])) > .25
                     or len(list(Path(d).iterdir())) != 1):
                 raise RuntimeError("产物未通过服务校验")
+            if probe(args.reference, out, True) != result:
+                raise RuntimeError("输出探测字段与独立参考程序不符")
             if verify(args.reference, out) != frames:
                 raise RuntimeError("独立解码帧数、尺寸或时间戳不同")
             return dict(lane=lane, seconds=round(elapsed, 3), bytes=size,
-                        attempts=attempt + 1, sha256=digest(out), **activity)
+                        sha256=digest(out), **activity)
 
-    start = time.monotonic()
-    expected = args.sha256
+    # 各路独立轮转，慢任务不会让已经空闲的路等待下一批，最后一轮全部排空。
+    lock = threading.Lock()
+    ready = threading.Barrier(args.workers)
+    expected = {args.input[0].name: args.sha256} if args.sha256 else {}
     duration = []
-    timeouts = rounds = 0
+    failures = []
+    start = time.monotonic()
+
+    def worker(lane):
+        ready.wait(timeout=30)
+        index = 0
+        while not index or time.monotonic() - start < args.seconds:
+            case = cases[(index + lane) % len(cases)]
+            name = case[0].name
+            begin = time.monotonic()
+            try:
+                result = compress(lane, case)
+            except (RuntimeError, OSError, ValueError, KeyError, sp.SubprocessError) as error:
+                result = dict(lane=lane, error=str(error)[:300], seconds=round(time.monotonic()-begin, 3))
+            index += 1
+            with lock:
+                if 'sha256' in result:
+                    if result['sha256'] != expected.setdefault(name, result['sha256']):
+                        result['error'] = "输出与基准或同片源前次编码不一致"
+                if 'error' in result or result.get('timeout'):
+                    failures.append(result)
+                else:
+                    duration.append(result['seconds'])
+                print(json.dumps(dict(file=name, index=index, started=round(begin-start, 3),
+                                      memory=int((CG / 'memory.current').read_text()), **result)),
+                      flush=True)
+                if result.get('error') and result['seconds'] < .1:
+                    raise RuntimeError(result['error'])
+
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        # 每轮同时发起，最后一轮也必须跑完并独立验证。
-        while rounds == 0 or time.monotonic() - start < args.seconds:
-            rounds += 1
-            batch = list(pool.map(compress, range(args.workers)))
-            for item in batch:
-                if item.get('timeout'):
-                    timeouts += 1
-                    continue
-                expected = expected or item['sha256']
-                if item['sha256'] != expected:
-                    raise RuntimeError("输出与基准或前一轮不一致")
-                duration.append(item['seconds'])
-            print(json.dumps(dict(round=rounds, batch=batch)), flush=True)
+        list(pool.map(worker, range(args.workers)))
     after = events()
     changes = {k: after[k] - before[k] for k in ('max', 'oom', 'oom_kill')}
     duration.sort()
+    timeouts = sum(bool(f.get('timeout')) for f in failures)
     print(json.dumps(dict(elapsed=round(time.monotonic() - start, 3), passed=len(duration),
-                          timeouts=timeouts, sha256=expected, memory_peak=int((CG / 'memory.peak').read_text()),
-                          events=changes, worst=max(duration, default=None),
+                          timeouts=timeouts, errors=len(failures)-timeouts,
+                          sha256=expected if len(cases) > 1 else expected.get(args.input[0].name),
+                          memory_peak=int((CG / 'memory.peak').read_text()), events=changes,
+                          worst=max(duration, default=None),
                           p95=duration[math.ceil(len(duration) * .95) - 1] if duration else None)), flush=True)
-    if timeouts or changes['oom'] or changes['oom_kill'] or not duration:
+    if failures or changes['oom'] or changes['oom_kill'] or len(expected) != len(cases) or not duration:
         raise SystemExit(1)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', required=True, type=Path)
+    parser.add_argument('--input', required=True, type=Path, nargs='+')
     parser.add_argument('--bin', type=Path, default=Path('target/release'))
     parser.add_argument('--reference', type=Path, default=Path('target/native/dist/bin'))
     parser.add_argument('--workers', type=int, default=2)
@@ -172,4 +210,6 @@ if __name__ == '__main__':
     opt = parser.parse_args()
     if not __debug__ or not 1 <= opt.workers <= 32 or not 0 <= opt.seconds <= 86400 or not 1 <= opt.timeout <= 300:
         parser.error("需要断言、1 至 32 路、0 至 86400 秒压测和 1 至 300 秒超时")
+    if opt.sha256 and len(opt.input) > 1:
+        parser.error("--sha256 只适用于单一片源")
     run(opt)

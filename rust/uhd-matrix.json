@@ -1,0 +1,1206 @@
+{
+  "inputs": {
+    "n00-01s.mp4": {
+      "file": "n00-01s.mp4",
+      "input": "11cc34750b7a50330aedf6879ce48f32f2919b0189e6d84094237c105692f8e4",
+      "frames": 24,
+      "target_kbps": 7477,
+      "input_bytes": 3218634,
+      "budget": 965590
+    },
+    "n00-03s.mp4": {
+      "file": "n00-03s.mp4",
+      "input": "e8004141a1704d6770c7966c0627f58e9d7a913be5d5471c5f6b5dcbdcfb3f99",
+      "frames": 72,
+      "target_kbps": 7592,
+      "input_bytes": 9791413,
+      "budget": 2937423
+    },
+    "n00-06s.mp4": {
+      "file": "n00-06s.mp4",
+      "input": "08e751a983b1cd90b96a0e8ed93eb1c85b864bb7753ee2f6606211763ae068f7",
+      "frames": 144,
+      "target_kbps": 7642,
+      "input_bytes": 19705062,
+      "budget": 5911518
+    },
+    "n08-01s.mp4": {
+      "file": "n08-01s.mp4",
+      "input": "982f7b5092aad872058193bc1ec6693adeb557216104e860897f2592627d75b5",
+      "frames": 24,
+      "target_kbps": 25341,
+      "input_bytes": 10892250,
+      "budget": 3267675
+    },
+    "n08-03s.mp4": {
+      "file": "n08-03s.mp4",
+      "input": "aed5f3c6734b318c359764b49e7ba75d028e93157499c16858f5beafc3ebb66c",
+      "frames": 72,
+      "target_kbps": 26660,
+      "input_bytes": 34363171,
+      "budget": 10308951
+    },
+    "n08-06s.mp4": {
+      "file": "n08-06s.mp4",
+      "input": "d231c595edf13977ff3bea922caa74242891b2d8b2656cf41c8f63628ca7d9f4",
+      "frames": 144,
+      "target_kbps": 27144,
+      "input_bytes": 69966190,
+      "budget": 20989857
+    },
+    "n18-01s.mp4": {
+      "file": "n18-01s.mp4",
+      "input": "f64b737b5ff9baa8a57fdbc4d6c6bead01b12531c349cdc3f2e007385d42c49e",
+      "frames": 24,
+      "target_kbps": 100000,
+      "input_bytes": 43249203,
+      "budget": 12974760
+    },
+    "n18-03s.mp4": {
+      "file": "n18-03s.mp4",
+      "input": "c516dcd03de38212c78d1b071d83d346bd7e501df6a95de655fcac060a61947a",
+      "frames": 72,
+      "target_kbps": 100000,
+      "input_bytes": 131691435,
+      "budget": 39507430
+    },
+    "n18-06s.mp4": {
+      "file": "n18-06s.mp4",
+      "input": "91bebe638081d96cbe8553b38ff48af4b4748c2c2bcd4c3fff67514ebf271ec1",
+      "frames": 144,
+      "target_kbps": 100000,
+      "input_bytes": 264286929,
+      "budget": 79286078
+    },
+    "n00-12s.mp4": {
+      "file": "n00-12s.mp4",
+      "input": "b01541748f021e90263a6184855852ebb04abf4267fe78ed91a59fb98f432559",
+      "frames": 288,
+      "target_kbps": 7617,
+      "input_bytes": 39272714,
+      "budget": 11781814
+    },
+    "n08-12s.mp4": {
+      "file": "n08-12s.mp4",
+      "input": "979951a41ba19c976faafc78920c57ffabd36a48572765bebaaa0e2f584c171b",
+      "frames": 288,
+      "target_kbps": 27280,
+      "input_bytes": 140627088,
+      "budget": 42188126
+    },
+    "n18-12s.mp4": {
+      "file": "n18-12s.mp4",
+      "input": "8834c94019f1b905106df8f7d9ba27a0810aefbb3a319bc92d50124485505b2d",
+      "frames": 288,
+      "target_kbps": 100000,
+      "input_bytes": 528976137,
+      "budget": 158692841
+    }
+  },
+  "output_sha256": {
+    "n00-01s.mp4": "1d32e3ad2772638327d61330eb8b3e4f27b999624a3172e148325ec457fb3a85",
+    "n08-01s.mp4": "c9f767e53cd2c7a0f2dabf23f3b96f24ae9c110c854f8208057184639c0e20f1",
+    "n00-03s.mp4": "7c8e31197b4f296f711ec5ee0568cbb62cc6b98dde782fd17f63d892806bfd4f",
+    "n00-06s.mp4": "b6746bb5d1e692b86497ffd6d83b05a818873843d55a4107c2620a4d6fdfd1d1",
+    "n08-03s.mp4": "b9846965c91b2c837fa206836c309e8d74a15248413b34884f23df6a3271801b",
+    "n08-06s.mp4": "dc15dad9e098263e5154778174aa1f9a6803496df2a82f2d2ffbfcf73010a760",
+    "n18-01s.mp4": "7cad2663d80cf816bb6f689272bd479b62a8158b306b65a6e393a47ccf0bf0f5",
+    "n18-03s.mp4": "41dcbd0fa2692f4ba1f411565983e751818d5f0ec725cc3f9057fc3dbfb4df77",
+    "n00-12s.mp4": "85e7a9c680b270a4a54180d384131fe616ce3db208048f8939fd35522fe65da2",
+    "n18-06s.mp4": "94c5e92d03f8021ce7f500c8c4e025d37980b1838f872d947faa8b8ed7216c28",
+    "n08-12s.mp4": "9477f89d1f96e6fec65c77c5dd54071692762c5ac1285386abf10238682f31d9",
+    "n18-12s.mp4": "339fd73ab0e4267a03455215b2965e1384b51ec3d36541b3fde05c415ad441c4"
+  },
+  "runs": {
+    "sustained": {
+      "config": {
+        "allowed": [
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17
+        ],
+        "ffmpeg": "09306326c42b735cfc69b06cc02d6eedaa7593e79f3ed3812dc27b49adef4116",
+        "ffprobe": "5869f5080fabff0b93484964cb0d2009adf8147a5a4ad143a180b9fbbe134279",
+        "workers": 4,
+        "deadline": 60,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n00-01s.mp4",
+        "n00-03s.mp4",
+        "n00-06s.mp4",
+        "n08-01s.mp4",
+        "n08-03s.mp4",
+        "n08-06s.mp4",
+        "n18-01s.mp4",
+        "n18-03s.mp4",
+        "n18-06s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 1243.641,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1742221312,
+      "summary": {
+        "submitted": 169,
+        "passed": 153,
+        "timeouts": 16,
+        "errors": 0,
+        "retried": 57,
+        "min": 7.955,
+        "max": 46.834,
+        "p95": 41.945,
+        "timeout_last_attempt_cpu_min": 59.39,
+        "timeout_last_attempt_cpu_max": 59.88,
+        "max_observed_rss_kib": 302768
+      },
+      "by_input": {
+        "n00-01s.mp4": {
+          "submitted": 17,
+          "passed": 17,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 17,
+          "min": 7.955,
+          "max": 11.476,
+          "p95": 11.476,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 157936
+        },
+        "n00-03s.mp4": {
+          "submitted": 18,
+          "passed": 18,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 11.467,
+          "max": 17.149,
+          "p95": 17.149,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178528
+        },
+        "n00-06s.mp4": {
+          "submitted": 19,
+          "passed": 19,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 23.813,
+          "max": 33.132,
+          "p95": 33.132,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178360
+        },
+        "n08-01s.mp4": {
+          "submitted": 20,
+          "passed": 20,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 20,
+          "min": 11.089,
+          "max": 15.369,
+          "p95": 14.805,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 242960
+        },
+        "n08-03s.mp4": {
+          "submitted": 20,
+          "passed": 20,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 17.637,
+          "max": 24.171,
+          "p95": 23.624,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 278168
+        },
+        "n08-06s.mp4": {
+          "submitted": 20,
+          "passed": 20,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 37.628,
+          "max": 46.834,
+          "p95": 46.593,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 278744
+        },
+        "n18-01s.mp4": {
+          "submitted": 20,
+          "passed": 20,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 20,
+          "min": 23.948,
+          "max": 29.044,
+          "p95": 27.715,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 280504
+        },
+        "n18-03s.mp4": {
+          "submitted": 19,
+          "passed": 19,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 37.363,
+          "max": 43.635,
+          "p95": 43.635,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 302744
+        },
+        "n18-06s.mp4": {
+          "submitted": 16,
+          "passed": 0,
+          "timeouts": 16,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.39,
+          "timeout_last_attempt_cpu_max": 59.88,
+          "max_observed_rss_kib": 302768
+        }
+      }
+    },
+    "verified": {
+      "config": {
+        "allowed": [
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17
+        ],
+        "ffmpeg": "0b4010a46687ac3d598848fe6b47128baaa3496b59f889013a08cb736f5e007e",
+        "ffprobe": "54213272c942e487d2085c6af74ef819005125e723cf43cb50de563ea166435a",
+        "workers": 4,
+        "deadline": 60,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n00-01s.mp4",
+        "n00-03s.mp4",
+        "n00-06s.mp4",
+        "n00-12s.mp4",
+        "n08-01s.mp4",
+        "n08-03s.mp4",
+        "n08-06s.mp4",
+        "n08-12s.mp4",
+        "n18-01s.mp4",
+        "n18-03s.mp4",
+        "n18-06s.mp4",
+        "n18-12s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 506.769,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1945870336,
+      "summary": {
+        "submitted": 54,
+        "passed": 42,
+        "timeouts": 12,
+        "errors": 0,
+        "retried": 13,
+        "min": 10.09,
+        "max": 58.794,
+        "p95": 54.215,
+        "timeout_last_attempt_cpu_min": 59.34,
+        "timeout_last_attempt_cpu_max": 59.65,
+        "max_observed_rss_kib": 301804
+      },
+      "by_input": {
+        "n00-01s.mp4": {
+          "submitted": 5,
+          "passed": 5,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 5,
+          "min": 10.09,
+          "max": 11.949,
+          "p95": 11.949,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 156132
+        },
+        "n00-03s.mp4": {
+          "submitted": 6,
+          "passed": 6,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 14.935,
+          "max": 16.528,
+          "p95": 16.528,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178400
+        },
+        "n00-06s.mp4": {
+          "submitted": 6,
+          "passed": 6,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 28.776,
+          "max": 32.461,
+          "p95": 32.461,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178648
+        },
+        "n00-12s.mp4": {
+          "submitted": 5,
+          "passed": 5,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 52.04,
+          "max": 58.794,
+          "p95": 58.794,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178728
+        },
+        "n08-01s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 4,
+          "min": 11.49,
+          "max": 12.078,
+          "p95": 12.078,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 243256
+        },
+        "n08-03s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 18.514,
+          "max": 19.297,
+          "p95": 19.297,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 278680
+        },
+        "n08-06s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 37.691,
+          "max": 42.223,
+          "p95": 42.223,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 278840
+        },
+        "n08-12s.mp4": {
+          "submitted": 4,
+          "passed": 0,
+          "timeouts": 4,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.45,
+          "timeout_last_attempt_cpu_max": 59.65,
+          "max_observed_rss_kib": 278764
+        },
+        "n18-01s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 4,
+          "min": 25.609,
+          "max": 26.303,
+          "p95": 26.303,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 280584
+        },
+        "n18-03s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 35.48,
+          "max": 39.356,
+          "p95": 39.356,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301804
+        },
+        "n18-06s.mp4": {
+          "submitted": 4,
+          "passed": 0,
+          "timeouts": 4,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.36,
+          "timeout_last_attempt_cpu_max": 59.43,
+          "max_observed_rss_kib": 301396
+        },
+        "n18-12s.mp4": {
+          "submitted": 4,
+          "passed": 0,
+          "timeouts": 4,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.34,
+          "timeout_last_attempt_cpu_max": 59.41,
+          "max_observed_rss_kib": 301572
+        }
+      }
+    },
+    "limited": {
+      "config": {
+        "allowed": [
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17
+        ],
+        "ffmpeg": "36ffed7c2b2823f92be716ebe60c522e9b001f50e1cfbf1de356c6e1baaf9983",
+        "ffprobe": "26a3bdf49cd9a183b08fb54510b147795688c47d042abec28c7994e41e61be47",
+        "workers": 4,
+        "deadline": 60,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n00-01s.mp4",
+        "n00-03s.mp4",
+        "n00-06s.mp4",
+        "n00-12s.mp4",
+        "n08-01s.mp4",
+        "n08-03s.mp4",
+        "n08-06s.mp4",
+        "n08-12s.mp4",
+        "n18-01s.mp4",
+        "n18-03s.mp4",
+        "n18-06s.mp4",
+        "n18-12s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 418.717,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1946058752,
+      "summary": {
+        "submitted": 45,
+        "passed": 33,
+        "timeouts": 12,
+        "errors": 0,
+        "retried": 10,
+        "min": 7.451,
+        "max": 50.794,
+        "p95": 50.509,
+        "timeout_last_attempt_cpu_min": 59.48,
+        "timeout_last_attempt_cpu_max": 59.89,
+        "max_observed_rss_kib": 303204
+      },
+      "by_input": {
+        "n00-01s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 2,
+          "min": 7.451,
+          "max": 8.299,
+          "p95": 8.299,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 156176
+        },
+        "n00-03s.mp4": {
+          "submitted": 3,
+          "passed": 3,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 11.405,
+          "max": 12.56,
+          "p95": 12.56,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178640
+        },
+        "n00-06s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 22.652,
+          "max": 25.509,
+          "p95": 25.509,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178616
+        },
+        "n00-12s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 50.261,
+          "max": 50.794,
+          "p95": 50.794,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178732
+        },
+        "n08-01s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 4,
+          "min": 11.423,
+          "max": 11.802,
+          "p95": 11.802,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 243312
+        },
+        "n08-03s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 18.393,
+          "max": 18.892,
+          "p95": 18.892,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 276768
+        },
+        "n08-06s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 37.642,
+          "max": 38.287,
+          "p95": 38.287,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 278788
+        },
+        "n08-12s.mp4": {
+          "submitted": 4,
+          "passed": 0,
+          "timeouts": 4,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.8,
+          "timeout_last_attempt_cpu_max": 59.89,
+          "max_observed_rss_kib": 278756
+        },
+        "n18-01s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 4,
+          "min": 23.294,
+          "max": 23.882,
+          "p95": 23.882,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 280644
+        },
+        "n18-03s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 35.713,
+          "max": 36.687,
+          "p95": 36.687,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301148
+        },
+        "n18-06s.mp4": {
+          "submitted": 4,
+          "passed": 0,
+          "timeouts": 4,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.69,
+          "timeout_last_attempt_cpu_max": 59.8,
+          "max_observed_rss_kib": 301340
+        },
+        "n18-12s.mp4": {
+          "submitted": 4,
+          "passed": 0,
+          "timeouts": 4,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": 59.48,
+          "timeout_last_attempt_cpu_max": 59.7,
+          "max_observed_rss_kib": 303204
+        }
+      }
+    },
+    "diag": {
+      "config": {
+        "allowed": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "ffmpeg": "09306326c42b735cfc69b06cc02d6eedaa7593e79f3ed3812dc27b49adef4116",
+        "ffprobe": "5869f5080fabff0b93484964cb0d2009adf8147a5a4ad143a180b9fbbe134279",
+        "workers": 4,
+        "deadline": 200,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n18-03s.mp4",
+        "n18-06s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 86.743,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1399418880,
+      "summary": {
+        "submitted": 4,
+        "passed": 4,
+        "timeouts": 0,
+        "errors": 0,
+        "retried": 0,
+        "min": 40.918,
+        "max": 78.679,
+        "p95": 78.679,
+        "timeout_last_attempt_cpu_min": null,
+        "timeout_last_attempt_cpu_max": null,
+        "max_observed_rss_kib": 301492
+      },
+      "by_input": {
+        "n18-03s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 40.918,
+          "max": 41.14,
+          "p95": 41.14,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301492
+        },
+        "n18-06s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 78.666,
+          "max": 78.679,
+          "p95": 78.679,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301192
+        }
+      }
+    },
+    "tuned": {
+      "config": {
+        "allowed": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "ffmpeg": "7d3fda784b11e561d4af1ad2abda5fe65a27c47eea0fc252d9e38c7a4ddefb36",
+        "ffprobe": "5f1f8ef60135571511f2c05ed42fd7ec7f6c7e21bd56822f4a422a04f988fc91",
+        "workers": 4,
+        "deadline": 180,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n18-03s.mp4",
+        "n18-06s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 93.018,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1357983744,
+      "summary": {
+        "submitted": 4,
+        "passed": 4,
+        "timeouts": 0,
+        "errors": 0,
+        "retried": 0,
+        "min": 39.956,
+        "max": 83.056,
+        "p95": 83.056,
+        "timeout_last_attempt_cpu_min": null,
+        "timeout_last_attempt_cpu_max": null,
+        "max_observed_rss_kib": 302712
+      },
+      "by_input": {
+        "n18-03s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 39.956,
+          "max": 40.194,
+          "p95": 40.194,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 299788
+        },
+        "n18-06s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 82.925,
+          "max": 83.056,
+          "p95": 83.056,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 302712
+        }
+      }
+    },
+    "length": {
+      "config": {
+        "allowed": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "ffmpeg": "09306326c42b735cfc69b06cc02d6eedaa7593e79f3ed3812dc27b49adef4116",
+        "ffprobe": "5869f5080fabff0b93484964cb0d2009adf8147a5a4ad143a180b9fbbe134279",
+        "workers": 4,
+        "deadline": 240,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n00-06s.mp4",
+        "n08-06s.mp4",
+        "n18-06s.mp4",
+        "n00-12s.mp4",
+        "n08-12s.mp4",
+        "n18-12s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 559.436,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1991741440,
+      "summary": {
+        "submitted": 27,
+        "passed": 27,
+        "timeouts": 0,
+        "errors": 0,
+        "retried": 0,
+        "min": 25.618,
+        "max": 177.39,
+        "p95": 175.38,
+        "timeout_last_attempt_cpu_min": null,
+        "timeout_last_attempt_cpu_max": null,
+        "max_observed_rss_kib": 301932
+      },
+      "by_input": {
+        "n00-06s.mp4": {
+          "submitted": 5,
+          "passed": 5,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 25.618,
+          "max": 31.543,
+          "p95": 31.543,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178556
+        },
+        "n00-12s.mp4": {
+          "submitted": 5,
+          "passed": 5,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 57.178,
+          "max": 64.153,
+          "p95": 64.153,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 178312
+        },
+        "n08-06s.mp4": {
+          "submitted": 5,
+          "passed": 5,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 41.414,
+          "max": 42.306,
+          "p95": 42.306,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 280612
+        },
+        "n08-12s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 85.58,
+          "max": 96.709,
+          "p95": 96.709,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 277492
+        },
+        "n18-06s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 74.518,
+          "max": 81.5,
+          "p95": 81.5,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301932
+        },
+        "n18-12s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 159.433,
+          "max": 177.39,
+          "p95": 177.39,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301812
+        }
+      }
+    },
+    "rechecked": {
+      "config": {
+        "allowed": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "ffmpeg": "36ffed7c2b2823f92be716ebe60c522e9b001f50e1cfbf1de356c6e1baaf9983",
+        "ffprobe": "26a3bdf49cd9a183b08fb54510b147795688c47d042abec28c7994e41e61be47",
+        "workers": 4,
+        "deadline": 240,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n00-06s.mp4",
+        "n08-06s.mp4",
+        "n18-06s.mp4",
+        "n18-12s.mp4",
+        "n08-12s.mp4",
+        "n00-12s.mp4"
+      ],
+      "untested": [
+        "n00-12s.mp4"
+      ],
+      "elapsed": 316.867,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1679704064,
+      "summary": {
+        "submitted": 11,
+        "passed": 11,
+        "timeouts": 0,
+        "errors": 0,
+        "retried": 0,
+        "min": 29.842,
+        "max": 153.061,
+        "p95": 153.061,
+        "timeout_last_attempt_cpu_min": null,
+        "timeout_last_attempt_cpu_max": null,
+        "max_observed_rss_kib": 303040
+      },
+      "by_input": {
+        "n00-06s.mp4": {
+          "submitted": 1,
+          "passed": 1,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 29.842,
+          "max": 29.842,
+          "p95": 29.842,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 176512
+        },
+        "n00-12s.mp4": {
+          "submitted": 0,
+          "passed": 0,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": null,
+          "max": null,
+          "p95": null,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": null
+        },
+        "n08-06s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 39.248,
+          "max": 43.584,
+          "p95": 43.584,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 276592
+        },
+        "n08-12s.mp4": {
+          "submitted": 1,
+          "passed": 1,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 76.41,
+          "max": 76.41,
+          "p95": 76.41,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 277288
+        },
+        "n18-06s.mp4": {
+          "submitted": 3,
+          "passed": 3,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 72.355,
+          "max": 80.442,
+          "p95": 80.442,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 303040
+        },
+        "n18-12s.mp4": {
+          "submitted": 4,
+          "passed": 4,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 148.378,
+          "max": 153.061,
+          "p95": 153.061,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 301896
+        }
+      }
+    },
+    "coverage": {
+      "config": {
+        "allowed": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "ffmpeg": "36ffed7c2b2823f92be716ebe60c522e9b001f50e1cfbf1de356c6e1baaf9983",
+        "ffprobe": "26a3bdf49cd9a183b08fb54510b147795688c47d042abec28c7994e41e61be47",
+        "workers": 4,
+        "deadline": 240,
+        "quota": 400000,
+        "period": 100000,
+        "memory_max": 2147483648,
+        "pin": false
+      },
+      "order": [
+        "n00-12s.mp4",
+        "n08-12s.mp4"
+      ],
+      "untested": [],
+      "elapsed": 79.442,
+      "events": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0
+      },
+      "memory_peak": 1045688320,
+      "summary": {
+        "submitted": 4,
+        "passed": 4,
+        "timeouts": 0,
+        "errors": 0,
+        "retried": 0,
+        "min": 51.129,
+        "max": 75.514,
+        "p95": 75.514,
+        "timeout_last_attempt_cpu_min": null,
+        "timeout_last_attempt_cpu_max": null,
+        "max_observed_rss_kib": 276868
+      },
+      "by_input": {
+        "n00-12s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 51.129,
+          "max": 51.93,
+          "p95": 51.93,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 177168
+        },
+        "n08-12s.mp4": {
+          "submitted": 2,
+          "passed": 2,
+          "timeouts": 0,
+          "errors": 0,
+          "retried": 0,
+          "min": 74.529,
+          "max": 75.514,
+          "p95": 75.514,
+          "timeout_last_attempt_cpu_min": null,
+          "timeout_last_attempt_cpu_max": null,
+          "max_observed_rss_kib": 276868
+        }
+      }
+    }
+  }
+}

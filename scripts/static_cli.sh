@@ -20,7 +20,7 @@ for arch in "$@"; do
     cp src/aac-compat/NOTICE "$dir"/NOTICE.aac-compat
     if test -f rust/MAP.md; then
         mkdir -p "$dir/rust"
-        cp rust/MAP.md rust/FATE.md rust/fate-results.tsv rust/VALIDATION.md rust/ENDURANCE.md rust/SERVICE.md rust/service-recheck.json rust/UHD.md rust/uhd-results.json rust/unreferenced-client-symbols.txt rust/exports.txt "$dir/rust/"
+        cp rust/MAP.md rust/FATE.md rust/fate-results.tsv rust/VALIDATION.md rust/ENDURANCE.md rust/SERVICE.md rust/service-recheck.json rust/UHD.md rust/uhd-results.json rust/UHD-MATRIX.md rust/uhd-matrix.json rust/unreferenced-client-symbols.txt rust/exports.txt "$dir/rust/"
     fi
     tar -czf "$dir.tar.gz" -C target "ffmpeg-rs-linux-$arch"
 done
