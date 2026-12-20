@@ -66,6 +66,7 @@ struct Track {
     audio_layout: Option<String>,
     tb: Rational,
     raw: bool,
+    opus: bool,
     origin: Option<i64>,
     fallback_duration: i64,
     letter: char,
@@ -142,6 +143,7 @@ impl Output {
                     periods.get(ch.source).copied().flatten(),
                 ),
                 raw: ch.output.codec_id == CodecId::RawVideo,
+                opus: ch.output.codec_id == CodecId::Opus,
                 fallback_duration: if ch.output.codec_id == CodecId::Vp9 {
                     periods
                         .get(ch.source)
@@ -194,6 +196,7 @@ impl Output {
                 audio_layout: Some(layout.clone()),
                 tb: s.time_base,
                 raw: false,
+                opus: s.codec_id == CodecId::Opus,
                 fallback_duration: 0,
                 origin: Some(0),
                 letter: 'a',
@@ -370,7 +373,8 @@ impl Muxer for Output {
                 let duration = if p.duration <= 0 && track.fallback_duration > 0 {
                     track.fallback_duration
                 } else {
-                    ticks(p.duration).max(i64::from(track.raw))
+                    // strip_fps 会明确清零帧时长，仅在正时长舍入为零时补一刻度。
+                    ticks(p.duration).max(i64::from(track.raw && p.duration > 0))
                 };
                 write!(
                     w,
@@ -384,20 +388,28 @@ impl Muxer for Output {
                         .is_some_and(|a| a.id == super::trim::DISCARD && a.data.is_empty())
                     {
                         write!(w, ", F=0x{:x}", 4 + u8::from(p.flags.keyframe))?;
+                    } else if track.opus && p.flags.end_of_stream {
+                        write!(w, ", F=0x{:x}", 32 + u8::from(p.flags.keyframe))?;
                     } else if !track.raw && !p.flags.keyframe {
                         write!(w, ", F=0x0")?;
                     }
-                    if let Some(skip) = p
-                        .additions
-                        .last()
-                        .filter(|s| s.id == super::trim::SKIP && s.data.len() == 10)
-                    {
-                        write!(
-                            w,
-                            ", S=1, Skip Samples, {:8}, 0x{:08x}",
-                            skip.data.len(),
-                            adler(0, &skip.data)
-                        )?;
+                    let side = || {
+                        p.additions.iter().filter_map(|s| {
+                            let label = match s.id {
+                                super::trim::SKIP if s.data.len() == 10 => "Skip Samples",
+                                crate::avformat::ogg::STRINGS => "Strings Metadata",
+                                crate::avformat::ogg::EXTRA => "New Extradata",
+                                _ => return None,
+                            };
+                            Some((label, &s.data))
+                        })
+                    };
+                    let count = side().count();
+                    if count > 0 {
+                        write!(w, ", S={count}")?;
+                        for (label, data) in side() {
+                            write!(w, ", {label}, {:8}, 0x{:08x}", data.len(), adler(0, data))?;
+                        }
                     }
                     writeln!(w)?;
                 } else {

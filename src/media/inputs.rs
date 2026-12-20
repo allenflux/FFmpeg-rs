@@ -80,7 +80,10 @@ pub(super) fn pair(
     {
         return Err("不能重复读取标准输入".into());
     }
-    let (mut b, _) = input(reg, &job.second(path))?;
+    // 两个输入都要按复制模式读取压缩音轨，否则第二路 Ogg 的页时间戳和尾裁剪会丢失。
+    let mut second = job.second(path);
+    second.audio.clone_from(&job.audio);
+    let (mut b, _) = input(reg, &second)?;
     let split = streams.len();
     // 两个文件的采样索引各自独立。应在重排轨道编号之前记录各自的 AAC 编辑终点。
     let mut tails = streams

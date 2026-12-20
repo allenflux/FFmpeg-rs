@@ -9,6 +9,7 @@ pub(super) struct Source {
     pub size: u64,
     pub preroll: Vec<u64>,
     pub padding: Vec<u64>,
+    pub(super) ogg: Option<crate::avformat::ogg::Reader<File>>,
     opus_pts: Option<i64>,
     opus_pages: Vec<(i64, u64)>,
     pub flv: Option<flv::Metadata>,
@@ -260,6 +261,19 @@ impl Source {
         } else {
             None
         };
+        // 复用 libavformat 的 Ogg 页索引，定位后从该页重新建立重叠窗。
+        let mut ogg = if fmt == "ogg" {
+            file.rewind()?;
+            if let Ok(Some(layout)) =
+                crate::avformat::ogg::Layout::scan_vorbis(&mut file, metadata.len(), &head[..n])
+            {
+                Some(crate::avformat::ogg::Reader::new(file.try_clone()?, layout))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let opus_pages = if fmt == "ogg"
             && head[..n].get(28..36) == Some(b"OpusHead")
             && (opts.packet.enabled() || opts.frame.enabled() || !opts.intervals.is_empty())
@@ -268,6 +282,7 @@ impl Source {
         } else {
             Vec::new()
         };
+        let opus_origin = audio_timing::opus_origin(&mut file, &opus_pages)?;
         let mut mp3_offset = if opts.raw_format() {
             Some(0)
         } else if fmt == "aac" {
@@ -367,6 +382,9 @@ impl Source {
             }
             discarded.push(!keep);
         }
+        if selected.len() != 1 || streams[selected[0]].codec_id != CodecId::Vorbis {
+            ogg = None;
+        }
         demux.set_discard(&discarded);
         let wav = wave.map(|(pos, stride)| {
             // FFmpeg 按每秒约十包向下取 2 的幂。RFF 每包最多 4096 帧。
@@ -446,7 +464,7 @@ impl Source {
         }
         let opus_pts = if fmt == "ogg" && streams.len() == 1 && streams[0].codec_id == CodecId::Opus
         {
-            Some(-(padding[0] as i64))
+            Some(opus_origin.saturating_sub(padding[0] as i64))
         } else {
             None
         };
@@ -478,6 +496,7 @@ impl Source {
             size: metadata.len(),
             padding,
             preroll,
+            ogg,
             opus_pts,
             opus_pages,
             flv,
@@ -506,6 +525,14 @@ impl Source {
 
     pub fn locate(&mut self, start: Option<f64>) -> io::Result<Option<f64>> {
         if start.is_none() && self.cursor.is_some() {
+            return Ok(None);
+        }
+        if let Some(reader) = &mut self.ogg {
+            if let Some(seconds) = start {
+                let ticks = (seconds * f64::from(self.streams[self.selected[0]].sample_rate))
+                    .round() as i64;
+                reader.seek(i64::MIN, ticks, ticks, false, false);
+            }
             return Ok(None);
         }
         let has_chapters = !self.demux.chapters().is_empty();
@@ -630,7 +657,13 @@ impl Source {
     pub fn next(&mut self) -> io::Result<Option<(Packet, Info)>> {
         let limit = crate::limits::memory_bytes() / 16;
         loop {
-            let read = if let Some(adts) = &mut self.adts {
+            let read = if let Some(reader) = &mut self.ogg {
+                reader.read_packet().map(|mut packet| {
+                    packet.stream_index = self.selected[0];
+                    let size = packet.data.len();
+                    (packet, reader.packet_position(), size)
+                })
+            } else if let Some(adts) = &mut self.adts {
                 let i = adts.packet.stream_index;
                 let packet = adts.next(self.streams[i].time_base).map_err(invalid)?;
                 if adts.offset == adts.packet.data.len() {
@@ -767,6 +800,13 @@ impl Source {
                 if packet.duration == 0 {
                     packet.duration = ticks;
                 }
+                if matches!(self.fmt, "mp4" | "mov")
+                    && packet.time_base == rff_core::Rational::new(1, 48000)
+                    && packet.duration > 0
+                    && packet.duration < samples
+                {
+                    packet.discard_padding = (samples - packet.duration) as u32;
+                }
                 if let Some(pts) = &mut self.opus_pts {
                     packet.pts = Some(*pts);
                     packet.dts = packet.pts;
@@ -812,6 +852,7 @@ impl Source {
             }
             packet.time_base = stream.time_base;
             let mut info = Info::new(&packet, stream, offset, size);
+            info.vorbis_window = self.ogg.is_some() && stream.codec_id == CodecId::Vorbis;
             if let Some(timing) = self.mov_timing.get(i) {
                 info.discard |= info.pts.is_some_and(|t| timing.discard(t));
                 if let Some(d) = timing.duration(self.position[i].saturating_sub(1)) {

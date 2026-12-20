@@ -495,6 +495,29 @@ pub(crate) struct CafReader {
     frame: i64,
 }
 impl CafReader {
+    // CAF 的预跳过量为 32 位，OpusHead 只有 16 位。解码前仅跳过完全处于
+    // 超额预卷内的整包，其余预卷仍交给解码器，原始探测继续报告完整延迟。
+    pub(crate) fn fit_opus_header(&mut self) -> io::Result<()> {
+        if self.pts >= -i64::from(u16::MAX) {
+            return Ok(());
+        }
+        if !self.stream.extradata.starts_with(b"OpusHead") || self.frame > i64::from(u16::MAX) {
+            return Err(invalid("无效的 CAF Opus 预卷"));
+        }
+        while self.pts < -i64::from(u16::MAX) {
+            let size = self
+                .sizes
+                .next()
+                .ok_or_else(|| invalid("CAF 预卷超出音频长度"))?;
+            self.file.seek_relative(size as i64)?;
+            self.pts += self.frame;
+        }
+        let skip = (-self.pts) as u16;
+        self.stream.extradata[10..12].copy_from_slice(&skip.to_le_bytes());
+        self.stream.codec_delay_ns = u64::from(skip) * 1_000_000_000 / 48_000;
+        Ok(())
+    }
+
     pub fn open(mut file: File, head: &[u8], len: u64) -> io::Result<(Self, u64)> {
         let invalid_table = || invalid("CAF 包索引无效");
         let mut s = Stream::new(
@@ -655,6 +678,43 @@ impl Demuxer for CafReader {
         self.pts = self.pts.saturating_add(self.frame);
         Ok(p)
     }
+}
+
+// 首个非末尾数据页的 granule 减去页内样本数才是 Opus 的起始位置。
+// 未完成的包、跨页首包和单页末尾裁剪无法据此推导偏移，保留默认起点。
+pub(super) fn opus_origin(file: &mut File, pages: &[(i64, u64)]) -> io::Result<i64> {
+    let [(end, pos), _, ..] = pages else {
+        return Ok(0);
+    };
+    file.seek(SeekFrom::Start(*pos))?;
+    let mut head = [0; 27];
+    file.read_exact(&mut head)?;
+    if head[5] & 5 != 0 {
+        return Ok(0);
+    }
+    let mut laces = [0; 255];
+    let n = usize::from(head[26]);
+    file.read_exact(&mut laces[..n])?;
+    let mut payload = vec![0; laces[..n].iter().map(|&b| usize::from(b)).sum()];
+    file.read_exact(&mut payload)?;
+    let mut start = 0;
+    let mut cursor = 0;
+    let mut samples = 0;
+    for &size in &laces[..n] {
+        cursor += usize::from(size);
+        if size < 255 {
+            let Some(n) = opus_samples(&payload[start..cursor]) else {
+                return Ok(0);
+            };
+            samples += n;
+            start = cursor;
+        }
+    }
+    Ok(if start == cursor {
+        end.saturating_sub(samples).max(0)
+    } else {
+        0
+    })
 }
 
 // Ogg 以页为单位定位，页尾 granule 表示本页所有包结束时的采样位置。

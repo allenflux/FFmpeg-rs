@@ -1,6 +1,6 @@
 //! Unix 文件描述符和共享映射沿用系统 ABI，媒体算法及文件名处理均在 Rust 内完成。
 mod dsp;
-mod fonts;
+pub(crate) mod fonts;
 mod lzo;
 mod tree;
 #[cfg(unix)]

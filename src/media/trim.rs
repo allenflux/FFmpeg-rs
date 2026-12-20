@@ -313,6 +313,7 @@ enum Step {
     Set(Box<SetTs>),
 }
 pub(super) struct Chain {
+    opus_passthrough: bool,
     steps: Vec<Step>,
     rate: u32,
     checksum: bool,
@@ -409,6 +410,10 @@ impl Chain {
             }
         }
         Ok(Some(Self {
+            // 原有 pre-skip 已在 OpusHead 中，纯 setts 不应再次把它写成包内裁剪。
+            opus_passthrough: s.codec_id == rff_core::CodecId::Opus
+                && matches!(fmt, "mp4" | "mov" | "ogg" | "matroska" | "webm")
+                && steps.iter().all(|step| matches!(step, Step::Set(_))),
             held,
             padding,
             priming,
@@ -463,7 +468,7 @@ impl Chain {
                 p.duration = span;
             }
         }
-        if skip != [0, 0] {
+        if skip != [0, 0] && !self.opus_passthrough {
             if !self.checksum {
                 return Err("该输出暂不支持压缩音频包内样本裁剪".into());
             }
@@ -471,8 +476,13 @@ impl Chain {
             let mut data = vec![0; 10];
             data[..4].copy_from_slice(&skip[0].to_le_bytes());
             data[4..8].copy_from_slice(&skip[1].to_le_bytes());
-            p.additions
-                .push(rff_core::BlockAdditional { id: SKIP, data });
+            // Ogg 解复用可能已有 Skip Samples，按位流滤镜计算的最终裁剪值原位更新。
+            if let Some(entry) = p.additions.iter_mut().find(|entry| entry.id == SKIP) {
+                entry.data = data;
+            } else {
+                p.additions
+                    .push(rff_core::BlockAdditional { id: SKIP, data });
+            }
         }
         Ok(true)
     }
@@ -492,7 +502,7 @@ impl Chain {
         }
     }
 }
-pub(super) const SKIP: u64 = u64::MAX;
+pub(crate) const SKIP: u64 = u64::MAX;
 pub(super) const DISCARD: u64 = u64::MAX - 1;
 
 #[derive(Default)]

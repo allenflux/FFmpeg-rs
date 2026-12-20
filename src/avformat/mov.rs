@@ -785,6 +785,11 @@ mod tests {
 
     #[test]
     fn multi_stsd_and_stsc_emit_new_extradata_and_reset_after_seek() {
+        // av_new_packet 和包附加数据使用全局分配计数，须与限额测试共用隔离锁。
+        crate::avutil::isolated(check_stsd_switch_after_seek);
+    }
+
+    fn check_stsd_switch_after_seek() {
         let wrap = |tag: &[u8; 4], body: &[u8]| {
             let mut out = Vec::with_capacity(8 + body.len());
             out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());

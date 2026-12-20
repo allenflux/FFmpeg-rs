@@ -292,6 +292,7 @@ pub struct Audio {
     drain_sbr: bool,
     in_time_base: Rational,
     next_time: f64,
+    pub(crate) seek_packet_clock: bool,
     index: usize,
     codec: CodecId,
     rate: u32,
@@ -577,6 +578,7 @@ impl Audio {
                 drain_sbr: false,
                 in_time_base: input.time_base,
                 next_time: 0.0,
+                seek_packet_clock: false,
                 index: out_index,
                 codec,
                 rate,
@@ -818,7 +820,9 @@ impl Audio {
             n as f64 / f64::from(rate)
         } else if self.input_codec == CodecId::Opus
             && ((self.next_time == 0.0 && pts <= 0.0)
-                || (self.window.0 == 0. && (pts - self.next_time).abs() <= tick.max(0.001) + 1e-9))
+                // 显式预卷和非精确定位以容器的落点为准，不能抹掉毫秒时钟的舍入差。
+                || ((!self.seek_packet_clock || self.window.0 == 0.)
+                    && (pts - self.next_time).abs() <= tick.max(0.001) + 1e-9))
         {
             self.next_time
         } else {

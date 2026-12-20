@@ -4,6 +4,7 @@ pub(crate) mod afgraph;
 mod amix;
 mod annexb;
 mod au;
+mod avi_raw;
 mod checksum;
 mod coded;
 mod concat;
@@ -20,6 +21,7 @@ pub(crate) mod pixels;
 mod psd;
 pub(crate) mod raw;
 pub(crate) mod scc;
+pub(crate) mod sequence;
 mod sine;
 mod staging;
 mod still;
@@ -253,7 +255,10 @@ fn input_probed(
     }
     if fmt == "caf" && n >= 52 && head.starts_with(b"caff") && &head[28..32] == b"opus" {
         let len = file.metadata()?.len();
-        let (reader, _) = crate::probe::CafReader::open(file, &head[..n], len)?;
+        let (mut reader, _) = crate::probe::CafReader::open(file, &head[..n], len)?;
+        if job.audio.as_deref() != Some("copy") {
+            reader.fit_opus_header()?;
+        }
         return Ok((Box::new(reader), false));
     }
     if fmt == "ogg" && job.audio.as_deref() == Some("copy") {
@@ -261,7 +266,10 @@ fn input_probed(
         if let Ok(Some(layout)) = crate::avformat::ogg::Layout::scan(&mut file, len, &head[..n]) {
             *ogg_chain = Some(layout.chain_schedule());
             return Ok((
-                Box::new(crate::avformat::ogg::Reader::new(file, layout)),
+                Box::new(
+                    crate::avformat::ogg::Reader::new(file, layout)
+                        .for_framecrc(job.output_fmt.as_deref() == Some("framecrc")),
+                ),
                 false,
             ));
         }
@@ -509,6 +517,10 @@ impl Channel {
             let ticks = |s: f64| (s / tb.as_f64()).round() as i64;
             let shift = ticks(job.start);
             let mut begin = shift;
+            if fmt == "ogg" && stream.codec_id == CodecId::Opus && job.input_seek {
+                // Ogg 封装器按完整包保留预卷，并把不完整的开头写入 pre-skip。
+                begin = i64::MIN;
+            }
             // MP4 可以从前一个同步样本开始写，负时间戳交给编辑列表隐藏。
             if video
                 && job.input_seek
@@ -625,6 +637,7 @@ impl Channel {
             let shift = timing.adjust(job, stream, &mut window)?;
             let (mut a, mut o) =
                 Audio::new(stream, index, codec, &opts, job.rate, job.channels, window)?;
+            a.seek_packet_clock = job.input_seek && (job.seek_flags != 0 || job.noaccurate_seek);
             audio_shift =
                 (shift as f64 / stream.sample_rate as f64 / o.time_base.as_f64()).round() as i64;
             if stream.codec_id != CodecId::Mp3 && opts.get("af").is_none() {
@@ -896,6 +909,10 @@ fn seek_input(
             let at = (job.start / s.time_base.as_f64()).round() as i64;
             let lookup = |t| idx.sync_at_or_before(stream, t).unwrap_or(0);
             let sample = match &ch.mode {
+                // 仅 Opus 的整段预卷使用哨兵。AAC 负时间戳指向真实的首个预热包。
+                Mode::Copy {
+                    begin: i64::MIN, ..
+                } if s.codec_id == CodecId::Opus => lookup(0),
                 Mode::Copy { begin, .. } => lookup(*begin),
                 Mode::Video(_) if s.codec_id == CodecId::H264 => lookup(at),
                 // AAC 的相邻帧有重叠，先解两包，再按采样点裁剪。
@@ -918,6 +935,18 @@ fn seek_input(
 fn execute(mut job: Job) -> Result<()> {
     let md5 = checksum::Md5Writer::open(&mut job);
     job.access.start(&job.input, job.input_fmt.as_deref())?;
+    if avi_raw::accepts(&job)? {
+        return avi_raw::execute(&mut job, md5);
+    }
+    if job.chroma_center {
+        return Err("该输入输出组合尚未支持指定色度采样位置".into());
+    }
+    if sequence::writing(&job) {
+        return sequence::write(job);
+    }
+    if job.vopts.get("compression").is_some() || job.vopts.get("qscale").is_some() {
+        return Err("该编码器不支持指定的压缩参数".into());
+    }
     if scc::detect(&job)? {
         return scc::execute(&job, md5);
     }
@@ -1037,7 +1066,9 @@ fn execute(mut job: Job) -> Result<()> {
         return Err("-layer 仅适用于 EXR 输入".into());
     }
     let mut used_pixels = false;
-    let (mut demux, mut mp4) = if let Some(image) = image {
+    let (mut demux, mut mp4) = if sequence::reading(&job) {
+        sequence::open(&mut job, fmt)?
+    } else if let Some(image) = image {
         still::open(&mut job, fmt, image)?
     } else if pixels::accepts(&job, fmt) {
         used_pixels = true;
@@ -1265,7 +1296,15 @@ fn execute(mut job: Job) -> Result<()> {
     let tails = if mp4 && let Some(index) = demux.sample_index() {
         streams
             .iter()
-            .map(|s| movie::tail(index, s))
+            .map(|s| {
+                if s.codec_id == CodecId::Opus && s.time_base == rff_core::Rational::new(1, 48000) {
+                    // MP4 的 stts 末包时长已含尾裁剪，转换为解码器使用的采样数。
+                    let last =
+                        index.sample_info(s.index, index.sample_count(s.index).checked_sub(1)?)?;
+                    return Some((last.pts, last.duration));
+                }
+                movie::tail(index, s)
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -1402,6 +1441,12 @@ fn execute(mut job: Job) -> Result<()> {
             CodecId::Opus | CodecId::Flac | CodecId::Vorbis
         )
         && job.audio.as_deref() == Some("copy");
+    if job.start_preroll.is_some() && !(ogg_copy && channels[0].output.codec_id == CodecId::Opus) {
+        return Err("起始预卷当前仅支持 Ogg Opus 流复制".into());
+    }
+    if job.output_ts_offset.is_some() && !ogg_copy {
+        return Err("输出时间戳偏移当前仅支持单路 Ogg 音频流复制".into());
+    }
     if !ogg_copy && (job.page_duration.is_some() || job.serial_offset.is_some()) {
         return Err("当前 Ogg 分页选项仅支持单路 Ogg 音频流复制".into());
     }
@@ -1585,6 +1630,7 @@ fn execute(mut job: Job) -> Result<()> {
     );
     let mut last_report = std::time::Instant::now();
     let mut elapsed = 0.;
+    let mut vorbis_primer = vec![None; streams.len()];
     while !mux.full() {
         let packet = match &mut cursor {
             Some(c) => c.read(demux.sample_index().ok_or("媒体索引不可用")?),
@@ -1595,6 +1641,15 @@ fn execute(mut job: Job) -> Result<()> {
             Err(Error::Eof) => break,
             Err(e) => return Err(e.into()),
         };
+        // Vorbis 的首包仅建立重叠窗。若它本身是终止包且 granule 为零，
+        // 此轨合法但解码结果为空。多包或异常截断的输入仍按正常路径检查。
+        if streams
+            .get(p.stream_index)
+            .is_some_and(|s| s.codec_id == CodecId::Vorbis)
+        {
+            let state = &mut vorbis_primer[p.stream_index];
+            *state = Some(state.is_none() && p.flags.end_of_stream && p.end_position == Some(0));
+        }
         if timing.format == Some("matroska")
             && let Some(s) = streams.get(p.stream_index)
             && s.codec_id == CodecId::Aac
@@ -1615,6 +1670,14 @@ fn execute(mut job: Job) -> Result<()> {
             && p.pts == Some(*pts)
         {
             p.duration = *valid;
+            if *valid > 0
+                && streams[p.stream_index].codec_id == CodecId::Opus
+                && let Some(samples) = crate::probe::opus_samples(&p.data)
+            {
+                p.discard_padding = p
+                    .discard_padding
+                    .max(samples.saturating_sub(*valid).max(0) as u32);
+            }
         }
         if let Some(pts) = p.pts
             && let Some((_, times)) = presentation.iter().find(|(id, _)| *id == p.stream_index)
@@ -1696,6 +1759,7 @@ fn execute(mut job: Job) -> Result<()> {
             && !empty_copy
             && !signal_empty
             && !audio_empty
+            && vorbis_primer[ch.source] != Some(true)
         {
             return Err(format!("轨道 {} 在选定时间范围内没有可写数据", ch.source).into());
         }

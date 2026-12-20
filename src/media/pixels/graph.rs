@@ -123,7 +123,14 @@ impl Graph {
                 if let Step::Effect(e, _) = step {
                     e.set_rate(cadence.rate.0 as f64 / cadence.rate.1 as f64);
                 }
-                if matches!(step, Step::Window(_)) {
+                if matches!(
+                    step,
+                    Step::Window(_)
+                        | Step::Temporal(_)
+                        | Step::Reverse
+                        | Step::DrawGraph(_)
+                        | Step::Scope(_)
+                ) {
                     return Err("多输入分支不支持额外的时域窗口".into());
                 }
             }

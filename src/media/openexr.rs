@@ -8,7 +8,12 @@ use exr::{
 
 // 在解码库创建属性和通道对象之前，按单部件文件的头部格式限量预读。
 // 只跳过属性值，不分配由输入控制的缓冲区，也不把压缩像素读入内存。
-fn check_header(src: &mut (impl Read + Seek), len: usize) -> Result<()> {
+pub(super) struct Attributes {
+    pub aspect: Option<std::ops::Range<usize>>,
+    pub table: usize,
+}
+pub(super) fn check_header(src: &mut (impl Read + Seek), len: usize) -> Result<Attributes> {
+    let mut aspect = None;
     fn name(src: &mut impl Read, buf: &mut [u8; 256]) -> Result<usize> {
         for (i, ch) in buf.iter_mut().enumerate() {
             src.read_exact(std::slice::from_mut(ch))?;
@@ -30,8 +35,12 @@ fn check_header(src: &mut (impl Read + Seek), len: usize) -> Result<()> {
         let n = name(src, &mut buf)?;
         if n == 0 {
             src.rewind()?;
-            return Ok(());
+            return Ok(Attributes {
+                aspect,
+                table: offset + 1,
+            });
         }
+        let is_aspect = &buf[..n] == b"pixelAspectRatio";
         let m = name(src, &mut buf)?;
         let mut v = [0; 4];
         src.read_exact(&mut v)?;
@@ -39,6 +48,9 @@ fn check_header(src: &mut (impl Read + Seek), len: usize) -> Result<()> {
         offset += n + m + 6;
         if size > limit.saturating_sub(offset) || (&buf[..m] == b"chlist" && size > 65536) {
             return Err("EXR 属性超出文件或头部预算".into());
+        }
+        if is_aspect && &buf[..m] == b"float" && size == 4 {
+            aspect = Some(offset - (n + m + 6)..offset + size);
         }
         offset += size;
         src.seek_relative(size as i64)?;
@@ -54,7 +66,7 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
         return Err("EXR 文件超过内存预算".into());
     }
     let mut src = BufReader::new(file);
-    check_header(&mut src, len)?;
+    let attrs = check_header(&mut src, len)?;
     let reader = exr::block::read(src, false)?;
     let [head] = reader.headers() else {
         return Err("暂不支持多部件 EXR".into());
@@ -88,7 +100,8 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
         return Err("EXR 解压块超过内存预算".into());
     }
     let aspect = crate::utility::av_d2q(head.shared_attributes.pixel_aspect.into(), 255);
-    let sar = (aspect.num > 0 && aspect.den > 0).then_some((aspect.num as u32, aspect.den as u32));
+    let sar = (attrs.aspect.is_some() && aspect.num > 0 && aspect.den > 0)
+        .then_some((aspect.num as u32, aspect.den as u32));
     let start = head.own_attributes.layer_position;
     let offset = (
         i64::from(start.0) - i64::from(view.position.0),

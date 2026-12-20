@@ -158,6 +158,7 @@ impl Selection {
 
 #[derive(Default)]
 enum Style {
+    Flat,
     #[default]
     Default,
     Json,
@@ -189,6 +190,10 @@ impl Output {
         out.style = match name {
             "default" => Style::Default,
             "json" => Style::Json,
+            "flat" => {
+                out.separator = '.';
+                Style::Flat
+            }
             "csv" => {
                 out.separator = ',';
                 out.no_keys = true;
@@ -205,6 +210,10 @@ impl Output {
                 .split_once('=')
                 .ok_or_else(|| format!("无效的输出选项 {option}"))?;
             match (&out.style, key) {
+                (Style::Flat, "h" | "hierarchical") => out.no_wrappers = !boolean(value)?,
+                (Style::Flat, "s" | "sep_char") if value.len() == 1 => {
+                    out.separator = value.as_bytes()[0] as char
+                }
                 (Style::Default, "nw" | "noprint_wrappers") => out.no_wrappers = boolean(value)?,
                 (Style::Default | Style::Csv | Style::Compact, "nokey" | "nk") => {
                     out.no_keys = boolean(value)?
@@ -235,6 +244,9 @@ struct Options {
     show_data: bool,
     bitexact: bool,
     no_parse: bool,
+    buffered: bool,
+    packet_tags_explicit: bool,
+    packet_side_explicit: bool,
     skip_pred: bool,
     skip_idct: bool,
     data_hash: Option<crate::hashes::DigestState>,
@@ -313,10 +325,16 @@ impl Options {
                 "program_stream" => self.program_stream.entries.add(fields),
                 "chapter_tags" => self.chapter.tags.add(fields),
                 "program_tags" => self.program.tags.add(fields),
-                "packet_tags" => self.packet.tags.add(fields),
+                "packet_tags" => {
+                    self.packet_tags_explicit = true;
+                    self.packet.tags.add(fields);
+                }
                 "frame_tags" => self.frame.tags.add(fields),
                 "stream_side_data" | "stream_side_data_list" => self.stream.side.add(fields),
-                "packet_side_data" | "packet_side_data_list" => self.packet.side.add(fields),
+                "packet_side_data" | "packet_side_data_list" => {
+                    self.packet_side_explicit = true;
+                    self.packet.side.add(fields);
+                }
                 "frame_side_data" | "frame_side_data_list" => self.frame.side.add(fields),
                 "stream" => self.stream.entries.add(fields),
                 "format" => self.format.entries.add(fields),
@@ -519,6 +537,13 @@ impl Options {
                 }
                 "-count_packets" => opts.count_packets = true,
                 "-count_frames" => opts.count_frames = true,
+                "-seekable" => {
+                    opts.buffered = match next()?.to_string_lossy().as_ref() {
+                        "0" => true,
+                        "1" | "-1" => false,
+                        _ => return Err("无效的可定位标志".into()),
+                    };
+                }
                 "-read_intervals" => {
                     opts.intervals = scan::Interval::parse(&next()?.to_string_lossy())?
                 }
@@ -594,6 +619,14 @@ impl Options {
                 opts.stream.tags.all = true;
             }
         }
+        if requested.contains("-show_packets") {
+            if !opts.packet_tags_explicit {
+                opts.packet.tags.all = true;
+            }
+            if !opts.packet_side_explicit {
+                opts.packet.side.all = true;
+            }
+        }
         if requested.contains("-show_format") && !opts.format.tags.enabled() {
             opts.format.tags.all = true;
         }
@@ -605,6 +638,48 @@ impl Options {
 }
 
 // 默认文本、紧凑文本和 CSV 都按 ffprobe 的字段顺序输出，不能用排序后的对象代替。
+const SIDE_ORDER: &[&str] = &[
+    "side_data_type",
+    "skip_samples",
+    "discard_padding",
+    "skip_reason",
+    "discard_reason",
+    "id",
+    "displaymatrix",
+    "rotation",
+    "max_content",
+    "max_average",
+    "ambient_illuminance",
+    "ambient_light_x",
+    "ambient_light_y",
+    "dv_version_major",
+    "dv_version_minor",
+    "dv_profile",
+    "dv_level",
+    "rpu_present_flag",
+    "el_present_flag",
+    "bl_present_flag",
+    "dv_bl_signal_compatibility_id",
+    "dv_md_compression",
+    "type",
+    "inverted",
+    "view",
+    "primary_eye",
+    "baseline",
+    "horizontal_disparity_adjustment",
+    "horizontal_field_of_view",
+    "projection",
+    "bound_left",
+    "bound_top",
+    "bound_right",
+    "bound_bottom",
+    "padding",
+    "yaw",
+    "pitch",
+    "roll",
+];
+
+mod flat;
 #[derive(Default)]
 struct Row(Vec<(&'static str, Value)>);
 
@@ -709,47 +784,8 @@ impl Row {
                     } else {
                         String::new()
                     };
-                    let order = [
-                        "side_data_type",
-                        "skip_samples",
-                        "discard_padding",
-                        "skip_reason",
-                        "discard_reason",
-                        "id",
-                        "displaymatrix",
-                        "rotation",
-                        "max_content",
-                        "max_average",
-                        "ambient_illuminance",
-                        "ambient_light_x",
-                        "ambient_light_y",
-                        "dv_version_major",
-                        "dv_version_minor",
-                        "dv_profile",
-                        "dv_level",
-                        "rpu_present_flag",
-                        "el_present_flag",
-                        "bl_present_flag",
-                        "dv_bl_signal_compatibility_id",
-                        "dv_md_compression",
-                        "type",
-                        "inverted",
-                        "view",
-                        "primary_eye",
-                        "baseline",
-                        "horizontal_disparity_adjustment",
-                        "horizontal_field_of_view",
-                        "projection",
-                        "bound_left",
-                        "bound_top",
-                        "bound_right",
-                        "bound_bottom",
-                        "padding",
-                        "yaw",
-                        "pitch",
-                        "roll",
-                    ];
-                    for k in order {
+                    let order = SIDE_ORDER;
+                    for &k in order {
                         if let Some(v) = o.get(k) {
                             emit(&prefix, k, v)?;
                         }
@@ -857,6 +893,9 @@ impl Report {
 
     fn write(self, opts: &Options, out: &mut impl Write) -> io::Result<()> {
         let fmt = &opts.output;
+        if matches!(fmt.style, Style::Flat) {
+            return self.write_flat(opts, out);
+        }
         if matches!(fmt.style, Style::Json) {
             let root = self.json(opts);
             if fmt.compact {
@@ -1080,6 +1119,10 @@ impl Clock {
         let mut base = track.time_base;
         let mut ticks = track.duration.map(|d| d.get());
         let mut start = (format != "wave").then_some(track.start_ts.get());
+        // Vorbis 的首包用于建立重叠窗，不是编码器的初始填充。
+        if format == "ogg" && codec_names(track.codec_params.as_ref()).1 == "vorbis" {
+            start = Some(track.start_ts.get().max(0));
+        }
         if let (Some(tb), Some(entry)) = (base, mp4) {
             if let Some(raw) = entry.media_ticks.filter(|_| entry.priming.is_none()) {
                 ticks = Some(raw);
@@ -1256,6 +1299,11 @@ fn stream_row(
             let delay = mp4
                 .and_then(|m| m.priming)
                 .unwrap_or_else(|| u64::from(track.delay.unwrap_or(0)));
+            let delay = if format == "ogg" && name == "vorbis" {
+                0
+            } else {
+                delay
+            };
             bit_rate = audio_fields(&mut row, name, audio, format == "wave", delay);
             extra_size = audio.extra_data.as_ref().map(|x| x.len());
         }
@@ -1346,6 +1394,7 @@ fn stream_row(
 // 探测只限制实际读取的总字节数。seek 跳过媒体载荷不计费，也不恢复预算，
 // 避免伪造标签长度或重复跳转使探测任务无限制读入数据。
 struct ProbeSource {
+    buffered: bool,
     inner: Box<dyn MediaSource>,
     remaining: usize,
 }
@@ -1373,7 +1422,7 @@ impl Seek for ProbeSource {
 
 impl MediaSource for ProbeSource {
     fn is_seekable(&self) -> bool {
-        self.inner.is_seekable()
+        !self.buffered && self.inner.is_seekable()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -1492,6 +1541,7 @@ fn inspect_source(
         .limit_tag_bytes(Limit::Maximum(budget / 4))
         .limit_visual_bytes(Limit::Maximum(0));
     let source = ProbeSource {
+        buffered: opts.buffered,
         inner: source,
         remaining: (crate::limits::memory_bytes() / 8).min(128 << 20),
     };
@@ -1602,6 +1652,15 @@ fn inspect_source(
         .and_then(|tb| tb.calc_time(info.start_ts));
     let mut start = start.map(|s| s.as_secs_f64());
     let mut duration = duration;
+    if format == "ogg"
+        && reader
+            .tracks()
+            .iter()
+            .any(|track| codec_names(track.codec_params.as_ref()).1 == "vorbis")
+    {
+        start = start.map(|t| t.max(0.));
+        duration = duration.map(|t| (t * 1_000_000.).round() / 1_000_000.);
+    }
     if format == "isomp4" || format == "mp3" {
         let clocks = reader
             .tracks()
@@ -1818,6 +1877,7 @@ mod tests {
     #[test]
     fn seeking_does_not_reset_probe_budget() {
         let mut source = ProbeSource {
+            buffered: false,
             inner: Box::new(Cursor::new([0; 32])),
             remaining: 8,
         };

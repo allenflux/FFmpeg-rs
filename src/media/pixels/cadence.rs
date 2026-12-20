@@ -40,7 +40,18 @@ impl Cadence {
         let mut start = None;
         let mut pass = false;
         let mut rate = None;
-        if let Some(opts) = filters.peek().and_then(|f| f.strip_prefix("settb=")) {
+        // 只有紧随其后的 fps 才需要反查源帧号。独立的时间轴表达式由逐帧阶段求值。
+        let mut ahead = filters.clone();
+        if ahead.peek().is_some_and(|f| f.starts_with("settb=")) {
+            ahead.next();
+        }
+        if ahead.peek().is_some_and(|f| f.starts_with("setpts=")) {
+            ahead.next();
+        }
+        let resample = ahead
+            .peek()
+            .is_some_and(|f| *f == "fps" || f.starts_with("fps="));
+        if resample && let Some(opts) = filters.peek().and_then(|f| f.strip_prefix("settb=")) {
             let s = opts.strip_prefix("expr=").unwrap_or(opts);
             let (a, b) = s.split_once('/').unwrap_or((s, "1"));
             tb = AVRational {
@@ -52,7 +63,7 @@ impl Cadence {
             }
             filters.next();
         }
-        if let Some(opts) = filters.peek().and_then(|f| f.strip_prefix("setpts=")) {
+        if resample && let Some(opts) = filters.peek().and_then(|f| f.strip_prefix("setpts=")) {
             let expr = opts.strip_suffix(":strip_fps=1").unwrap_or(opts);
             match expr {
                 "PTS" | "PTS-STARTPTS" => (),

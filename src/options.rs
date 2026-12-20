@@ -8,6 +8,7 @@ use std::{ffi::OsString, path::PathBuf};
 pub(crate) struct RawInput {
     pub size: Option<(u32, u32)>,
     pub layout: Option<crate::convert::pixels::Format>,
+    pub strides: Option<[usize; 4]>,
     pub pgmyuv: bool,
     pub fps: Option<(i32, i32)>,
     pub format: Option<rff_core::PixelFormat>,
@@ -44,8 +45,13 @@ pub(crate) struct Job {
     pub output_fmt: Option<String>,
     pub bitexact: bool,
     pub page_duration: Option<i64>,
+    pub output_ts_offset: Option<f64>,
+    pub start_preroll: Option<f64>,
     pub serial_offset: Option<u32>,
     pub pixel_opts: bool,
+    pub chroma_center: bool,
+    pub ut_prediction: Option<String>,
+    pub ut_slices: Option<usize>,
     pub dct_opts: bool,
     copy_ts: bool,
     pub hash: Option<String>,
@@ -130,6 +136,22 @@ pub(crate) fn frame_rate(s: &str) -> Result<(i32, i32)> {
 }
 
 impl Job {
+    // 序列的每一帧使用相同的访问限制和解码选项，不继承上次解码改写的输出状态。
+    pub(crate) fn picture(&self, input: PathBuf) -> Self {
+        Self {
+            input,
+            input_fmt: Some("image2".into()),
+            access: self.access.clone(),
+            output_pixel_format: self.output_pixel_format.clone(),
+            raw: self.raw,
+            exr_layer: self.exr_layer.clone(),
+            video: self.video.clone(),
+            video_filter: self.video_filter.clone(),
+            input_max_size: self.input_max_size,
+            ..Self::default()
+        }
+    }
+
     pub fn for_input(path: &std::path::Path) -> Self {
         Self {
             input: path.to_owned(),
@@ -301,6 +323,9 @@ impl Job {
                 "-color_range" if matches!(value()?, "mpeg" | "tv" | "limited") => {
                     job.pixel_opts = true
                 }
+                "-slices" | "-slices:v" => job.ut_slices = Some(value()?.parse()?),
+                "-pred" | "-pred:v" => job.ut_prediction = Some(value()?.to_owned()),
+                "-chroma_sample_location" if value()? == "center" => job.chroma_center = true,
                 "-hash" => job.hash = Some(value()?.into()),
                 "-format_version" => {
                     let v = value()?.parse::<u8>()?;
@@ -411,12 +436,18 @@ impl Job {
                 "-an" => job.no_audio = true,
                 "-c" | "-codec" => {
                     let codec = value()?;
-                    if codec != "copy" && !codec.starts_with("pcm_") {
+                    if matches!(
+                        codec,
+                        "rawvideo" | "yuv4" | "y41p" | "v210" | "r210" | "utvideo"
+                    ) {
+                        job.video = Some(codec.into());
+                    } else if codec != "copy" && !codec.starts_with("pcm_") {
                         return Err("请用 -c:v 或 -c:a 指定编码器".into());
+                    } else {
+                        job.video = Some(codec.into());
+                        job.subtitle = Some(codec.into());
+                        job.audio = Some(codec.into());
                     }
-                    job.video = Some(codec.into());
-                    job.subtitle = Some(codec.into());
-                    job.audio = Some(codec.into());
                 }
                 "-c:v" | "-vcodec" | "-codec:v" | "-c:v:0" => {
                     let codec = value()?;
@@ -454,16 +485,7 @@ impl Job {
                         return Err("不能重复指定滤镜图或与 -vf 同用".into());
                     }
                     let spec = if matches!(key, "-filter_complex_script" | "-/filter_complex") {
-                        use std::io::Read;
-                        let path = PathBuf::from(next()?);
-                        if !path.is_file() {
-                            return Err("滤镜脚本必须是普通文件".into());
-                        }
-                        let mut spec = String::new();
-                        std::fs::File::open(path)?
-                            .take(65537)
-                            .read_to_string(&mut spec)?;
-                        spec
+                        filter_script(PathBuf::from(next()?))?
                     } else {
                         value()?.to_owned()
                     };
@@ -506,11 +528,17 @@ impl Job {
                     job.video_filter = spec;
                     job.complex = Some(graph);
                 }
-                "-vf" | "-filter:v" => {
+                "-vf" | "-filter:v" | "-/vf" | "-/filter" | "-/filter:v" => {
                     if job.complex.is_some() {
                         return Err("-vf 与 -filter_complex 不能同时使用".into());
                     }
-                    let filters = value()?;
+                    let script;
+                    let filters = if key.starts_with("-/") {
+                        script = filter_script(PathBuf::from(next()?))?;
+                        script.trim()
+                    } else {
+                        value()?
+                    };
                     if job.input_fmt.as_deref() == Some("lavfi")
                         && matches!(
                             job.input.to_string_lossy().split(['=', ',']).next(),
@@ -539,6 +567,17 @@ impl Job {
                         .ok_or(crate::media::CliFailure(-22, "无效的裸视频尺寸"))?;
                     job.raw.size = Some((w as u32, h as u32));
                 }
+                "-stride" if job.input.as_os_str().is_empty() => {
+                    let mut lines = [0; 4];
+                    for (i, part) in value()?.split(',').enumerate() {
+                        let stride = part.parse::<i32>()?;
+                        if i >= 4 || stride <= 0 {
+                            return Err("裸图像行跨度必须是各平面的正整数".into());
+                        }
+                        lines[i] = stride as usize;
+                    }
+                    job.raw.strides = Some(lines);
+                }
                 "-pix_fmt" | "-pixel_format" if job.input.as_os_str().is_empty() => {
                     let name = value()?;
                     job.raw.format = rff_core::PixelFormat::from_name(name);
@@ -553,12 +592,24 @@ impl Job {
                 "-bsf:v" => job.video_bsf = Some(value()?.to_owned()),
                 "-bsf:a" => job.audio_bsf = Some(value()?.to_owned()),
                 "-bsf" => job.generic_bsf = Some(value()?.to_owned()),
-                "-sws_flags" => job.sws_flags = Some(value()?.to_owned()),
+                "-sws_flags" => {
+                    let flags = value()?;
+                    if flags.starts_with('+')
+                        && let Some(old) = &mut job.sws_flags
+                    {
+                        old.push_str(flags);
+                    } else {
+                        job.sws_flags = Some(flags.to_owned());
+                    }
+                }
                 "-s" | "-s:v" if job.complex.is_none() => {
                     job.video_filter = format!("scale={}", value()?.replace('x', ":"))
                 }
                 "-pix_fmt" | "-pix_fmt:v" => {
-                    let fmt = value()?;
+                    let fmt = match value()? {
+                        "yuv422p10" => "yuv422p10le",
+                        name => name,
+                    };
                     if !matches!(
                         fmt,
                         "yuv420p"
@@ -580,7 +631,8 @@ impl Job {
                     }
                     job.output_pixel_format = Some(fmt.to_owned());
                 }
-                "-frames:v" | "-vframes" => job.max_frames = Some(value()?.parse()?),
+                "-compression" | "-qscale" => job.vopts.set(&key[1..], value()?),
+                "-frames" | "-frames:v" | "-vframes" => job.max_frames = Some(value()?.parse()?),
                 "-frames:a" | "-aframes" => job.audio_frames = Some(value()?.parse()?),
                 "-ar" | "-sample_rate" if job.input.as_os_str().is_empty() => {
                     job.raw.rate = Some(value()?.parse()?)
@@ -609,6 +661,17 @@ impl Job {
                     } else {
                         job.aopts.set("af", spec);
                     }
+                }
+                "-start_preroll" => {
+                    let t = value()?;
+                    job.start_preroll = if t == "-1us" { None } else { Some(seconds(t)?) };
+                }
+                "-output_ts_offset" => {
+                    let text = value()?;
+                    job.output_ts_offset = Some(match text.strip_prefix('-') {
+                        Some(magnitude) => -seconds(magnitude)?,
+                        None => seconds(text)?,
+                    });
                 }
                 "-page_duration" => {
                     job.page_duration = Some(
@@ -694,8 +757,19 @@ impl Job {
         {
             return Err("输入采样率或声道参数需要指定裸 PCM 格式".into());
         }
-        if (job.raw.size.is_some() || job.raw.format.is_some() || job.raw.layout.is_some())
+        if (job.ut_prediction.is_some() || job.ut_slices.is_some())
+            && job.video.as_deref() != Some("utvideo")
+        {
+            return Err("当前仅 Ut Video 支持设置预测和分片".into());
+        }
+        if (job.raw.size.is_some()
+            || job.raw.format.is_some()
+            || job.raw.layout.is_some()
+            || job.raw.strides.is_some())
             && job.input_fmt.as_deref() != Some("rawvideo")
+            && !(job.raw.size.is_none()
+                && job.raw.strides.is_none()
+                && crate::media::sequence::reading(job))
         {
             return Err("裸视频参数需要在输入侧指定 -f rawvideo".into());
         }
@@ -711,6 +785,9 @@ impl Job {
             return Err("该输出编码器不支持所请求的 H.264 参数".into());
         }
         if job.copy_ts
+            && !(job.start == 0.
+                && job.audio.as_deref() == Some("copy")
+                && job.output_fmt.as_deref() == Some("ogg"))
             && !(job.start == 0.
                 && job.audio.as_deref() == Some("copy")
                 && job
@@ -854,6 +931,22 @@ impl Job {
         }
         Ok(chosen)
     }
+}
+
+// 文件形式的简单和复杂滤镜图共用读取上限，超长图必须明确失败，不能截断执行。
+fn filter_script(path: PathBuf) -> Result<String> {
+    use std::io::Read;
+    if !path.is_file() {
+        return Err("滤镜脚本必须是普通文件".into());
+    }
+    let mut spec = String::new();
+    std::fs::File::open(path)?
+        .take(65537)
+        .read_to_string(&mut spec)?;
+    if spec.len() > 65536 {
+        return Err("滤镜脚本超过 64 KiB".into());
+    }
+    Ok(spec)
 }
 
 fn parse_amix_complex(spec: &str) -> Result<Option<String>> {

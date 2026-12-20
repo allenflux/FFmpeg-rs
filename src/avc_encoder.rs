@@ -75,6 +75,59 @@ pub(crate) fn configure_abr(cfg: &mut EncoderConfig) {
     }
 }
 
+// 首帧分块抽样，比较亮度的水平和垂直二阶差分。两方向同时起伏才计入，
+// 避免把清晰的横竖边缘或平滑渐变当成随机颗粒。不分配缩略图，也不改输入像素。
+fn grainy(input: &YuvPlanes<'_>) -> bool {
+    let (w, h, stride) = (input.width, input.height, input.stride_y);
+    if w < 16 || h < 16 || !input.is_valid() {
+        return false;
+    }
+    let mut rough = 0usize;
+    let mut count = 0usize;
+    // 块内错开取样，规律网格会反复出现同一个差分值，不能按随机噪声处理。
+    let mut bins = [0usize; 64];
+    for row in 0..h / 16 {
+        for col in 0..w / 16 {
+            let y = row * 16 + 2 + (col * 7 + row * 3) % 12;
+            let x = col * 16 + 2 + (row * 5 + col) % 12;
+            let i = y * stride + x;
+            let center = 2 * i16::from(input.y[i]);
+            let change =
+                |step| (center - i16::from(input.y[i - step]) - i16::from(input.y[i + step])).abs();
+            let (dx, dy) = (change(1), change(stride));
+            if dx >= 8 && dy >= 8 {
+                bins[dx.min(63) as usize] += 1;
+                rough += 1;
+            }
+            count += 1;
+        }
+    }
+    rough * 5 > count && bins.iter().all(|&n| n * 2 < rough)
+}
+
+fn tune_grain(cfg: &mut EncoderConfig, input: &YuvPlanes<'_>) {
+    // 仅用于大画幅、单参考、无前瞻的高速 ABR。显式 QP/CRF 和低码率沿用原设置。
+    let pixels = cfg.width as f64 * cfg.height as f64;
+    if cfg.bitrate == 0
+        || pixels < 4_194_304.0
+        || !matches!(cfg.preset, Preset::Fast)
+        || !cfg.cabac
+        || cfg.num_ref_frames != 1
+        || cfg.lookahead != 0
+        || f64::from(cfg.bitrate) < 0.30 * pixels * f64::from(cfg.framerate)
+        || !grainy(input)
+    {
+        return;
+    }
+    // 未校准的头两帧容易提前消耗整段预算，迫使随后几帧急剧提高 QP。
+    // 缩小变换块，降低对不可预测纹理的运动惩罚，平缓帧间质量波动。
+    cfg.qp = 33;
+    cfg.transform_8x8 = false;
+    cfg.aq_strength = 0.5;
+    cfg.cabac_lambda_scale = 0.25;
+    cfg.tune_lme_hi = Some(0.25);
+}
+
 fn config(job: &Job, s: &Stream) -> MediaResult<EncoderConfig> {
     let opts = &job.vopts;
     let mut cfg = match opts.get("profile") {
@@ -188,11 +241,11 @@ fn plane(v: &VideoFrame, i: usize, width: usize, height: usize) -> Result<Vec<u8
 
 impl Software {
     // 后端每帧只写一个切片。前瞻排空时可能一次返回多帧，参数集应归入随后的关键帧。
-    fn emit(&mut self, data: &[u8]) -> Result<()> {
+    fn emit(&mut self, data: Vec<u8>) -> Result<()> {
         let mut pos = 0;
         let mut start = 0;
         let mut key = None;
-        while let Some(p) = find_start_code(data, pos) {
+        while let Some(p) = find_start_code(&data, pos) {
             pos = p + 3;
             let kind = data
                 .get(pos)
@@ -200,7 +253,7 @@ impl Software {
                 & 31;
             if let Some(idr) = key.take() {
                 let at = p - usize::from(p > 0 && data[p - 1] == 0);
-                self.packet(&data[start..at], idr)?;
+                self.packet(data[start..at].to_vec(), idr)?;
                 start = at;
             }
             if matches!(kind, 1 | 5) {
@@ -208,18 +261,26 @@ impl Software {
             }
         }
         if let Some(idr) = key {
-            self.packet(&data[start..], idr)?;
+            // 常规单帧直接移交缓冲，只有排空多帧时才分割内存。
+            self.packet(
+                if start == 0 {
+                    data
+                } else {
+                    data[start..].to_vec()
+                },
+                idr,
+            )?;
         } else if !data.is_empty() {
             return Err(Error::invalid("H.264 编码器输出缺少图像"));
         }
         Ok(())
     }
-    fn packet(&mut self, bytes: &[u8], key: bool) -> Result<()> {
+    fn packet(&mut self, bytes: Vec<u8>, key: bool) -> Result<()> {
         let pts = self
             .timing
             .pop_front()
             .ok_or_else(|| Error::invalid("编码器多返回了视频帧"))?;
-        let mut p = Packet::from_data(0, bytes.to_vec());
+        let mut p = Packet::from_data(0, bytes);
         p.pts = pts;
         p.dts = pts;
         p.flags.keyframe = key;
@@ -249,10 +310,6 @@ impl rff_codec::Encoder for Software {
             {
                 return Err(Error::invalid("H.264 参考帧或前瞻超过内存预算"));
             }
-            self.encoder = Some(
-                Encoder::new(self.cfg.clone())
-                    .map_err(|e| Error::invalid(format!("H.264 参数错误 {e:?}")))?,
-            );
         }
         if (w, h) != (self.cfg.width, self.cfg.height)
             || self.timing.len() > self.cfg.lookahead as usize
@@ -278,6 +335,13 @@ impl rff_codec::Encoder for Software {
             };
             owned.as_planes()
         };
+        if self.encoder.is_none() {
+            tune_grain(&mut self.cfg, &input);
+            self.encoder = Some(
+                Encoder::new(self.cfg.clone())
+                    .map_err(|e| Error::invalid(format!("H.264 参数错误 {e:?}")))?,
+            );
+        }
         let enc = self
             .encoder
             .as_mut()
@@ -286,7 +350,7 @@ impl rff_codec::Encoder for Software {
             .encode_planes(&input)
             .map_err(|e| Error::invalid(format!("H.264 编码失败 {e:?}")))?;
         self.timing.push_back(v.pts);
-        self.emit(&data)
+        self.emit(data)
     }
     fn receive_packet(&mut self) -> Result<Packet> {
         if let Some(e) = self.failure.take() {
@@ -303,10 +367,79 @@ impl rff_codec::Encoder for Software {
         self.done = true;
         if let Some(enc) = &mut self.encoder {
             let data = enc.flush();
-            self.failure = self.emit(&data).err();
+            self.failure = self.emit(data).err();
             if !self.timing.is_empty() && self.failure.is_none() {
                 self.failure = Some(Error::invalid("H.264 编码器排空时丢帧"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(i: usize) -> u8 {
+        let word = (i as u32).wrapping_mul(0x9135e9ab);
+        let mixed = (word ^ (word >> 13)).wrapping_mul(0x586447b5);
+        120 + (mixed >> 27) as u8
+    }
+
+    #[test]
+    fn grain_detection_respects_stride_and_preserves_edges() {
+        let mut y = vec![127; 80 * 64];
+        let uv = vec![128; 32 * 32];
+        // 编码器只接受紧密平面。与实际送帧一致，先按跨度拷贝再做检测。
+        let noisy = |y: &[u8]| {
+            let padded = YuvPlanes::new(64, 64, y, &uv, &uv, 80, 32).unwrap();
+            assert!(!grainy(&padded));
+            grainy(&padded.to_frame().as_planes())
+        };
+        assert!(!noisy(&y));
+        for row in y.as_chunks_mut::<80>().0 {
+            row[8..32].fill(240);
+            row[64..].fill(0);
+        }
+        assert!(!noisy(&y));
+        for (i, p) in y.iter_mut().enumerate() {
+            *p = if (i / 80 + i % 80) % 2 == 0 { 120 } else { 140 };
+        }
+        assert!(!noisy(&y));
+        for (i, p) in y.iter_mut().enumerate() {
+            *p = noise(i);
+        }
+        assert!(noisy(&y));
+    }
+
+    #[test]
+    fn grain_tuning_needs_high_rate_fast_single_reference_abr() {
+        let (w, h) = (2048, 2048);
+        let y: Vec<_> = (0..w * h).map(noise).collect();
+        let uv = vec![128; w * h / 4];
+        let planes = YuvPlanes::new(w, h, &y, &uv, &uv, w, w / 2).unwrap();
+        let mut c = EncoderConfig::new(w, h);
+        c.preset = Preset::Fast;
+        c.framerate = 24.;
+        c.qp = 22;
+        c.lookahead = 0;
+        c.num_ref_frames = 1;
+        c.cabac = true;
+        for (rate, refs, lookahead) in [
+            (0, 1, 0),
+            (1_000_000, 1, 0),
+            (50_000_000, 2, 0),
+            (50_000_000, 1, 4),
+        ] {
+            let mut unchanged = c.clone();
+            unchanged.bitrate = rate;
+            unchanged.num_ref_frames = refs;
+            unchanged.lookahead = lookahead;
+            tune_grain(&mut unchanged, &planes);
+            assert_eq!(unchanged.qp, 22);
+        }
+        c.bitrate = 50_000_000;
+        tune_grain(&mut c, &planes);
+        assert_eq!(c.qp, 33);
+        assert!(!c.transform_8x8);
     }
 }

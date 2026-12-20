@@ -2,6 +2,7 @@
 //! 软件 H.264 解码。按访问单元送包，交给同一个解码实例执行场配对、
 //! 多参考图像预测及显示重排。每个包中的全部 SPS 均在送入解码器前检查。
 mod compact;
+mod progressive;
 use super::*;
 use oxideav_core::{self as core, Decoder as _};
 use oxideav_h264::{h264_decoder::H264CodecDecoder, nal, sps::Sps};
@@ -264,6 +265,7 @@ pub(crate) struct Avc {
     to_8bit: bool,
     order: Option<Order>,
     display: Option<compact::Display>,
+    progressive: Option<Box<progressive::Decoder>>,
     next: i64,
     step: i64,
     drained: bool,
@@ -284,6 +286,7 @@ impl Avc {
             to_8bit: false,
             order: None,
             display: None,
+            progressive: None,
             next: 0,
             step: 1,
             drained: false,
@@ -357,6 +360,7 @@ impl Avc {
         {
             decoder.display = Some(compact::Display::new());
             decoder.order = Some(Order::default());
+            decoder.progressive = progressive::Decoder::new(prefix, desc.size);
         }
         decoder.prefix = prefix.clone();
         Ok(Some(decoder))
@@ -402,10 +406,16 @@ impl Avc {
             if !matches!(kind, 1 | 2 | 5 | 7 | 8) {
                 continue;
             }
-            let parsed = self
-                .headers
-                .process_nal(n)
-                .map_err(|_| Error::invalid("H.264 图像头损坏"))?;
+            // 这里仅读取切片头。长头重试完整的 NAL，重建时始终交付原始全包。
+            // 参数集不能截短，否则会改变后续切片引用的解码状态。
+            let parsed = if matches!(kind, 1 | 5) && n.len() > 4096 {
+                self.headers
+                    .process_nal(&n[..4096])
+                    .or_else(|_| self.headers.process_nal(n))
+            } else {
+                self.headers.process_nal(n)
+            }
+            .map_err(|_| Error::invalid("H.264 图像头损坏"))?;
             match parsed {
                 Event::PpsStored(id) => {
                     // 显式 FMO 映射会在解析每个片时复制，拒绝无法界定内存的组合。
@@ -458,6 +468,12 @@ impl Avc {
                         && let Some(order) = &mut self.order
                     {
                         order.update(&sps, &h, kind == 5, nal_ref_idc != 0)?;
+                    }
+                    if key.is_none()
+                        && nal_ref_idc != 0
+                        && let Some(decoder) = self.progressive.as_mut()
+                    {
+                        decoder.reference(&sps, &h, kind == 5)?;
                     }
                     key = Some(current);
                 }
@@ -532,6 +548,18 @@ impl Avc {
         }
         catch_unwind(AssertUnwindSafe(|| self.check_headers(&buf)))
             .map_err(|_| Error::invalid("H.264 图像头解析异常"))??;
+        if let Some(decoder) = self.progressive.as_mut() {
+            // 只在第一张独立图像开始使用快路径，避免缺少参考帧时错误地拼接解码状态。
+            if let (Some(display), Some(order)) = (&mut self.display, &self.order)
+                && decoder.accepts(&mut buf)?
+            {
+                let frame = decoder.picture(&buf, self.desc.size, pts)?;
+                display.push(frame, order)?;
+                self.prefix.clear();
+                return Ok(());
+            }
+            self.progressive = None;
+        }
         // 每个容器包已经检查为单个访问单元。显式给出边界，使本帧
         // 在当前送包时完成重建，避免推迟一次 receive_frame 和解码错误。
         if !self.generate_pts {
@@ -638,7 +666,7 @@ impl Decoder for Avc {
             return Err(Error::Again);
         }
         self.submit(&packet.data, packet.pts, packet.duration, packet.time_base)?;
-        if self.display.is_some() && self.order.is_some() {
+        if self.progressive.is_none() && self.display.is_some() && self.order.is_some() {
             // 与逐包高位深解码一样，flush 只排空显示队列，保留后续解码所需的参考帧。
             self.decode(|decoder| decoder.flush())?;
             match self.receive_inner() {

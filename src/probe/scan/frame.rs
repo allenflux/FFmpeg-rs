@@ -19,6 +19,7 @@ pub(super) struct Info {
     pub skip: u64,
     pub discard: bool,
     pub padding: u64,
+    pub vorbis_window: bool,
     picture: Option<&'static str>,
     sei: bool,
 }
@@ -65,6 +66,7 @@ impl Info {
             skip,
             discard: skip > 0 && skip >= p.duration.max(0) as u64,
             padding: u64::from(p.discard_padding),
+            vorbis_window: false,
             picture: None,
             sei: false,
         }
@@ -373,7 +375,13 @@ impl Reader {
             let mut wait_for_dts = false;
             match &frame {
                 Frame::Audio(a) => {
-                    samples = a.samples;
+                    // Vorbis 解码器可能把过渡窗的样本提前交给上一帧。逐帧报告
+                    // 以相邻两包的窗长之和除以四，保持与 Ogg 颗粒位置一致。
+                    samples = if info.vorbis_window && info.duration > 0 {
+                        info.duration as usize
+                    } else {
+                        a.samples
+                    };
                     if s.codec_id == CodecId::Aac
                         && info.duration > 0
                         && s.time_base.num == 1
@@ -381,6 +389,11 @@ impl Reader {
                     {
                         samples = samples
                             .min((info.duration as usize).saturating_add(info.padding as usize));
+                    }
+                    if info.vorbis_window
+                        && let Some(pts) = info.pts.filter(|&x| x < 0)
+                    {
+                        info.skip = info.skip.max(pts.unsigned_abs());
                     }
                     if info.skip != 0 || info.padding != 0 {
                         samples = samples

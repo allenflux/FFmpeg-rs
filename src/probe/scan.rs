@@ -100,6 +100,7 @@ struct Events<'a, W> {
     first: bool,
     serial: u64,
     sequence: u64,
+    flat_ordinals: [u64; 2],
     pending: BTreeMap<(u64, u64), (&'static str, Row)>,
     window: usize,
 }
@@ -126,6 +127,7 @@ impl<'a, W: Write> Events<'a, W> {
             first: true,
             serial: 0,
             sequence: 0,
+            flat_ordinals: [0; 2],
             pending: BTreeMap::new(),
             window: if opts.frame.enabled() {
                 (crate::limits::memory_bytes() / 131072).min(256)
@@ -153,6 +155,16 @@ impl<'a, W: Write> Events<'a, W> {
         Ok(())
     }
     fn write_row(&mut self, name: &'static str, mut row: Row) -> io::Result<()> {
+        if matches!(self.opts.output.style, Style::Flat) {
+            let n = &mut self.flat_ordinals[usize::from(name == "frame")];
+            let prefix = self.opts.output.flat_prefix(
+                name,
+                *n,
+                self.opts.packet.enabled() && self.opts.frame.enabled(),
+            );
+            *n = n.saturating_add(1);
+            return row.write_flat(self.out, &prefix, &self.opts.output);
+        }
         let Some(key) = self.array else {
             return row.write(self.out, name, &self.opts.output);
         };
@@ -359,7 +371,31 @@ fn scan(
             counts[i].packets = counts[i].packets.saturating_add(1);
         }
         if opts.packet.enabled() {
-            let row = info.packet(s, opts, &packet.data)?;
+            let mut row = info.packet(s, opts, &packet.data)?;
+            if let Some((link, extra)) = source.ogg.as_ref().and_then(|r| r.packet_headers()) {
+                let comments = &link.comments;
+                for (k, v) in comments {
+                    if opts.packet.tags.contains(k) {
+                        add_tag(&mut row, k, v, opts);
+                    }
+                }
+                if !comments.is_empty() {
+                    side(
+                        &mut row,
+                        &opts.packet.side,
+                        opts,
+                        json!({"side_data_type":"Strings Metadata"}),
+                    );
+                }
+                if extra {
+                    side(
+                        &mut row,
+                        &opts.packet.side,
+                        opts,
+                        json!({"side_data_type":"New Extradata"}),
+                    );
+                }
+            }
             events.emit(info.serial, "packet", row)?;
         }
         if let Some(dec) = &mut readers[i] {
@@ -544,6 +580,17 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
                 }
                 status = 1;
                 break;
+            }
+        }
+    }
+    if let Some(link) = source.ogg.as_ref().and_then(|r| r.current_link())
+        && link.first_packet_index > 0
+        && let Some(row) = report.streams.first_mut()
+    {
+        row.0.retain(|(k, _)| *k != "tags");
+        for (k, v) in &link.comments {
+            if opts.stream.tags.contains(k) {
+                add_tag(row, k, v, opts);
             }
         }
     }

@@ -11,6 +11,8 @@ use std::hash::BuildHasher;
 use std::io::{Read as IoRead, Seek as IoSeek, Write};
 
 const HZ: i64 = 48000;
+pub(crate) const STRINGS: u64 = u64::MAX - 2;
+pub(crate) const EXTRA: u64 = u64::MAX - 3;
 pub(super) const PREROLL: i32 = 3840;
 const MAX_SEGMENTS: usize = 255;
 
@@ -258,6 +260,11 @@ impl LinkSchedule {
 }
 
 // 一次只缓存一页。等下一包到达再发出已满的页，确保最后一页带有 EOS。
+pub(crate) fn opus_delay(stream: &Stream) -> i64 {
+    let delay = (u128::from(stream.codec_delay_ns) * 48_000 + 500_000_000) / 1_000_000_000;
+    (delay as i64).max(i64::from(skip(&stream.extradata).unwrap_or_default()))
+}
+
 pub(crate) struct Writer {
     out: Output,
     comments: Dictionary,
@@ -275,6 +282,11 @@ pub(crate) struct Writer {
     serial: Option<u32>,
     seq: u32,
     duration_us: i64,
+    skip_samples: i64,
+    preroll: i64,
+    pending: bool,
+    offset_seconds: f64,
+    offset: i64,
     granule: i64,
     first: i64,
     lacing: Vec<u8>,
@@ -289,6 +301,15 @@ impl Writer {
             exact: job.bitexact,
             serial: job.serial_offset,
             duration_us: job.page_duration.unwrap_or(1_000_000),
+            skip_samples: if job.input_seek {
+                (job.start * 48_000.).round() as i64
+            } else {
+                0
+            },
+            preroll: (job.start_preroll.unwrap_or(0.4) * 48_000.).round() as i64,
+            pending: false,
+            offset_seconds: job.output_ts_offset.unwrap_or_default(),
+            offset: 0,
             comments: if keep_metadata {
                 metadata.clone()
             } else {
@@ -317,7 +338,19 @@ impl Writer {
             && self.keep_metadata
             && !first.comments.is_empty()
         {
-            self.ordered_comments = first.comments.clone();
+            // 与 ffmpeg_mux_init 的默认元数据映射一致，源容器的品牌和版本
+            // 不属于目标音轨。显式指定的新标签仍由 set_metadata 处理。
+            self.comments = Dictionary::new();
+            self.ordered_comments = first
+                .comments
+                .iter()
+                .filter(|(key, _)| {
+                    !["major_brand", "minor_version", "compatible_brands"]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                })
+                .cloned()
+                .collect();
         }
         self.chain = chain;
         self
@@ -538,6 +571,18 @@ impl Muxer for Writer {
             return;
         }
         for (key, value) in metadata.iter() {
+            if !self.ordered_comments.is_empty() {
+                if let Some((_, old)) = self
+                    .ordered_comments
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                {
+                    value.clone_into(old);
+                } else {
+                    self.ordered_comments
+                        .push((key.to_owned(), value.to_owned()));
+                }
+            }
             self.comments.set(key, value);
         }
     }
@@ -555,10 +600,46 @@ impl Muxer for Writer {
         if self.sample_rate <= 0 {
             return Err(Error::invalid("Ogg 采样率无效"));
         }
+        self.offset = (self.offset_seconds * self.sample_rate as f64).round() as i64;
+        if self.offset < 0 && self.codec != OggCodec::Vorbis {
+            return Err(Error::invalid("负偏移仅支持 Vorbis 首个重叠窗"));
+        }
         self.extradata = s.extradata.clone();
-        self.write_link_headers(true)
+        if self.codec == OggCodec::Opus {
+            let delay = opus_delay(s);
+            if self.skip_samples > 0 || delay > i64::from(u16::MAX) {
+                self.skip_samples = self.skip_samples.saturating_add(delay);
+                self.preroll = self.preroll.max(delay);
+                self.pending = true;
+                return Ok(());
+            }
+        }
+        self.write_link_headers(true)?;
+        if self.codec == OggCodec::Flac {
+            self.granule = self.offset;
+            self.first = self.offset;
+        }
+        Ok(())
     }
     fn write_packet(&mut self, packet: &AudioPacket) -> MediaResult<()> {
+        if self.pending {
+            // 与 ogg_start_link 一致，丢掉仍能覆盖预卷的整包。只剩预卷后再写头，
+            // 不依赖容器时间基的舍入，也无需把被跳过的音频存入内存。
+            let n = opus_samples(&packet.data).ok_or_else(|| Error::invalid("无效的 Opus 包"))?;
+            let remain = self.skip_samples - n;
+            if remain >= 0 && (remain >= self.preroll || self.skip_samples > i64::from(u16::MAX)) {
+                self.skip_samples = remain;
+                return Ok(());
+            }
+            let trim =
+                u16::try_from(self.skip_samples).map_err(|_| Error::invalid("Opus 预卷越界"))?;
+            self.extradata
+                .get_mut(10..12)
+                .ok_or_else(|| Error::invalid("缺少 OpusHead"))?
+                .copy_from_slice(&trim.to_le_bytes());
+            self.pending = false;
+            self.write_link_headers(true)?;
+        }
         if let Some(next) = self
             .chain
             .as_ref()
@@ -580,6 +661,21 @@ impl Muxer for Writer {
             self.write_link_headers(false)?;
         }
         self.packet_index = self.packet_index.saturating_add(1);
+        // 只有一包时，单页不能同时存起点偏移和末尾裁剪，优先保留裁剪。
+        // 有第二包后才平移首个 granule，并把首包单独写成非终止页。
+        if self.packet_index == 2
+            && self.offset > 0
+            && self.next_link == 1
+            && self.codec == OggCodec::Opus
+        {
+            self.granule = self
+                .granule
+                .checked_add(self.offset)
+                .ok_or_else(|| Error::invalid("Opus 时间戳溢出"))?;
+            if !self.lacing.is_empty() {
+                self.page(0)?;
+            }
+        }
 
         let duration = match self.codec {
             OggCodec::Opus => {
@@ -615,7 +711,20 @@ impl Muxer for Writer {
             self.page(0)?;
         }
         self.append_packet_spanning(&packet.data, false)?;
-        let effective = duration.saturating_sub(i64::from(packet.discard_padding));
+        let mut effective = duration.saturating_sub(i64::from(packet.discard_padding));
+        if self.codec == OggCodec::Opus
+            && packet.duration > 0
+            && packet.time_base == Rational::new(1, 48000)
+        {
+            // 同一段尾部填充有时同时反映在 duration 和 discard_padding，不能重复扣除。
+            effective = effective.min(packet.duration);
+        }
+        if self.packet_index == 2 && self.codec == OggCodec::Vorbis && self.next_link == 1 {
+            // Vorbis I A.2 允许在首个有效重叠窗内起播。先平移首个有效包的结束位置。
+            effective = effective
+                .checked_add(self.offset)
+                .ok_or_else(|| Error::invalid("Vorbis 偏移越界"))?;
+        }
         let end = self
             .granule
             .checked_add(effective)
@@ -623,11 +732,16 @@ impl Muxer for Writer {
             .ok_or_else(|| Error::invalid("Ogg 页时间戳无效"))?;
         self.granule = packet
             .end_position
-            .filter(|&g| packet.flags.end_of_stream && (self.granule..=end).contains(&g))
+            .filter(|&g| {
+                self.offset == 0 && packet.flags.end_of_stream && (self.granule..=end).contains(&g)
+            })
             .unwrap_or(end);
         Ok(())
     }
     fn write_trailer(&mut self) -> MediaResult<()> {
+        if self.pending {
+            return Err(Error::invalid("Opus 定位超出有效音频范围"));
+        }
         if !self.lacing.is_empty() {
             self.page(4)?;
         }
@@ -637,6 +751,7 @@ impl Muxer for Writer {
 }
 
 struct Page {
+    first_duration: i64,
     offset: u64,
     granule: i64,
     pts: i64,
@@ -697,9 +812,41 @@ impl Layout {
         if len > (crate::limits::memory_bytes() / 16).min(64 << 20) as u64 {
             return Ok(None);
         }
-        let layout = Self::scan_pages(file, len, codec);
+        let layout = Self::scan_pages(file, len, codec, None);
         file.rewind().map_err(io_error)?;
         layout
+    }
+
+    /// 探测只选中 Vorbis 音轨时允许跳过不同序列号的视频页，仍使用源文件偏移。
+    pub(crate) fn scan_vorbis<R: IoRead + IoSeek>(
+        file: &mut R,
+        len: u64,
+        mut head: &[u8],
+    ) -> Result<Option<Self>, i32> {
+        if len > (crate::limits::memory_bytes() / 16).min(64 << 20) as u64 {
+            return Ok(None);
+        }
+        if detect_ogg_codec(head) == Some(OggCodec::Vorbis) {
+            return Self::scan(file, len, head);
+        }
+        while head.starts_with(b"OggS\0") && head.len() >= 27 && head[5] & 2 != 0 {
+            if detect_ogg_codec(head) == Some(OggCodec::Vorbis) {
+                let id = u32::from_le_bytes(head[14..18].try_into().map_err(|_| INVALID)?);
+                let layout = Self::scan_pages(file, len, OggCodec::Vorbis, Some(id));
+                file.rewind().map_err(io_error)?;
+                return layout;
+            }
+            let end = 27 + usize::from(head[26]);
+            let Some(sizes) = head.get(27..end) else {
+                break;
+            };
+            let len = sizes.iter().map(|&n| usize::from(n)).sum::<usize>();
+            let Some(next) = head.get(end + len..) else {
+                break;
+            };
+            head = next;
+        }
+        Ok(None)
     }
 
     pub(crate) fn chain_schedule(&self) -> LinkSchedule {
@@ -708,9 +855,15 @@ impl Layout {
         }
     }
 
-    fn scan_pages<R: IoRead>(file: &mut R, len: u64, codec: OggCodec) -> Result<Option<Self>, i32> {
+    fn scan_pages<R: IoRead>(
+        file: &mut R,
+        len: u64,
+        codec: OggCodec,
+        selected: Option<u32>,
+    ) -> Result<Option<Self>, i32> {
         let mut offset = 0u64;
-        let mut pages = Vec::new();
+        let mut pages = Vec::<Page>::new();
+        let mut zero_from = 0usize;
         let mut links: Vec<LinkInfo> = Vec::new();
         let mut sample_rate = 0u32;
         let mut channels = 0u16;
@@ -745,11 +898,29 @@ impl Layout {
             let n = bytes[26] as usize;
             let bos = flags & 2 != 0;
             let eos = flags & 4 != 0;
+            if let Some(selected) = selected
+                && selected != id
+            {
+                if !bytes.starts_with(b"OggS\0") || 27 + n as u64 > len - offset {
+                    return Ok(None);
+                }
+                bytes.resize(27 + n, 0);
+                file.read_exact(&mut bytes[27..]).map_err(io_error)?;
+                let size = bytes[27..].iter().map(|&n| usize::from(n)).sum::<usize>();
+                if (27 + n + size) as u64 > len - offset {
+                    return Ok(None);
+                }
+                bytes.resize(size, 0);
+                file.read_exact(&mut bytes).map_err(io_error)?;
+                offset += (27 + n + size) as u64;
+                continue;
+            }
             if !bytes.starts_with(b"OggS\0") || n == 0 || flags & 1 != 0 || bos == in_link {
                 return Ok(None);
             }
             if bos {
                 serial = id;
+                zero_from = pages.len();
                 in_link = true;
                 in_data = false;
                 previous = 0;
@@ -938,6 +1109,7 @@ impl Layout {
                     });
                 }
                 let link_idx = links.len() - 1;
+                let mut first_duration = 0;
                 let page_pts = match codec {
                     OggCodec::Opus => {
                         let mut samples = 0i64;
@@ -976,7 +1148,23 @@ impl Layout {
                             };
                             durs.push(i64::from(d));
                         }
-                        if link_first_data {
+                        first_duration = durs[0];
+                        if granule == 0 {
+                            // 无有效 granule 的开头页由第一份可靠时间戳反向推算。
+                            // 只有一个预热包的 EOS 页不产生采样，时间戳为零。
+                            if eos {
+                                0
+                            } else {
+                                -durs.iter().copied().sum::<i64>()
+                            }
+                        } else if previous == 0 && !link_first_data {
+                            let mut pts: i64 = 0;
+                            for page in pages[zero_from..].iter_mut().rev() {
+                                pts = pts.saturating_add(page.pts);
+                                page.pts = pts;
+                            }
+                            0
+                        } else if link_first_data {
                             let ts_offset = durs[0];
                             let total_dur: i64 = durs.iter().copied().sum();
                             if !eos && granule > 0 {
@@ -998,6 +1186,7 @@ impl Layout {
                 };
                 pages.try_reserve(1).map_err(|_| ENOMEM)?;
                 pages.push(Page {
+                    first_duration,
                     offset,
                     granule,
                     pts: page_pts,
@@ -1052,6 +1241,7 @@ pub(crate) struct Reader<R: IoRead + IoSeek> {
     seek_skip: i32,
     vorbis_parser: Option<decoder::headers::VorbisParser>,
     initial_meta: Dictionary,
+    checksum: bool,
 }
 
 fn fill_dict(slot: &mut *mut c_void, comments: &[(String, String)]) -> Result<(), i32> {
@@ -1089,9 +1279,28 @@ impl<R: IoRead + IoSeek> Reader<R> {
             seek_skip: 0,
             vorbis_parser: None,
             initial_meta,
+            checksum: false,
         }
     }
 
+    pub(crate) fn for_framecrc(mut self, enabled: bool) -> Self {
+        self.checksum = enabled;
+        self
+    }
+    pub(crate) fn packet_position(&self) -> Option<u64> {
+        u64::try_from(self.last_meta.as_ref()?.offset).ok()
+    }
+    pub(crate) fn packet_headers(&self) -> Option<(&LinkInfo, bool)> {
+        let meta = self.last_meta.as_ref()?;
+        Some((
+            &self.layout.links[meta.side_meta_link?],
+            meta.new_extradata_link.is_some(),
+        ))
+    }
+    pub(crate) fn current_link(&self) -> Option<&LinkInfo> {
+        let page = self.layout.pages.get(self.next.checked_sub(1)?)?;
+        self.layout.links.get(page.link)
+    }
     pub(super) fn configure(&self, t: &mut Track) -> Result<(), i32> {
         let first_link = &self.layout.links[0];
         if !first_link.comments.is_empty() {
@@ -1115,7 +1324,7 @@ impl<R: IoRead + IoSeek> Reader<R> {
         Ok(())
     }
 
-    pub(super) fn seek(&mut self, min: i64, mut ts: i64, max: i64, byte: bool, preroll: bool) {
+    pub(crate) fn seek(&mut self, min: i64, mut ts: i64, max: i64, byte: bool, preroll: bool) {
         let pages = &self.layout.pages;
         if byte {
             self.next = pages.partition_point(|p| p.offset < ts.max(0) as u64);
@@ -1226,11 +1435,17 @@ impl<R: IoRead + IoSeek> Reader<R> {
                         .vorbis_parser
                         .as_mut()
                         .ok_or_else(|| Error::invalid("Vorbis 解析器缺失"))?;
-                    i64::from(
+                    let calculated = i64::from(
                         parser
                             .frame_duration(raw)
                             .ok_or_else(|| Error::invalid("Vorbis 包无效"))?,
-                    )
+                    );
+                    // 跳转后首包仍需上页的重叠窗。沿用顺序建索引时的时长，同时更新解析器的下一窗。
+                    if idx == 0 {
+                        page.first_duration
+                    } else {
+                        calculated
+                    }
                 }
             };
             if self.layout.codec == OggCodec::Vorbis && !(page.first && idx == 0) {
@@ -1360,7 +1575,46 @@ impl<R: IoRead + IoSeek + Send> Demuxer for Reader<R> {
         if self.queue.is_empty() {
             self.fill()?;
         }
-        let item = self.queue.pop_front().ok_or(Error::Eof)?;
+        let mut item = self.queue.pop_front().ok_or(Error::Eof)?;
+        // 原版 framecrc 对包上的附带数据按插入顺序分别求校验值。只在校验输出时
+        // 生成这些临时字节，不能把它们写成 Matroska 的 BlockAdditional。
+        if self.checksum {
+            use rff_core::BlockAdditional;
+            let packet = &mut item.packet;
+            packet.flags.end_of_stream &= self.layout.codec == OggCodec::Opus;
+            if self.layout.codec == OggCodec::Opus {
+                let origin = self.layout.pages[0].pts + i64::from(self.layout.links[0].pre_skip);
+                packet.pts = packet.pts.map(|pts| pts.saturating_sub(origin));
+                packet.dts = packet.pts;
+            }
+            if item.meta.skip != 0 || packet.discard_padding != 0 {
+                let mut data = vec![0; 10];
+                data[..4].copy_from_slice(&item.meta.skip.to_le_bytes());
+                data[4..8].copy_from_slice(&packet.discard_padding.to_le_bytes());
+                packet.additions.push(BlockAdditional {
+                    id: crate::media::trim::SKIP,
+                    data,
+                });
+            }
+            if let Some(i) = item.meta.side_meta_link {
+                let mut data = Vec::new();
+                for (k, v) in &self.layout.links[i].comments {
+                    data.extend(k.bytes());
+                    data.push(0);
+                    data.extend(v.bytes());
+                    data.push(0);
+                }
+                if !data.is_empty() {
+                    packet.additions.push(BlockAdditional { id: STRINGS, data });
+                }
+            }
+            if let Some(i) = item.meta.new_extradata_link {
+                packet.additions.push(BlockAdditional {
+                    id: EXTRA,
+                    data: self.layout.links[i].extradata.clone(),
+                });
+            }
+        }
         self.last_meta = Some(item.meta);
         Ok(item.packet)
     }
@@ -1425,6 +1679,44 @@ mod tests {
         LimitedFile {
             file: Box::new(Cursor::new(data.to_vec())),
             remaining: Arc::new(AtomicUsize::new(1 << 20)),
+        }
+    }
+
+    #[test]
+    fn opus_shift_preserves_tail_once_and_forces_a_start_page() {
+        for count in [1, 2] {
+            let sink = Bytes::default();
+            let mut job = crate::options::Job::default();
+            job.output_ts_offset = Some(0.5);
+            let mut writer = Writer::new(Box::new(sink.clone()), &job, &Dictionary::new());
+            let mut track = Stream::new(0, CodecId::Opus);
+            track.sample_rate = 48000;
+            track.channels = 2;
+            track.extradata = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+            writer.write_header(&[track]).unwrap();
+            for i in 0..count {
+                let mut packet = AudioPacket::from_data(0, vec![0xf8, 0xff, 0xfe]);
+                packet.time_base = Rational::new(1, 48000);
+                if i + 1 == count {
+                    packet.duration = 792;
+                    packet.discard_padding = 168;
+                }
+                writer.write_packet(&packet).unwrap();
+            }
+            writer.write_trailer().unwrap();
+            let data = sink.0.lock().unwrap();
+            let mut file = source(&data);
+            let layout = Layout::scan(&mut file, data.len() as u64, &data)
+                .unwrap()
+                .unwrap();
+            assert_eq!(layout.pages.len(), count);
+            let mut reader = Reader::new(file, layout);
+            let mut last = reader.read_packet().unwrap();
+            assert_eq!(last.pts, Some(if count == 1 { -312 } else { 23688 }));
+            if count == 2 {
+                last = reader.read_packet().unwrap();
+            }
+            assert_eq!((last.duration, last.discard_padding), (792, 168));
         }
     }
 

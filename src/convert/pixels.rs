@@ -7,6 +7,10 @@ mod effects;
 mod geometry;
 pub(crate) use combine::Combine;
 pub(crate) use geometry::Geometry;
+mod charts;
+mod paint;
+pub(crate) use paint::Paint;
+pub(crate) mod scope;
 mod unsharp;
 mod window;
 pub(crate) use effects::Effect;
@@ -107,7 +111,7 @@ impl Format {
             (w, h)
         }
     }
-    fn layout(self, (w, h): Size) -> Result<([usize; 4], [usize; 4])> {
+    pub(crate) fn layout(self, (w, h): Size) -> Result<([usize; 4], [usize; 4])> {
         crate::video::check_size((w.try_into()?, h.try_into()?))?;
         let lines = self.0.lines(w as i32, 1).ok_or("无效的像素步长")?;
         let sizes = self
