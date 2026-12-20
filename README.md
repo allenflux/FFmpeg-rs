@@ -2,7 +2,7 @@
 
 **当前不能直接替换生产环境的 FFmpeg。** 这是面向服务器的 Rust 兼容实现，目标基准为 FFmpeg 9.1.git 的 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39)。重点验证视频转码、剪切、提取音轨、查询时长，以及原版头文件编译的调用程序。项目独立维护，未经 FFmpeg 项目背书。
 
-[非硬件 FATE 对照](rust/FATE.md)包含 6,891 项。原版全部通过。Rust 通过 3,564 项，其中命令行 3,365 项、公开 API 180 项、两者共同参与 19 项。仍有 3,327 项未通过或未独立验证。[逐项结果](rust/fate-results.tsv)区分 Rust 命令行、重链接 Rust 动态库的上游客户端和原生辅助程序。
+[非硬件 FATE 对照](rust/FATE.md)包含 6,891 项。原版全部通过。Rust 通过 3,780 项，其中命令行 3,581 项、公开 API 180 项、两者共同参与 19 项。仍有 3,111 项未通过或未独立验证。[逐项结果](rust/fate-results.tsv)区分 Rust 命令行、重链接 Rust 动态库的上游客户端和原生辅助程序。
 
 **固定 Linux 基准的同名导出已达 1,140/1,140。** 两套 Linux 架构还核对了 ELF 默认版本、绑定、可见性、类型和 16 个数据对象的大小。[原版 7 个库的清单](rust/linux-exports.txt)和 [Rust 导出表](rust/exports.txt)均包含私有符号和数据对象。此次通过了 66 个 C ABI 客户端和 8 个原版示例的运行检查，其中 64 组客户端做了 rust-anything 录制回放。Linux ARM64 加入私有设备测试后，65 组程序先链接原版，再切换到 Rust 库运行，直接引用 1,128 个不同名称。上述检查只覆盖特定构建、参数和样本，不能保证任意程序的调用约定、结构布局或输出都相同。
 
@@ -12,7 +12,7 @@
 
 [WAV 封装接口](src/avformat/output/wave_aac.rs)增加了通过 libavformat 写入单轨 AAC 的路径，支持文件和自定义 AVIO。当前范围限 32 位 RIFF 文件长度。这个扩展不包括命令行的 AAC→WAV 流复制、RF64 或该格式的 AAC 读回。
 
-[服务压缩回归](rust/SERVICE.md)覆盖 10 个输入、HEVC 帧率、4K 内存预算、强杀清理和 60 FPS 码率。[四路 4K 压测](rust/UHD-MATRIX.md)覆盖 1、3、6、12 秒和三档噪声。单核 512 MiB 下部分任务超过服务的 60 秒时限。使用 `-fs` 时仍须检查最终文件大小和时长。
+[服务压缩回归](rust/SERVICE.md)覆盖 10 个输入、HEVC 帧率、4K 内存预算、强杀清理和 60 FPS 码率。[四路 4K 压测](rust/UHD-MATRIX.md)覆盖 1、3、6、12 秒和三档噪声。单核 512 MiB 下，6 秒高噪声和 12 秒中噪声样片已在 60 秒内完成，12 秒高噪声样片仍超时。使用 `-fs` 时仍须检查最终文件大小和时长。
 
 ## 快速试用
 
@@ -36,8 +36,8 @@ target/release/ffmpeg -y -i tests/fixtures/av.mp4 -t 1 -c:v vp9 -c:a libopus tar
 
 | 功能 | 当前可试用范围 | 重要边界 |
 |---|---|---|
-| 视频 | H.264、HEVC（含部分 Annex B 裸流）、VP9 解码，Rust H.264 与 VP9 编码，Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 视频只支持部分码流处理，图像解码限 AVIF |
-| 裸图像 | PGMYUV 序列、testsrc2、nullsrc、yuvtestsrc、rgbtestsrc，整数 YUV、RGB、灰度、单色、平面及半平面之间的部分转换 | 新路径限裸视频或校验输出。位深、色彩范围、打包布局和色度采样组合见 [FATE 结果](rust/FATE.md)，完整 libswscale 尚未对齐 |
+| 视频 | H.264、HEVC（含部分 Annex B 裸流）、VP9 解码，Rust H.264 与 VP9 编码，单轨 Ut Video UL 8 位编解码、Y4M 及部分图片格式 | `libx264` 是兼容名称，`crf` 映射为量化值。未实现 x264 所有码控、软件 x265、完整 HDR 和 10 位滤镜链。AV1 视频只支持部分码流处理，图像解码限 AVIF |
+| 裸图像 | PGMYUV、Netpbm 和部分 EXR 图片序列、testsrc2、nullsrc、yuvtestsrc、rgbtestsrc，整数 YUV、RGB、灰度、单色、平面及半平面之间的部分转换 | 部分格式仅支持裸视频或校验输出。位深、色彩范围、打包布局和色度采样组合见 [FATE 结果](rust/FATE.md)，完整 libswscale 尚未对齐 |
 | 码流 | H.264、HEVC、VVC 等部分裸流复制，filter_units、部分 SEI、AV1 时间分隔单元及 VP9 IVF | 支持的流复制及元数据操作不代表支持完整解码或重编码 |
 | 像素滤镜 | pixdesctest、removegrain、fillborders、卷积、边缘检测和部分 geq 表达式 | 仅部分裸像素和合成信号路径。fps 的起点、舍入和尾帧选项在 testsrc2、nullsrc 上验证 |
 | 音频 | AAC-LC、MP3、PCM、FLAC、Opus、Vorbis，采样率与部分声道转换 | 各编码器的声道与采样率限制不同。WebM 和 MKV 的 Opus 编码按 48 kHz、单声道或立体声处理 |

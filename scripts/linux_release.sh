@@ -15,7 +15,7 @@ cp "$src/ffmpeg" "$src/ffprobe" "$dist/bin/"
 cp NOTICE COPYING.LGPLv2.1 README.md "$dist/"
 cp src/aac-compat/LICENSE "$dist"/LICENSE.aac-compat
 cp src/aac-compat/NOTICE "$dist"/NOTICE.aac-compat
-cp rust/{exports.txt,linux-exports.txt,missing-exports.txt,MAP.md,FATE.md,fate-results.tsv,VALIDATION.md,ENDURANCE.md,SERVICE.md,service-recheck.json,UHD.md,uhd-results.json,UHD-MATRIX.md,uhd-matrix.json,unreferenced-client-symbols.txt} "$dist/rust/"
+cp rust/{exports.txt,linux-exports.txt,missing-exports.txt,MAP.md,FATE.md,fate-results.tsv,VALIDATION.md,ENDURANCE.md,SERVICE.md,service-recheck.json,UHD.md,uhd-results.json,UHD-MATRIX.md,uhd-matrix.json,uhd-4k.json,unreferenced-client-symbols.txt} "$dist/rust/"
 cp scripts/{check_imports.sh,abi_coverage.py,check_elf_abi.py} "$dist/scripts/"
 for f in "$dist"/bin/* "$dist"/lib/libffmpeg_rs.so; do
     "${READELF:-readelf}" -d "$f" > "$src/$(basename "$f").dynamic"
