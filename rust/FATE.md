@@ -1,21 +1,40 @@
 # 非硬件 FATE 对照
 
-**验收未通过，不能直接替换生产 FFmpeg。** 上游 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39) 在本机 macOS ARM64 的 6,891 个非硬件目标全部通过。换入本轮 macOS ARM64 Rust 构建，实际通过 **3,780 项**，比上次的 3,564 项增加 216 项。原有通过项全部保留。剩余 **3,111 项**，详见[逐项结果](fate-results.tsv)。
+**验收未通过，不能直接替换生产 FFmpeg。** 上游 [a969c0ca8a](https://github.com/FFmpeg/FFmpeg/commit/a969c0ca8ab42e99afa652baf1b724a241893a39) 在本机 macOS ARM64 的 6,891 个非硬件目标全部通过。本地提交 `d36607a` 独立通过 **3,991 项**，比 `df2665e` 新增 211 项。原有 3,780 项全部保留。剩余 **2,900 项**，详见[逐项结果](fate-results.tsv)。
 
 | 实际执行路径 | 内部通过 | 内部失败 | 外部通过 | 外部失败 | 未运行 |
 |---|---:|---:|---:|---:|---:|
-| cli，Rust ffmpeg 或 ffprobe | 2,234 | 928 | 1,347 | 1,671 | 0 |
-| api，上游测试程序重链接 Rust 动态库 | 168 | 18 | 12 | 29 | 0 |
+| cli，Rust ffmpeg 或 ffprobe | 2,355 | 807 | 1,437 | 1,578 | 0 |
+| api，上游测试程序重链接 Rust 动态库 | 168 | 22 | 12 | 30 | 0 |
 | cli_api，同一目标使用两种 Rust 路径 | 0 | 0 | 19 | 3 | 0 |
-| mixed，还调用了原版辅助程序 | 2 | 13 | 1 | 27 | 0 |
+| mixed，还调用了原版辅助程序 | 2 | 13 | 28 | 3 | 0 |
 | native，原生辅助程序或没有记录到候选调用 | 200 | 0 | 8 | 0 | 0 |
-| unknown，未生成本次报告 | 0 | 0 | 0 | 0 | 211 |
+| unknown，未生成本次报告 | 0 | 0 | 0 | 0 | 206 |
 
-候选构建的 make 退出码为 2，验收脚本退出码为 1。共 2,689 项失败。另有 121 项内部目标和 90 项外部目标未生成报告，包括前置素材生成失败的目标。208 项由原生辅助程序等完成，swapuv、transpose 和 ogg-copy-trim-flac-offset 的 3 个目标调用混合路径。这 211 项均未计入 Rust 通过项。上游包含预期失败、容许数值误差及只检查退出状态的测试，单项通过仅代表符合该用例的判定条件。
+全量 Rust 测试的 make 退出码为 2，验收脚本退出码为 1。剩余项目包括 2,456 项失败、206 项未运行（内部 117、外部 89），以及只由原生或混合路径通过的 238 项。ID3v2 中有 27 项新增混合验证使用上游辅助程序检查 Rust 的输出，单独列出。五项因上游前置素材可用而首次进入 API 执行的目标仍失败。各项的通过仅表示满足上游对应测试的判定条件，不能推断所有调用行为一致。
 
-使用同一组可执行文件及动态库，在新的测试目录单独复跑全部 3,780 个 Rust 通过项，make 退出码为 0。三份文件的 SHA-256、逐项输出分类和通过状态与全量报告一致。本次全套试验生成 249 个上游客户端，独立复跑生成 199 个。用 otool 核对全部导入项，每个客户端只链接 libffmpeg_rs.dylib 和 libSystem.B.dylib。这轮复跑只检查结果能否重复，全套验收仍然失败。
+按上游目标名称前缀统计，失败项中有 422 个 vsynth 系列视频编解码测试、219 个 filter 测试和 149 个 mov 测试。未运行项中有 95 个 seek 和 39 个 hls 目标。前缀统计用于定位测试组，同一个前置步骤的问题可能影响多个目标。
+
+在新目录使用相同的可执行文件与动态库，独立复跑全部 3,991 个通过项。退出码为 0，逐项分类与全量报告相同。对全量与复跑分别构建的 254 和 199 个测试客户端逐个执行 `otool -L`，只导入 libffmpeg_rs.dylib 和 libSystem.B.dylib。
 
 ## 本轮对照结果
+
+- [视频容器与编码](../tests/avi_raw.py)扩展了单视频轨 AVI/MOV、HuffYUV、FFVHuff、MagicYUV、QuickTime Animation、CLJR 和 Lagarith、Fraps 解码。固定长度的 MOV 样本表在分配前检查媒体边界和单次分配限制。AVI 处理空包时按实际输出数限制补帧。原版录制回放 104/104。
+- [滤镜](../tests/video_scopes.py)及 [ffprobe 的 lavfi 输入](../tests/video_lavfi.py)新增 61 个 FATE 通过项，包括波形和元数据、帧率转换、立体帧合并、部分叠加、曲线和邻域运算。两组回放分别为 123/123、23/23。外部视频输入、场景切换检测等仍有失败。
+- [图像与序列](../tests/image_sequences.py)对照 Y4M、QOI、XWD、SGI、Targa、Sun Raster、PCX、WBMP、XBM、PNG、APNG 与 PAM/PFM 默认端序，回放 101/101。加入多 PNG 拼接、白名单、文件协议、越界和截断测试。APNG 当前限 8 位分量的 RGBA 合成，PNG 元数据尚未全面对齐。
+- [音频与封装](../tests/audio_packets.py)扩展 MP3、FLAC、CAF、MOV、Matroska、Ogg 和 ID3 标签处理，复核容器时基与 Opus 尾裁剪。FLAC 部分高级选项、ID3 章节和多种音频重封装仍未通过。
+- macOS ARM64 通过 284 项 Rust 测试、格式检查和 Clippy。Linux ARM64 通过 285 项，包含文件缓存读取和定位测试。两种 Linux ELF 架构核对了 1,140 个导出符号和 16 个数据对象，仍需逐调用验证。使用 rust-anything 验证 1,160 个工具函数用例、304 个访问控制用例，以及 16 组命令行差分脚本。另跑通 66 个 ABI 客户端和 8 个上游示例，其中 64 个客户端参与原版对照。上述结果与[服务和 4K 压测](UHD-MATRIX.md)单独记录。
+- 仍有部分调用只指定输入侧 `-bitexact` 时的 `#software` 行差异。未完成 GPU 验收及所有服务器场景的资源验证。全量通过前只保留本地提交。
+
+本次全量和复跑共同使用的 macOS ARM64 构建摘要如下。
+
+| 文件 | SHA-256 |
+|---|---|
+| ffmpeg | `51291157200df1c1701f0f16e39cc5354645ef10e2b1bdc38c7015f607afc782` |
+| ffprobe | `4332ac64b8074edc49cc1988c0f4f4f546839a05ca9c3515d688622b5c91f8b6` |
+| libffmpeg_rs.dylib | `a6f3665ebd4f325ca65abfff8194af27405587558260c0d565fb8d2ccc7933b4` |
+
+## 历史记录（20ac9aa）
 
 [压缩服务验收](SERVICE.md)单列原片、压测和损坏输入，不计入 FATE 通过数。
 
@@ -28,7 +47,7 @@
 - [4K 服务复验](UHD-MATRIX.md)记录逐帧 SSIM、CPU 和内存限制、超时和两种不同构建的压力结果。[严格模式](../tests/uhd_xerror.py)另用 9 种损坏的 4K 输入比对错误码和输出文件保护。
 - macOS ARM64 和 Linux ARM64 各通过 280 项 Rust 测试。macOS 另通过格式和 Clippy 检查。rust-anything 通过 libavutil 1,160 例和访问控制 304 例差分、影子测试和验收，另有 64 个 ABI 客户端完成行为回放。ARM64 与 AMD64 两套 Linux 动态库分别核对 1,140 个符号，包括 16 个数据对象。该检查不能证明所有结构布局及调用行为一致。
 
-本轮 macOS ARM64 构建 SHA-256 为 ffmpeg `1042f95933833e87f1f8d35bab823fbe9173cfca0ce3ff47167078345115ceef`、ffprobe `191b13fefaa559ff1fe45d36680ea702aa8ff459f752596a7fdc165b2bb0a829`、libffmpeg_rs.dylib `8f9b111bccae83b90401a30a122e20f6dca0218d1f6d42caa5d3d64c373d4398`。
+20ac9aa 的 macOS ARM64 构建 SHA-256 为 ffmpeg `1042f95933833e87f1f8d35bab823fbe9173cfca0ce3ff47167078345115ceef`、ffprobe `191b13fefaa559ff1fe45d36680ea702aa8ff459f752596a7fdc165b2bb0a829`、libffmpeg_rs.dylib `8f9b111bccae83b90401a30a122e20f6dca0218d1f6d42caa5d3d64c373d4398`。
 
 ## 上轮对照记录
 
