@@ -59,6 +59,59 @@ enum Output {
     Other(Box<dyn Encoder>),
 }
 
+// MP3 的最后一个包可以仅缺失供后续帧使用的储备区。校验相邻同步头与每个
+// granule 所需的主数据位数，只在完整音频数据均已到达时才补齐解码缓冲区。
+pub(crate) fn mp3_tail(file: &mut std::fs::File) -> std::io::Result<usize> {
+    use rff_codec_mp3::rusty_mp3::header::MpegVersion;
+    let mut tail = [0; 8192];
+    let n = file.metadata()?.len().min(tail.len() as u64) as usize;
+    file.seek(SeekFrom::End(-(n as i64)))?;
+    file.read_exact(&mut tail[..n])?;
+    file.rewind()?;
+    let data = &tail[..n];
+    let parse = |i: usize| FrameHeader::parse(data.get(i..i + 4)?.try_into().ok()?).ok();
+    for i in 0..n.saturating_sub(4) {
+        if data[i] != 255 {
+            continue;
+        }
+        let Some(first) = parse(i) else { continue };
+        let j = i + first.frame_size();
+        let Some(prev) = parse(j) else { continue };
+        let k = j + prev.frame_size();
+        let Some(last) = parse(k) else { continue };
+        let channels = last.channel_mode.channels();
+        if k + last.frame_size() <= n
+            || [first, prev]
+                .iter()
+                .any(|h| h.sample_rate != last.sample_rate || h.channel_mode.channels() != channels)
+        {
+            continue;
+        }
+        let begin = k + 4 + 2 * usize::from(last.crc_protected);
+        let end = begin + last.side_info_len();
+        let Some(side) = data.get(begin..end) else {
+            continue;
+        };
+        let bits = |start: usize, len: usize| {
+            (start..start + len).fold(0usize, |v, b| {
+                (v << 1) | usize::from((side[b / 8] >> (7 - b % 8)) & 1)
+            })
+        };
+        let (back, offset, stride, granules) = if last.version == MpegVersion::V1 {
+            (bits(0, 9), if channels == 1 { 18 } else { 20 }, 59, 2)
+        } else {
+            (bits(0, 8), 8 + channels, 63, 1)
+        };
+        let needed = (0..channels * granules)
+            .map(|g| bits(offset + g * stride, 12))
+            .sum::<usize>();
+        if needed <= (back + n - end) * 8 {
+            return Ok(k + last.frame_size() - n);
+        }
+    }
+    Ok(0)
+}
+
 // MP3 解复用器会跳过 Xing/Info 帧。单独读取该帧中的 LAME 延迟和末尾补齐值，
 // 只移动文件位置跳过 ID3，不按文件里声明的元数据大小分配内存。
 pub(crate) fn gapless(mut file: impl Read + Seek) -> Option<(f64, f64)> {

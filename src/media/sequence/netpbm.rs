@@ -194,5 +194,27 @@ pub(super) fn read(
         }
         _ => input.read_exact(&mut data)?,
     }
+    // PAM、PFM 默认解码到主机端序。直接换序保留浮点位模式，避免经过量化。
+    // 显式请求文件端序时无需中间副本。
+    let native = match (magic.as_str(), name, cfg!(target_endian = "little")) {
+        ("P7", "gray16be", true) => Some(("gray16le", 2)),
+        ("P7", "rgb48be", true) => Some(("rgb48le", 2)),
+        ("P7", "rgba64be", true) => Some(("rgba64le", 2)),
+        ("Pf", "grayf32be", true) => Some(("grayf32le", 4)),
+        ("PF", "gbrpf32be", true) => Some(("gbrpf32le", 4)),
+        ("Pf", "grayf32le", false) => Some(("grayf32be", 4)),
+        ("PF", "gbrpf32le", false) => Some(("gbrpf32be", 4)),
+        _ => None,
+    };
+    let name = if let Some((target, step)) = native
+        && job.output_pixel_format.as_deref() != Some(name)
+    {
+        for word in data.chunks_exact_mut(step) {
+            word.reverse();
+        }
+        target
+    } else {
+        name
+    };
     still::output(job, fmt, (w, h), name, data, None)
 }

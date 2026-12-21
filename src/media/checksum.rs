@@ -298,6 +298,9 @@ impl Muxer for Output {
         }
         for (i, (s, track)) in streams.iter().zip(&self.tracks).enumerate() {
             let codec = match s.codec_id {
+                CodecId::Pcm if s.codec_tag == Some(*b"lpcm") && s.codec_string.is_some() => {
+                    s.codec_string.as_deref().unwrap_or("pcm")
+                }
                 CodecId::Pcm => match s.sample_format {
                     Some(SampleFormat::F32) => "pcm_f32le",
                     Some(SampleFormat::F64) => "pcm_f64le",
@@ -307,6 +310,8 @@ impl Muxer for Output {
                     _ => "pcm_s16le",
                 },
                 CodecId::None if s.codec_tag == Some(*b"rle ") => "qtrle",
+                CodecId::None if s.codec_tag == Some(*b"ima4") => "adpcm_ima_qt",
+                CodecId::None if s.codec_tag == Some(*b"ilbc") => "ilbc",
                 CodecId::Jpeg => "mjpeg",
                 other => other.name(),
             };

@@ -5,68 +5,14 @@ use super::{Format, Header, Job, Kind, Md5Writer, Result, Size, extension, scc, 
 use crate::media::pixels;
 use md5::{Digest, Md5};
 
-// 同频率时始终优先左子树，移除最小值时保留堆的原位置，以匹配原版的平局处理。
-fn sift(h: &mut [(u64, usize)], mut i: usize) {
-    while 2 * i + 1 < h.len() {
-        let mut j = 2 * i + 1;
-        if j + 1 < h.len() && h[j + 1].0 < h[j].0 {
-            j += 1;
-        }
-        if h[i].0 <= h[j].0 {
-            break;
-        }
-        h.swap(i, j);
-        i = j;
-    }
-}
 fn lengths(samples: &[u8]) -> Result<[u8; 256]> {
     let mut frequencies = [0u64; 256];
     for &x in samples {
         frequencies[x as usize] += 1;
     }
-    let mut lens = [255; 256];
-    let active: Vec<_> = (0..256).filter(|&n| frequencies[n] != 0).collect();
-    let n = active.len();
-    if n == 0 {
-        return Err("空的 Ut Video 平面".into());
-    }
-    if n == 1 {
-        lens[active[0]] = 0;
-        return Ok(lens);
-    }
-    for shift in 0..32 {
-        let mut heap: Vec<_> = active
-            .iter()
-            .enumerate()
-            .map(|(idx, &sym)| ((frequencies[sym] << 14) + (1u64 << shift), idx))
-            .collect();
-        for i in (0..n / 2).rev() {
-            sift(&mut heap, i);
-        }
-        let mut parent = [0; 512];
-        for idx in n..2 * n - 1 {
-            let (a, ai) = heap[0];
-            parent[ai] = idx;
-            heap[0].0 = u64::MAX;
-            sift(&mut heap, 0);
-            let (b, bi) = heap[0];
-            parent[bi] = idx;
-            heap[0] = (a + b, idx);
-            sift(&mut heap, 0);
-        }
-        let mut depth = [0u8; 512];
-        for idx in (0..2 * n - 2).rev() {
-            depth[idx] = depth[parent[idx]] + 1;
-        }
-        if depth[..n].iter().any(|&d| d >= 32) {
-            continue;
-        }
-        for (i, &sym) in active.iter().enumerate() {
-            lens[sym] = depth[i];
-        }
-        return Ok(lens);
-    }
-    Err("无法构造受限长度的 Ut Video 码表".into())
+    Ok(super::huffman::lengths(&frequencies, true)?
+        .try_into()
+        .map_err(|_| "Ut Video 码表长度异常")?)
 }
 
 fn predict(buf: &mut [u8], width: usize, pred: u8) {
@@ -213,7 +159,7 @@ pub(super) fn encode(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         .output_fmt
         .clone()
         .unwrap_or_else(|| extension(&job.output));
-    let pred = match job.ut_prediction.as_deref().unwrap_or("left") {
+    let pred = match job.lossless_prediction.as_deref().unwrap_or("left") {
         "left" | "1" => 1,
         "none" | "0" => 0,
         "median" | "3" => 3,
@@ -245,7 +191,7 @@ pub(super) fn encode(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         _ => return Err("Ut Video 像素格式或尺寸无效".into()),
     }
     let rows = if name == "yuv420p" { h / 2 } else { h };
-    let slices = match job.ut_slices {
+    let slices = match job.lossless_slices {
         Some(n) if n > 0 => n,
         _ => (rows / 120).clamp(1, 256),
     };
@@ -262,6 +208,7 @@ pub(super) fn encode(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         size,
         kind: Kind::Ut(codec),
         fps: (tb.den, tb.num),
+        extra: Vec::new(),
         flip: false,
         end: 0,
     };

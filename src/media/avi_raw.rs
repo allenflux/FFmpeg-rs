@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 单轨无损 AVI / MOV，参考 libavformat/avienc.c 和 riffenc.c。
 //! 等长帧可直接计算索引，整个容器只保存当前帧，拒绝需要分段的 OpenDML 输出。
+mod cljr;
+mod fraps;
+mod huffman;
+mod huffyuv;
+mod lagarith;
+mod magicyuv;
 mod packing;
 mod quicktime;
 mod utvideo;
@@ -28,12 +34,22 @@ pub(super) fn accepts(job: &Job) -> Result<bool> {
         return Ok(true);
     }
     if fmt == "mov" && job.input_fmt.as_deref() == Some("rawvideo") {
-        return Ok(job.video.as_deref() == Some("rawvideo"));
+        return Ok(matches!(job.video.as_deref(), Some("rawvideo" | "qtrle")));
     }
     if fmt == "avi" && job.input_fmt.as_deref() == Some("rawvideo") {
         return Ok(matches!(
             job.video.as_deref(),
-            Some("rawvideo" | "yuv4" | "y41p" | "r210" | "v210")
+            Some(
+                "rawvideo"
+                    | "cljr"
+                    | "magicyuv"
+                    | "yuv4"
+                    | "y41p"
+                    | "r210"
+                    | "v210"
+                    | "huffyuv"
+                    | "ffvhuff"
+            )
         ));
     }
     if matches!(fmt, "rawvideo" | "framecrc")
@@ -46,8 +62,10 @@ pub(super) fn accepts(job: &Job) -> Result<bool> {
         if f.read_exact(&mut b).is_err() {
             return Ok(false);
         }
-        if &b[4..] == b"ftypqt  " && job.input_fmt.as_deref() != Some("avi") {
-            return Ok(quicktime::read(&mut f)?.is_some());
+        if (&b[4..] == b"ftypqt  " || matches!(&b[4..8], b"moov" | b"mdat" | b"wide"))
+            && job.input_fmt.as_deref() != Some("avi")
+        {
+            return quicktime::accepts(job, &mut f);
         }
         if b.starts_with(b"RIFF") && &b[8..] == b"AVI " && job.input_fmt.as_deref() != Some("mov") {
             return Ok(Header::read(&mut f, job)?.is_some());
@@ -107,17 +125,30 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         let src = job.raw.layout.unwrap_or(Format::parse("yuv420p")?);
         let req = job.output_pixel_format.as_deref();
         let kind = match job.video.as_deref() {
+            Some("qtrle") => Kind::Plain(
+                Format::parse(req.unwrap_or(match src.name() {
+                    name @ ("gray" | "argb" | "rgb555be") => name,
+                    _ => "rgb24",
+                }))?
+                .name(),
+            ),
+            Some("magicyuv") => {
+                Kind::Magic(magicyuv::Layout::for_format(req.unwrap_or(src.name()))?)
+            }
+            Some("huffyuv" | "ffvhuff") => Kind::Huff(huffyuv::Config::choose(job, src)?),
             Some("yuv4") => Kind::Yuv4,
+            Some("cljr") => Kind::Cljr,
             Some("y41p") => Kind::Y41p,
             Some("v210") => Kind::V210(req.unwrap_or(src.name()) == "yuv422p10le"),
             Some("r210") => Kind::R210,
             _ => Kind::Plain(req.map(Format::parse).transpose()?.unwrap_or(src).name()),
         };
         let fps = job.raw.fps.unwrap_or((25, 1));
-        let header = Header {
+        let mut header = Header {
             size,
             kind,
             fps,
+            extra: Vec::new(),
             flip: false,
             end: 0,
         };
@@ -131,20 +162,44 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         let (first, last) = header.range(job, total.div_ceil(raw as u64))?;
         file.seek(SeekFrom::Start(first * raw as u64))?;
         let count = u32::try_from(last - first)?;
+        let mut read_frame = || -> Result<Vec<u8>> {
+            let data = if let Some(r) = &rows {
+                r.read(&mut file)?
+            } else {
+                let mut buf = vec![0; raw];
+                file.read_exact(&mut buf)?;
+                buf
+            };
+            convert(job, size, src, kind.input()?, data)
+        };
+        if let Kind::Magic(layout) = kind {
+            header.extra = layout.extra(size);
+            let mut left = count;
+            return write_packets(job, md5, &header, || {
+                if left == 0 {
+                    return Ok(None);
+                }
+                left -= 1;
+                layout.encode(job, size, &read_frame()?).map(Some)
+            });
+        }
+        if let Kind::Huff(cfg) = kind {
+            let (codec, extra) = huffyuv::Codec::encoder(cfg)?;
+            header.extra = extra;
+            let mut left = count;
+            return write_packets(job, md5, &header, || {
+                if left == 0 {
+                    return Ok(None);
+                }
+                left -= 1;
+                codec.encode(size, &read_frame()?).map(Some)
+            });
+        }
         if job.output_fmt.as_deref().unwrap_or(&extension(&job.output)) == "mov" {
             if pipe {
                 return Err("非分片 MOV 输出必须可定位".into());
             }
-            return quicktime::encode(job, &header, count, || {
-                let data = if let Some(r) = &rows {
-                    r.read(&mut file)?
-                } else {
-                    let mut buf = vec![0; raw];
-                    file.read_exact(&mut buf)?;
-                    buf
-                };
-                convert(job, size, src, kind.input()?, data)
-            });
+            return quicktime::encode(job, &header, count, read_frame);
         }
         let bpp = kind.bitmap()?.1;
         let chunk = kind.length(size)? as u32;
@@ -159,15 +214,13 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         )?;
         scc::output(job, md5, |w| {
             w.write_all(&head)?;
-            for _ in 0..count {
-                let frame = if let Some(rows) = &rows {
-                    rows.read(&mut file)?
+            for frame in 0..count {
+                let raw = read_frame()?;
+                let data = if kind == Kind::Cljr {
+                    cljr::encode(job, size, &raw, frame)?
                 } else {
-                    let mut frame = vec![0; raw];
-                    file.read_exact(&mut frame)?;
-                    frame
+                    kind.pack(size, raw)?
                 };
-                let data = kind.pack(size, convert(job, size, src, kind.input()?, frame)?)?;
                 w.write_all(b"00dc")?;
                 w.write_all(&chunk.to_le_bytes())?;
                 w.write_all(&data)?;
@@ -189,7 +242,7 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
     } else {
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
-        if &magic[4..] == b"ftyp" {
+        if matches!(&magic[4..], b"ftyp" | b"moov" | b"mdat" | b"wide") {
             job.access.format("mov")?;
             return quicktime::decode(job, md5, file);
         }
@@ -209,17 +262,48 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
             .transpose()?
             .unwrap_or(src);
         header.check(job, dst.bytes(size)?)?;
-        let (first, last) = header.range(job, u64::MAX)?;
+        let huff = if let Kind::Huff(cfg) = header.kind {
+            Some(huffyuv::Codec::decoder(cfg, &header.extra)?)
+        } else {
+            None
+        };
+        // 空包消耗时间但不计为输出帧。即使只剩一帧配额，也可能要读到下一张
+        // 有效图像才能确定 CFR 补帧时应复制上一张还是当前图像。
+        let (first, last) = header.time_range(job, u64::MAX)?;
+        let cap = job.max_frames.unwrap_or(u64::MAX);
         scc::output(job, md5, |w| {
             let mut n = 0;
+            let cfr = job.vopts.get("fps_mode") == Some("cfr");
+            let mut previous: Option<Vec<u8>> = None;
+            let mut pts = 0u64;
+            let mut duplicates = [0u64; 3];
             header.begin(job, w)?;
-            while n < last && file.stream_position()? < header.end {
-                let (_, len, next, id) = chunk_header(&mut file, header.end, !job.xerror)?;
+            while n < last && pts < cap && file.stream_position()? < header.end {
+                let (start, mut len, next, id) = chunk_header(&mut file, header.end, !job.xerror)?;
                 if &id == b"00dc" || &id == b"00db" {
                     if next > header.end && !job.xerror {
-                        break;
+                        // AVI 的最后一个包可能缺少尾部对齐。Lagarith 可自行判断剩余算术流能否解码。
+                        let available = header.end.saturating_sub(start);
+                        if available < u64::from(len) {
+                            if !matches!(header.kind, Kind::Lag(_)) || available == 0 {
+                                break;
+                            }
+                            len = available as u32;
+                        }
                     }
-                    if matches!(header.kind, Kind::Ut(_)) {
+                    if len == 0 || len == 8 && matches!(header.kind, Kind::Fraps(_)) {
+                        n += 1;
+                        file.seek(SeekFrom::Start(next))?;
+                        continue;
+                    }
+                    if matches!(
+                        header.kind,
+                        Kind::Ut(_)
+                            | Kind::Huff(_)
+                            | Kind::Lag(_)
+                            | Kind::Fraps(_)
+                            | Kind::Magic(_)
+                    ) {
                         job.access.allocation(len as usize)?;
                         if len as usize > crate::limits::memory_bytes() / 8 {
                             return Err("AVI 压缩包超出内存预算".into());
@@ -230,7 +314,11 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
                     if n >= first {
                         let mut buf = vec![0; len as usize];
                         file.read_exact(&mut buf)?;
-                        let mut data = header.kind.unpack(size, buf)?;
+                        let mut data = if let Some(codec) = &huff {
+                            codec.decode(size, &buf)?
+                        } else {
+                            header.kind.unpack(size, buf)?
+                        };
                         if header.flip {
                             let line = data.len() / size.1;
                             for y in 0..size.1 / 2 {
@@ -238,18 +326,51 @@ pub(super) fn execute(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
                                 a[y * line..(y + 1) * line].swap_with_slice(&mut b[..line]);
                             }
                         }
-                        header.write_frame(
-                            job,
-                            w,
-                            n - first,
-                            &convert(job, size, src, dst, data)?,
-                        )?;
+                        let data = convert(job, size, src, dst, data)?;
+                        if cfr {
+                            // 空 AVI 包只占据时间，CFR 按 FFmpeg 的舍入规则用前后两帧补齐。
+                            let gap = (n - first).saturating_sub(pts);
+                            // 对齐 fftools/ffmpeg_filter.c 的默认时间戳错误阈值。
+                            // 空包仅推进输入时钟，过大的间隔不能展开成数百万张重复帧。
+                            if gap >= 3600 * 30 * 30 {
+                                n += 1;
+                                file.seek(SeekFrom::Start(next))?;
+                                continue;
+                            }
+                            let old = gap.saturating_sub(1);
+                            duplicates.rotate_right(1);
+                            duplicates[0] = old;
+                            for j in 0..(gap + 1).min(cap - pts) {
+                                let frame = if j < old {
+                                    previous.as_deref().unwrap_or(&data)
+                                } else {
+                                    &data
+                                };
+                                header.write_frame(job, w, pts, frame)?;
+                                pts += 1;
+                            }
+                            previous = Some(data);
+                        } else {
+                            header.write_frame(job, w, n - first, &data)?;
+                            pts += 1;
+                        }
                     }
                     n += 1;
                 } else if &id != b"JUNK" && !(job.no_audio && &id[2..] == b"wb") {
                     return Err("不支持此 AVI 媒体块".into());
                 }
                 file.seek(SeekFrom::Start(next))?;
+            }
+            if let Some(data) = previous {
+                // 末帧延长量为最近三次复制数的中值。
+                duplicates.sort_unstable();
+                for _ in 0..duplicates[1]
+                    .min((last - first).saturating_sub(pts))
+                    .min(cap - pts)
+                {
+                    header.write_frame(job, w, pts, &data)?;
+                    pts += 1;
+                }
             }
             Ok(())
         })
@@ -287,6 +408,71 @@ fn convert(job: &Job, size: Size, src: Format, dst: Format, data: Vec<u8>) -> Re
         let c = cw * h.div_ceil(2);
         let pack = src.name() == "yuv420p";
         let other = if pack { dst.name() } else { src.name() };
+        // 最近邻上下采样不能走默认的纵向双三次滤波；先做等高的 4:2:2 颜色矩阵。
+        if w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && (matches!(other, "rgb24" | "bgr24" | "rgba" | "bgra" | "argb" | "bgr0")
+                || !pack && matches!(other, "gbrp" | "gbrap"))
+            && (pack || dst.name() == "yuv420p")
+        {
+            let mid = Format::parse("yuv422p")?;
+            if pack {
+                let yuv = convert(job, size, src, mid, data)?;
+                return Image::read(mid, size, &yuv)?
+                    .scale(dst, size, true, accurate)?
+                    .pack();
+            }
+            let yuv = Image::read(src, size, &data)?
+                .scale(mid, size, true, accurate)?
+                .pack()?;
+            return convert(job, size, mid, dst, yuv);
+        }
+        if matches!(other, "yuv444p" | "gbrp" | "gbrap")
+            && (pack || dst.name() == "yuv420p")
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+        {
+            let yuv = Format::parse("yuv444p")?;
+            let data = if !pack && other != "yuv444p" {
+                Image::read(src, size, &data)?
+                    .scale(yuv, size, true, accurate)?
+                    .pack()?
+            } else {
+                data
+            };
+            let mut buf = vec![0; if pack { 3 * n } else { n + 2 * c }];
+            buf[..n].copy_from_slice(&data[..n]);
+            for i in 0..n {
+                let uv = n + i / w / 2 * cw + (i % w) / 2;
+                for (a, b) in [(uv, n + i), (uv + c, 2 * n + i)] {
+                    if pack {
+                        buf[b] = data[a];
+                    } else {
+                        buf[a] = data[b];
+                    }
+                }
+            }
+            if pack && other != "yuv444p" {
+                return Image::read(yuv, size, &buf)?
+                    .scale(dst, size, true, accurate)?
+                    .pack();
+            }
+            return Ok(buf);
+        }
+        if other == "yuv422p" && (pack || dst.name() == "yuv420p") && h.is_multiple_of(2) {
+            let mut buf = vec![0; dst.bytes(size)?];
+            buf[..n].copy_from_slice(&data[..n]);
+            for y in 0..h * 2 {
+                let a = n + y / 2 * cw;
+                let b = n + y * cw;
+                if pack {
+                    buf[b..b + cw].copy_from_slice(&data[a..a + cw]);
+                } else {
+                    buf[a..a + cw].copy_from_slice(&data[b..b + cw]);
+                }
+            }
+            return Ok(buf);
+        }
         if other == "v30xle" && (pack || dst.name() == "yuv420p") {
             // v410 每像素小端存储 10 位 U、Y、V，最低两位固定置 1。
             let mut buf = vec![0; dst.bytes(size)?];
@@ -348,6 +534,7 @@ fn convert(job: &Job, size: Size, src: Format, dst: Format, data: Vec<u8>) -> Re
 struct Header {
     size: Size,
     kind: Kind,
+    extra: Vec<u8>,
     fps: (i32, i32),
     flip: bool,
     end: u64,
@@ -357,6 +544,9 @@ impl Header {
         let (w, h) = self.size;
         crate::video::check_size((w as u32, h as u32))?;
         job.access.dimensions(w as u32, h as u32)?;
+        if let Kind::Huff(cfg) = self.kind {
+            cfg.validate(self.size)?;
+        }
         job.access.allocation(
             extra
                 .max(self.kind.length(self.size)?)
@@ -365,18 +555,21 @@ impl Header {
         Ok(())
     }
     fn range(&self, job: &Job, total: u64) -> Result<(u64, u64)> {
+        let (first, end) = self.time_range(job, total)?;
+        Ok((
+            first,
+            end.min(first.saturating_add(job.max_frames.unwrap_or(u64::MAX))),
+        ))
+    }
+
+    fn time_range(&self, job: &Job, total: u64) -> Result<(u64, u64)> {
         let (num, den) = self.fps;
         if num <= 0 || den <= 0 {
             return Err("AVI 帧率无效".into());
         }
         let ticks = |s: f64| (s * f64::from(num) / f64::from(den)).ceil() as u64;
         let first = ticks(job.start).min(total);
-        let last = job
-            .end
-            .map(ticks)
-            .unwrap_or(total)
-            .min(total)
-            .min(first.saturating_add(job.max_frames.unwrap_or(u64::MAX)));
+        let last = job.end.map(ticks).unwrap_or(total).min(total);
         Ok((first, last.max(first)))
     }
     fn write(
@@ -393,7 +586,7 @@ impl Header {
         let tag = self.kind.bitmap()?.0;
         let bits = u64::from(w * h) * u64::from(depth);
         let rate = match self.kind {
-            Kind::Yuv4 | Kind::Ut(_) => 200000,
+            Kind::Cljr | Kind::Yuv4 | Kind::Ut(_) | Kind::Huff(_) | Kind::Magic(_) => 200000,
             Kind::V210(_) => (bits * num / den).saturating_mul(16) / 15,
             Kind::R210 => u64::from(bytes) * 8 * num / den,
             _ => bits * num / den,
@@ -447,7 +640,7 @@ impl Header {
                 if matches!(self.kind, Kind::Ut(_)) {
                     56
                 } else {
-                    40
+                    40 + self.extra.len() as u32
                 },
                 w,
                 height,
@@ -460,6 +653,7 @@ impl Header {
                 0,
             ],
         );
+        strf.extend(&self.extra);
         if let Kind::Ut(codec) = self.kind {
             strf.extend(codec.extra());
         }
@@ -552,6 +746,7 @@ impl Header {
         }
         let mut fps = None;
         let mut dims = None;
+        let mut extra = Vec::new();
         let mut stack = vec![end];
         // 只遍历头部，限制畸形文件制造的空块数量和嵌套深度。
         for _ in 0..4096 {
@@ -569,19 +764,43 @@ impl Header {
                     let mut name = [0; 4];
                     f.read_exact(&mut name)?;
                     if &name == b"movi" {
-                        let (Some(fps), Some((size, kind, flip))) = (fps, dims) else {
+                        let (Some(fps), Some((size, mut kind, flip))) = (fps, dims) else {
                             return Ok(None);
                         };
+                        if let Kind::Lag(default) | Kind::Fraps(default) = kind {
+                            let pos = f.stream_position()?;
+                            let end = (start + u64::from(len)).min(limit);
+                            for _ in 0..256 {
+                                if f.stream_position()? >= end {
+                                    break;
+                                }
+                                let (_, len, next, id) = chunk_header(f, end, !job.xerror)?;
+                                if matches!(&id, b"00dc" | b"00db") && len > 0 {
+                                    let mut t = [0];
+                                    f.read_exact(&mut t)?;
+                                    kind = if matches!(kind, Kind::Fraps(_)) {
+                                        Kind::Fraps(fraps::format(t[0])?)
+                                    } else {
+                                        Kind::Lag(lagarith::format(t[0], default)?)
+                                    };
+                                    break;
+                                }
+                                f.seek(SeekFrom::Start(next))?;
+                            }
+                            f.seek(SeekFrom::Start(pos))?;
+                        }
                         return Ok(Some(Self {
                             fps,
                             size,
                             kind,
                             flip,
+                            extra,
                             end: (start + u64::from(len)).min(limit),
                         }));
                     }
                     if matches!(&name, b"hdrl" | b"strl") && stack.len() < 3 {
-                        stack.push(next);
+                        // 宽松读取允许尾部截断，但子块的可读上界不能超过文件或父块。
+                        stack.push(next.min(limit));
                         continue;
                     }
                 }
@@ -601,17 +820,27 @@ impl Header {
                     let mut b = [0; 40];
                     f.read_exact(&mut b)?;
                     let signed = le(&b[8..]) as i32;
-                    let mut extra = [0; 16];
-                    let ext = if len >= 56 {
-                        f.read_exact(&mut extra)?;
-                        &extra[..]
+                    if len > 40 + 131076 {
+                        return Ok(None);
+                    }
+                    let tag = &b[16..20];
+                    extra.resize((len - 40) as usize, 0);
+                    f.read_exact(&mut extra)?;
+                    let kind = if tag == b"FPS1" {
+                        Kind::Fraps("bgr24")
+                    } else if tag == b"LAGS" {
+                        Kind::Lag(if b[14] == 32 { "gbrap" } else { "gbrp" })
+                    } else if let Some(layout) = magicyuv::Layout::parse(tag, &extra) {
+                        Kind::Magic(layout)
+                    } else if matches!(tag, b"HFYU" | b"FFVH") {
+                        Kind::Huff(huffyuv::Config::parse(tag, &extra)?)
+                    } else if let Some(ut) = utvideo::Decoder::parse(tag, &extra)? {
+                        Kind::Ut(ut)
+                    } else if let Some(kind) =
+                        Kind::identify(tag, u16::from_le_bytes([b[14], b[15]]))
+                    {
+                        kind
                     } else {
-                        &[][..]
-                    };
-                    let Some(kind) = utvideo::Decoder::parse(&b[16..20], ext)?
-                        .map(Kind::Ut)
-                        .or_else(|| Kind::identify(&b[16..20], u16::from_le_bytes([b[14], b[15]])))
-                    else {
                         return Ok(None);
                     };
                     let size = (le(&b[4..]) as usize, signed.unsigned_abs() as usize);
@@ -674,6 +903,7 @@ fn sequence(job: &mut Job, md5: Option<Md5Writer>) -> Result<()> {
         size,
         kind,
         fps: (input.time_base.den, input.time_base.num),
+        extra: Vec::new(),
         flip: false,
         end: 0,
     };

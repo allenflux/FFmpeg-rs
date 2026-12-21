@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 紧凑像素包的时域滤镜。每个阶段按需拉取上游帧，队列按完整帧字节数计入内存预算。
+mod interpolate;
 use super::*;
 use crate::eval::Formula;
 use rff_core::Result as PacketResult;
@@ -8,7 +9,8 @@ use std::collections::VecDeque;
 pub(super) fn accepts(name: &str) -> bool {
     matches!(
         name,
-        "tiltandshift"
+        "framerate"
+            | "tiltandshift"
             | "shuffleframes"
             | "separatefields"
             | "weave"
@@ -264,6 +266,7 @@ fn fields<'a>(
         })
 }
 enum Op {
+    Interpolate(Box<interpolate::Interpolation>),
     Tilt(Tilt),
     Shuffle(Vec<i32>),
     Separate,
@@ -289,6 +292,10 @@ impl Stage {
         let mut dims = size;
         let mut frames = 0;
         let op = match name {
+            "framerate" => {
+                frames = 2;
+                Op::Interpolate(Box::new(interpolate::Interpolation::parse(opts, fmt)?))
+            }
             "tiltandshift" => {
                 let t = Tilt::parse(opts, fmt, size.0)?;
                 frames = t.len;
@@ -479,6 +486,10 @@ impl Stage {
         let mut num = i64::from(tb.num);
         let mut den = i64::from(tb.den);
         match &mut self.op {
+            Op::Interpolate(i) => {
+                num = i.rate.1.into();
+                den = i.rate.0.into();
+            }
             Op::Separate => den *= 2,
             Op::Weave(_) => num *= 2,
             Op::Telecine(_, pattern) => {
@@ -554,6 +565,9 @@ impl Demuxer for Temporal {
     }
     fn read_packet(&mut self) -> PacketResult<Packet> {
         let tb = self.stream.time_base;
+        if let Op::Interpolate(i) = &mut self.stage.op {
+            return i.next(&mut *self.source, &self.stage.src, tb);
+        }
         let unit = f64::from(tb.num) / f64::from(tb.den);
         loop {
             if let Some(p) = self.available.pop_front() {
@@ -732,7 +746,7 @@ impl Demuxer for Temporal {
                         return Err(Error::Eof);
                     }
                 }
-                Op::Tilt(_) | Op::Shuffle(_) => unreachable!(),
+                Op::Interpolate(_) | Op::Tilt(_) | Op::Shuffle(_) => unreachable!(),
             }
             return Ok(p);
         }

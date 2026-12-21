@@ -2,10 +2,60 @@
 use super::*;
 use crate::convert::pixels::Format;
 use std::io::BufRead;
+mod bitmap;
 mod netpbm;
+mod qoi;
+mod rle;
+mod xwd;
+
+fn dimensions(job: &Job, w: u32, h: u32, name: &str) -> Result<((usize, usize), usize)> {
+    if w == 0 || h == 0 {
+        return Err("无效的图像尺寸".into());
+    }
+    job.access.dimensions(w, h)?;
+    let size = (w as usize, h as usize);
+    let bytes = Format::parse(name)?.bytes(size)?;
+    job.access.allocation(bytes)?;
+    if bytes > limits::memory_bytes() / 8 {
+        return Err("图像超过内存预算".into());
+    }
+    Ok((size, bytes))
+}
+
+fn read_image(
+    frame: &mut Job,
+    fmt: &str,
+    reader: &mut BufReader<File>,
+) -> Result<(Box<dyn Demuxer>, bool)> {
+    match extension(&frame.input).as_str() {
+        "xbm" | "wbmp" => bitmap::read(frame, fmt, reader),
+        "pcx" => rle::read_pcx(frame, fmt, reader),
+        "qoi" => qoi::read(frame, fmt, reader),
+        "xwd" => xwd::read(frame, fmt, reader),
+        _ => netpbm::read(frame, fmt, reader),
+    }
+}
+
+fn write_image(
+    file: &mut File,
+    size: (usize, usize),
+    ext: &str,
+    name: &str,
+    data: &[u8],
+) -> Result<()> {
+    match ext {
+        "xbm" | "wbmp" => bitmap::write(file, size, ext, name, data),
+        "qoi" => qoi::write(file, size, name, data),
+        "xwd" => xwd::write(file, size, name, data),
+        _ => netpbm::write(file, size, ext, name, data),
+    }
+}
 
 fn portable(ext: &str) -> bool {
-    matches!(ext, "ppm" | "pgm" | "pam" | "pfm" | "pbm")
+    matches!(
+        ext,
+        "ppm" | "pgm" | "pam" | "pfm" | "pbm" | "qoi" | "xwd" | "xbm" | "wbmp"
+    )
 }
 
 pub(crate) fn reading(job: &Job) -> bool {
@@ -17,6 +67,7 @@ pub(crate) fn reading(job: &Job) -> bool {
             None | Some("image2" | "image2pipe")
         )
         && (portable(&ext)
+            || (ext == "pcx" && job.input_fmt.as_deref() != Some("image2pipe"))
             || (still::detect(job).is_some() && job.input.to_string_lossy().contains('%')))
 }
 
@@ -27,7 +78,7 @@ pub(super) fn writing(job: &Job) -> bool {
             job.output_fmt.as_deref(),
             None | Some("image2" | "image2pipe")
         )
-        && (portable(&ext) || matches!(ext.as_str(), "bmp" | "exr"))
+        && (portable(&ext) || matches!(ext.as_str(), "bmp" | "exr" | "sgi" | "tga" | "sun" | "pcx"))
 }
 
 struct Frames {
@@ -41,6 +92,73 @@ struct Frames {
     pos: usize,
 }
 
+// 只有存在性检查需要本地文件名。真正打开文件、检查协议时保留原始 URL，
+// 避免把 file: 后面的路径再次当成协议来解析。
+fn local(path: &Path) -> &Path {
+    path.to_str()
+        .and_then(|s| s.strip_prefix("file:"))
+        .map_or(path, Path::new)
+}
+
+// 对未指定输入格式的单张图，按 img2dec 的探测顺序检查白名单。
+// 编号模板及显式的 image2/image2pipe 由调用方处理，不能因后缀相同混用。
+fn single_format(head: &[u8]) -> &'static str {
+    if let [b'P', magic, rest @ ..] = head {
+        let n = rest.iter().take_while(|&&b| b == b'\r').count();
+        if matches!(&rest[n..], [b'\n', b'#' | b'0'..=b'9', ..]) {
+            return match magic {
+                b'1' | b'4' => "pbm_pipe",
+                b'2' | b'5' => "pgm_pipe",
+                b'3' | b'6' => "ppm_pipe",
+                b'7' => "pam_pipe",
+                b'F' | b'f' => "pfm_pipe",
+                _ => "image2",
+            };
+        }
+    }
+    if head.starts_with(b"#define") || head.starts_with(b"/* XBM X10 format */") {
+        return "xbm_pipe";
+    }
+    if head.starts_with(b"qoif") {
+        return "qoi_pipe";
+    }
+    if head.len() >= 128
+        && head[0] == 10
+        && head[1] <= 5
+        && head[2] == 1
+        && head[3] == 8
+        && head[64] == 0
+        && head[74..128].iter().all(|&b| b == 0)
+    {
+        return "pcx_pipe";
+    }
+    if head.len() >= 100 {
+        let word = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+        let (w, bits, pad) = (
+            u64::from(word(16)),
+            u64::from(word(44)),
+            u64::from(word(40)),
+        );
+        if word(0) >= 100
+            && word(4) == 7
+            && word(8) == 2
+            && (1..=32).contains(&word(12))
+            && w > 0
+            && word(20) > 0
+            && word(28) <= 1
+            && matches!(word(32), 8 | 16 | 32)
+            && word(36) <= 1
+            && matches!(pad, 8 | 16 | 32)
+            && (1..=32).contains(&bits)
+            && word(68) <= 256
+            && u64::from(word(48)) >= (w * bits).div_ceil(pad) * (pad / 8)
+        {
+            return "xwd_pipe";
+        }
+    }
+    "image2"
+}
+
 fn decode(
     settings: &Job,
     fmt: &str,
@@ -48,19 +166,25 @@ fn decode(
     pipe: Option<&mut BufReader<File>>,
 ) -> Result<(Stream, Packet)> {
     let mut frame = settings.picture(input);
+    let auto = settings.input_fmt.is_none() && !settings.input.to_string_lossy().contains('%');
     let kind = if pipe.is_some() {
-        "image2pipe"
+        Some("image2pipe")
+    } else if auto {
+        None
     } else {
-        "image2"
+        Some("image2")
     };
-    frame.access.start(&frame.input, Some(kind))?;
+    frame.access.start(&frame.input, kind)?;
     let (mut picture, _) = if let Some(kind) = still::detect(&frame) {
         still::open(&mut frame, fmt, kind)?
     } else if let Some(reader) = pipe {
-        netpbm::read(&mut frame, fmt, reader)?
+        read_image(&mut frame, fmt, reader)?
     } else {
         let mut reader = BufReader::new(crate::source::open(&frame.input)?);
-        netpbm::read(&mut frame, fmt, &mut reader)?
+        if auto {
+            frame.access.format(single_format(reader.fill_buf()?))?;
+        }
+        read_image(&mut frame, fmt, &mut reader)?
     };
     let stream = picture.read_header()?.pop().ok_or("图片缺少视频流")?;
     Ok((stream, picture.read_packet()?))
@@ -72,7 +196,7 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     }
     let template = job.input.to_str().ok_or("无效的图片路径")?.to_owned();
     let start = (0..5)
-        .find(|&n| pixels::path(&template, n).is_ok_and(|p| p.is_file()))
+        .find(|&n| pixels::path(&template, n).is_ok_and(|p| local(&p).is_file()))
         .ok_or("未找到图片序列")?;
     let mut pipe = if job.input_fmt.as_deref() == Some("image2pipe") {
         if !portable(&extension(&job.input)) || template.contains('%') {
@@ -126,7 +250,7 @@ impl Demuxer for Frames {
             }
             let path = pixels::path(&self.template, self.start + self.pos)
                 .map_err(|_| Error::invalid("无效的图片模板"))?;
-            if !path.try_exists()? {
+            if !local(&path).try_exists()? {
                 return Err(Error::Eof);
             }
             let (s, p) = decode(&self.settings, &self.fmt, path, self.pipe.as_mut())
@@ -168,8 +292,9 @@ pub(super) fn write(mut job: Job) -> Result<()> {
     let compression = compression.unwrap_or("none").to_owned();
     let default = match ext.as_str() {
         "pgm" => "gray",
-        "pbm" => "monow",
-        "bmp" => "bgr24",
+        "pbm" | "xbm" => "monow",
+        "wbmp" => "monob",
+        "bmp" | "tga" | "sun" => "bgr24",
         "exr" | "pfm" => "gbrpf32le",
         _ => "rgb24",
     };
@@ -213,7 +338,7 @@ pub(super) fn write(mut job: Job) -> Result<()> {
             return Err("图片像素长度错误".into());
         }
         if let Some((_, file)) = pipe.as_mut() {
-            netpbm::write(file, size, &ext, &name, &packet.data)?;
+            write_image(file, size, &ext, &name, &packet.data)?;
             continue;
         }
         if index != 0 && !template.contains('%') {
@@ -242,8 +367,12 @@ pub(super) fn write(mut job: Job) -> Result<()> {
                 &compression,
                 stream.pixel_aspect,
             )?,
+            "pcx" => rle::pcx(&mut file, size, &name, &packet.data, stream.pixel_aspect)?,
+            "sgi" => rle::sgi(&mut file, size, &name, &packet.data)?,
+            "sun" => rle::sun(&mut file, size, &name, &packet.data)?,
+            "tga" => rle::tga(&mut file, size, &name, &packet.data)?,
             "bmp" if name == "bgr24" => bmp(&mut file, size, &packet.data)?,
-            _ => netpbm::write(&mut file, size, &ext, &name, &packet.data)?,
+            _ => write_image(&mut file, size, &ext, &name, &packet.data)?,
         }
         stage.publish(&job, file)?;
     }

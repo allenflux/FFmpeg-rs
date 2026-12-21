@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""单轨原始视频差分。先验证可定位文件，再录制管道封装和交叉解码输出。"""
+"""AVI 与 MOV 无损视频差分。先验证可定位文件，再录制管道封装和交叉解码输出。"""
 import argparse
 import json
 from pathlib import Path
@@ -26,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=Path("target/native/dist/bin/ffmpeg"))
     parser.add_argument("--candidate", type=Path, default=Path("target/release/ffmpeg"))
+    parser.add_argument("--samples", type=Path, help="可选的上游 FATE 样本根目录")
     args = parser.parse_args()
     work = Path(tempfile.mkdtemp(dir="target", prefix="uncompressed-avi.")).resolve()
     print(work, flush=True)
@@ -93,12 +94,116 @@ def main():
         compare("utvideo-" + fmt + "-packets", [*cmd, "-f", "framemd5", "-"])
         compare("utvideo-" + fmt, [*common, "-i", str(ref), "-f", "rawvideo", "-"])
 
+    for codec, fmt, pred in (
+        ("ffvhuff", "yuv420p", "left"), ("ffvhuff", "yuv420p12le", "median"),
+        ("ffvhuff", "yuv422p10le", "left"), ("ffvhuff", "yuv444p16le", "plane"),
+        ("ffvhuff", "yuv444p", "left"), ("ffvhuff", "gbrp", "plane"),
+        ("huffyuv", "yuv422p", "median"), ("huffyuv", "bgra", "plane"),
+        ("huffyuv", "rgb24", "left"),
+        ("magicyuv", "gbrp", "gradient"), ("magicyuv", "gbrap", "median"),
+        ("magicyuv", "yuv420p", "left"), ("magicyuv", "gray", "median"),
+        ("magicyuv", "yuv444p", "left"), ("magicyuv", "yuv422p", "gradient"),
+        ("magicyuv", "yuva444p", "median"),
+    ):
+        key = f"{codec}-{fmt}-{pred}"
+        ref, port = (work / f"{key}-{tag}.avi" for tag in ("ref", "port"))
+        sws = ["-sws_flags", "neighbor"] if codec == "huffyuv" else []
+        if codec == "magicyuv":
+            sws = ["-slices", "3", "-threads", "1"]
+        cmd = [*common, "-f", "rawvideo", "-s", "64x42", "-pix_fmt", "yuv420p",
+               "-i", str(work / "yuv420p.yuv"), "-c", "rawvideo", "-c:v", codec,
+               "-pix_fmt", fmt, "-pred", pred, *sws, *flags, "-f", "avi"]
+        run(args.reference, [*cmd, ref])
+        run(args.candidate, [*cmd, port])
+        if ref.read_bytes() != port.read_bytes():
+            raise RuntimeError(f"{key} AVI 文件不同")
+        compare(key + "-mux", [*cmd, "-"])
+        compare(key + "-demux", [*common, "-i", str(ref), "-f", "rawvideo", "-"])
+
+    for mode in ("0", "1", "2"):
+        key = "cljr-" + mode
+        ref, port = (work / f"{key}-{tag}.avi" for tag in ("ref", "port"))
+        cmd = [*common, "-f", "rawvideo", "-s", "64x42", "-pix_fmt", "yuv420p",
+               "-i", str(work / "yuv420p.yuv"), "-c:v", "cljr", "-dither_type", mode,
+               "-strict", "-1", "-pix_fmt", "yuv411p", *flags, "-f", "avi"]
+        run(args.reference, [*cmd, ref])
+        run(args.candidate, [*cmd, port])
+        if ref.read_bytes() != port.read_bytes():
+            raise RuntimeError(f"{key} AVI 文件不同")
+        compare(key + "-mux", [*cmd, "-"])
+        compare(key + "-demux", [*common, "-i", str(ref), "-f", "rawvideo", "-"])
+
+    # 连续重复帧、局部变化和整帧切换，覆盖游程跳过、跨行边界和定期关键帧。
+    for fmt, step in (("rgb24", 3), ("argb", 4), ("gray", 1), ("rgb555be", 2)):
+        key = "qtrle-" + fmt
+        path = work / f"{key}.raw"
+        ref, port = (work / f"{key}-{tag}.mov" for tag in ("ref", "port"))
+        n = 268*22*step
+        src = rng.randbytes(n)
+        delta = src[:n//2] + bytes(35*step) + src[n//2+35*step:]
+        path.write_bytes(src*2 + delta + bytes(n) + src)
+        movflags = ["-movflags", "+faststart"] if fmt == "argb" else []
+        cmd = [*common, "-f", "rawvideo", "-s", "268x22", "-pix_fmt", fmt,
+               "-i", str(path), "-c:v", "qtrle", "-pix_fmt", fmt, "-g", "3",
+               *flags, *movflags, "-f", "mov"]
+        run(args.reference, [*cmd, ref])
+        run(args.candidate, [*cmd, port])
+        if ref.read_bytes() != port.read_bytes():
+            raise RuntimeError(f"{key} MOV 文件不同")
+        compare(key + "-demux", [*common, "-i", str(ref), "-f", "rawvideo", "-"])
+
+    if args.samples:
+        # 对照原始媒体的逐帧时间戳和校验值，覆盖纯色、含空包、隔行与尾部截断的输入。
+        cases_external = [
+            ("fraps/Griffin_Ragdoll01-partial.avi", []),
+            ("fraps/sample-v1.avi", ["-an"]),
+            ("fraps/test3-nosound-partial.avi", []),
+            ("fraps/psclient-partial.avi", ["-pix_fmt", "rgb24", "-vf", "scale"]),
+            ("fraps/WoW_2006-11-03_14-58-17-19-nosound-partial.avi", []),
+            ("fraps/fraps-v5-bouncing-balls-partial.avi", []),
+            ("lagarith/lag-rgb24.avi", []),
+            ("lagarith/lag-rgb32.avi", ["-pix_fmt", "bgra", "-vf", "scale"]),
+            ("lagarith/lag-yuy2.avi", []),
+            ("lagarith/lag-yv12.avi", []),
+            ("lagarith/lagarith-red.avi", []),
+            ("magy/magy_rgb_median.avi", []),
+            ("magy/magy_rgba_gradient.avi", []),
+        ]
+        for mode in ("passthrough", "vfr", "cfr"):
+            cases_external.append(("lagarith/lagarith-1.3.27-black-frames-and-off-by-ones.avi",
+                                   ["-fps_mode", mode]))
+        # 该样片的前两张有效图像相隔 25 个时钟周期。限制输出帧数和限制时长应分别生效。
+        for limit in (["-frames:v", "5"], ["-t", "0.25"]):
+            cases_external.append(("lagarith/lagarith-1.3.27-black-frames-and-off-by-ones.avi",
+                                   ["-fps_mode", "cfr", *limit]))
+        for index, (relative, options) in enumerate(cases_external):
+            media = (args.samples / relative).resolve(strict=True)
+            compare(f"external-{index:02}-{media.stem}",
+                    [*common, "-i", str(media), *options, "-fflags", "+bitexact",
+                     "-f", "framecrc", "-"])
+
     # 拒绝截断的媒体块、越界的 RIFF 子块和超出调用者限制的图像，原目标应保持不变。
     original = (work / "yuv420p-ref.avi").read_bytes()
     mov = (work / "bgr24-ref.mov").read_bytes()
     offset = mov.index(b"stco") + 12
     ut = (work / "utvideo-gbrp.avi").read_bytes()
     index = ut.index(b"movi") + 12 + 256
+    magic = (work / "magicyuv-gray-median-ref.avi").read_bytes()
+    magy_offset = magic.index(b"movi") + 12 + 36
+    huff = (work / "huffyuv-yuv422p-median-ref.avi").read_bytes()
+    huff_table = huff.index(b"strf") + 8 + 40 + 4
+    qtrle = (work / "qtrle-rgb24-ref.mov").read_bytes()
+    run_start = qtrle.index(b"mdat") + 4 + 6
+
+    def constant_table(count, size):
+        # 固定样本大小不需要逐帧索引。故意同步三个表的计数，确保长度检查来自媒体区及分配预算。
+        data = bytearray(qtrle)
+        for tag, step, value in [(b"stts", 12, count), (b"stsz", 8, size),
+                                 (b"stsz", 12, count), (b"stsc", 16, count)]:
+            start = data.index(tag) + step
+            data[start:start+4] = value.to_bytes(4, "big")
+        return data
+
     broken = work / "broken.avi"
     dest = work / "old.yuv"
     dest.write_bytes(b"previous")
@@ -110,6 +215,11 @@ def main():
         (original, ["-format_whitelist", "rawvideo"]),
         (mov[:offset]+b"\xff"*4+mov[offset+4:], []),
         (ut[:index]+b"\xff"*4+ut[index+4:], []),
+        (magic[:magy_offset]+b"\xff"*4+magic[magy_offset+4:], []),
+        (huff[:huff_table]+b"\x00"*8+huff[huff_table+8:], []),
+        (qtrle[:run_start]+b"\xff"*8+qtrle[run_start+8:], []),
+        (constant_table(1 << 20, 1024), []),
+        (constant_table(2048, 7), ["-max_alloc", "24576"]),
         (b"x"*8192, ["-f", "rawvideo", "-s", "34x35", "-pixel_format", "yuv420p",
                      "-stride", "34,17"]),
         (b"x"*8192, ["-f", "rawvideo", "-s", "34x35", "-pixel_format", "rgb24",

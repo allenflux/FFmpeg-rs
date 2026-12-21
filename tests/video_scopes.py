@@ -9,6 +9,31 @@ import tempfile
 
 
 def cases():
+    for fmt, test in (
+        ("yuv420p", "colorcorrect=analyze=median"),
+        ("yuv444p10le", "colorcorrect=rl=0.1:bh=-0.25:saturation=0.9"),
+        ("gray16le", "median=radius=2:radiusV=3:percentile=0.8"),
+        ("yuv420p", "median=radius=3"),
+        ("gbrap", "deband=range=-5:d=-2:coupling=1"),
+        ("yuv444p16le", "deband=range=-7:d=-1:coupling=1:blur=0"),
+        ("yuv420p", "deblock=weak:block=4:alpha=0.33"),
+        ("yuv444p10le", "deblock=strong:block=8"),
+        ("yuv420p", "gblur=sigma=1:sigmaV=2:steps=2"),
+        ("gbrap16le", "gblur=sigma=2:sigmaV=0:planes=6"),
+        ("rgb24", "colorlevels=rimin=0.15:gomax=0.77:bimin=-1"),
+        ("gbrp", "curves=preset=vintage"),
+        ("rgb48le", "curves=r='0/0 0.3/0.5 0.6/0.4 1/1':interp=pchip"),
+        ("gbrp12le", "curves=all='0/1 0.55/0.2 1/0':b='0/0 1/1'"),
+    ):
+        yield test.split("=")[0] + "-" + fmt, f"testsrc2=s=80x64:r=5:d=1,format={fmt},{test}"
+    for mode in ("sbs", "tab", "lines", "columns", "frameseq"):
+        base = "testsrc2=s=80x64:r=5:d=1"
+        yield "pack-" + mode, f"{base}[a];{base},hflip[b];[a][b]framepack={mode}"
+    for fmt in ("yuv420p", "yuv422p12le"):
+        for fps in ("3", "9", "30000/1001"):
+            yield f"interpolate-{fmt}-{fps.replace('/', '-')}", (
+                f"testsrc2=s=64x64:r=5:d=1,format={fmt},framerate=fps={fps}")
+    yield "interpolate-scene", "testsrc2=s=80x60:r=4:d=2,framerate=fps=11:scene=1"
     base = "testsrc2=s=80x66:r=5:d=1.4"
     src = base + ",format=yuv420p"
     for mode in ("gray", "color", "color2", "color3", "color4", "color5"):
@@ -91,6 +116,25 @@ def main():
     for key, flt in (("frame", "start_frame=4:end_frame=11"), ("time", "start=0.08:duration=0.2")):
         rows.append({"name": "gray-" + key, "args": ["-nostdin", "-v", "error", "-i",
                      str(work / "%02d.pgm"), "-vf", "trim=" + flt, "-bitexact", "-f", "framecrc", "-"]})
+    # 将完全不同的亮度与色度分量放入两个序列，检测平面顺序和分支误用。
+    for side, offset in (("l", 0), ("r", 23)):
+        for n in range(4):
+            raw = bytes((i * 7 + n * 31 + offset) & 255 for i in range(64 * 72))
+            (work / f"{side}{n:02}.pgm").write_bytes(b"P5\n64 72\n255\n" + raw)
+    left = ["-c:v", "pgmyuv", "-i", str(work / "l%02d.pgm")]
+    right = ["-c:v", "pgmyuv", "-i", str(work / "r%02d.pgm")]
+    # 原版 framepack 的双路读到 EOF 时可能丢失尾帧，限定输出帧数后作逐字节对比。
+    for shape in ("hstack", "vstack", "framepack=tab", "framepack=columns",
+                  "framepack=lines", "framepack=frameseq"):
+        rows.append({"name": "stereo-" + shape.replace("=", "-"),
+                     "args": ["-nostdin", "-v", "error", *left, *right,
+                              "-filter_complex", shape, "-frames:v", "2", "-bitexact", "-f", "framecrc", "-"]})
+    for fmt in ("yuv420", "yuv422", "yuv444", "rgb"):
+        spec = ("sws_flags=+accurate_rnd+bitexact;split[a][b];[b]scale=32:24,pad=36:28:2:2[c];"
+                "[a][c]overlay=x=W-w-4:y=H-h:format=" + fmt)
+        rows.append({"name": "composite-" + fmt,
+                     "args": ["-nostdin", "-v", "error", *left,
+                              "-filter_complex", spec, "-bitexact", "-f", "framecrc", "-"]})
     inputs = work / "inputs.jsonl"
     inputs.write_text("".join(json.dumps(row) + "\n" for row in rows))
     app = ["rust-anything", "app"]
@@ -103,7 +147,7 @@ def main():
         if ("status.code = 0\n" not in record.read_text()
                 or b"\n0," not in record.with_suffix(".stdout").read_bytes()):
             raise RuntimeError(f"参考录制缺少有效帧 {record}")
-    for flt in ("drawbox=x=1/0", "shuffleframes=0|3", "waveform=c=42", "vectorscope=x=4:y=1", "histogram=level_height=-1"):
+    for flt in ("median=radius=-1", "framerate=interp_start=256", "deblock=block=0", "gblur=steps=8", "drawbox=x=1/0", "shuffleframes=0|3", "waveform=c=42", "vectorscope=x=4:y=1", "histogram=level_height=-1"):
         cmd = ["-v", "error", "-lavfi", f"testsrc2=s=64x64:d=0.04,format=yuv420p,{flt}",
                "-bitexact", "-f", "framecrc", "-"]
         for exe in (args.reference, args.candidate):

@@ -2,6 +2,8 @@
 //! 从有界探测窗口提取原始精度，避免把 30000/1001 fps 误认为每帧正好 33 ms。
 use rff_core::Rational;
 
+pub(crate) mod packets;
+
 pub(crate) fn number(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 8 {
         return None;
@@ -76,7 +78,7 @@ pub(crate) fn periods(head: &[u8]) -> Vec<Option<Rational>> {
 
 // 无 DefaultDuration 的旧视频按 FFmpeg ff_rfps_calculate 的标准帧率集合探测。
 // 首帧只用来计算时间差，比较两种起始相位的舍入误差方差，避免抹平丢帧间隙。
-fn estimate(stamps: &[i64], tb: Rational) -> Option<Rational> {
+pub(super) fn estimate(stamps: &[i64], tb: Rational) -> Option<Rational> {
     if stamps.len() < 3 || tb.num <= 0 || tb.den <= 0 {
         return None;
     }

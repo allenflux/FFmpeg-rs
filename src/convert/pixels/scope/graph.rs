@@ -11,6 +11,44 @@ pub(crate) struct Metadata {
     enabled: Option<Formula>,
 }
 impl Metadata {
+    /// 按启用条件更新本帧的键值。复用已有解析器，避免探测与绘图的条件不一致。
+    pub fn apply(
+        &mut self,
+        tags: &mut Vec<(String, String)>,
+        n: i64,
+        t: f64,
+        (w, h): Size,
+    ) -> Result<()> {
+        if let Some(expr) = &mut self.enabled
+            && expr
+                .evaluate(&[n as f64, t, w as f64, h as f64])
+                .map_err(|_| "元数据表达式无效")?
+                .abs()
+                < 0.5
+        {
+            return Ok(());
+        }
+        let pos = tags
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(&self.key));
+        match (self.mode, pos) {
+            (3, _) if self.key.is_empty() => tags.clear(),
+            (3, Some(i)) => {
+                tags.swap_remove(i);
+            }
+            (1, None) | (2, Some(_)) => {
+                if let Some(i) = pos {
+                    tags.swap_remove(i);
+                }
+                if let Some(v) = &self.value {
+                    tags.push((self.key.clone(), v.clone()));
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
     pub fn parse(opts: &str) -> Result<Self> {
         let mut key = String::new();
         let mut value = None;

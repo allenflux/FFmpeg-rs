@@ -1,6 +1,7 @@
 //! 高级探测使用独立的顺序读包器，直接向输出端提交一条记录。
 //! 不把全部包、帧或 JSON 数组留在内存里，只有明确需要解码时才实例化解码器。
 use super::*;
+mod lavfi;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Interval {
@@ -360,7 +361,17 @@ fn scan(
             if opts.preroll && start.is_some_and(|t| t > 0.) && !at_start {
                 info.skip = source.preroll[i];
             } else if (at_start || start.is_none_or(|t| t <= 0.)) && info.skip == 0 {
-                info.skip = source.padding[i];
+                // MOV 的 dOps 描述编码延迟。实际应跳过的样本由编辑列表产生的负时间戳决定。
+                info.skip = if matches!(source.fmt, "mp4" | "mov") && s.codec_id == CodecId::Opus {
+                    crate::av_rescale(
+                        info.pts.unwrap_or(0).min(0).saturating_neg(),
+                        i64::from(s.time_base.num) * 48000,
+                        i64::from(s.time_base.den),
+                    )
+                    .max(0) as u64
+                } else {
+                    source.padding[i]
+                };
             }
             discard[i] = info.skip;
         }
@@ -419,6 +430,9 @@ fn scan(
 }
 
 pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
+    if opts.forced == Some("lavfi") {
+        return lavfi::process(opts, out);
+    }
     // 管道和网络源已经由 source::open 执行了一次有界暂存。后续只复用同一个文件。
     let path = Path::new(&opts.input);
     opts.access.start(path, opts.forced)?;
@@ -470,7 +484,18 @@ pub(super) fn process(opts: &Options, out: &mut impl Write) -> io::Result<i32> {
         original?.write(opts, out)?;
         return Ok(0);
     }
-    let wants_audio = opts.stream.entries.contains("profile")
+    // 普通探测器只取容器摘要。CAF 的尾裁剪和非 48 kHz 时基的 Opus
+    // 还需要样本表，即使调用方只请求时长也要走同一套计算。
+    let precise_audio = if opts.stream.enabled() || opts.format.entries.contains("duration") {
+        let mut magic = [0; 4];
+        file.rewind()?;
+        (file.read(&mut magic)? == 4 && &magic == b"caff")
+            || movie.tracks.values().any(|t| t.codec == Some(*b"Opus"))
+    } else {
+        false
+    };
+    let wants_audio = precise_audio
+        || opts.stream.entries.contains("profile")
         || opts.stream.entries.contains("initial_padding")
         || opts.stream.entries.contains("seek_preroll")
         || opts.stream.entries.contains("sample_rate");

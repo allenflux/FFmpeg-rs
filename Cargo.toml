@@ -61,6 +61,7 @@ rff-format-wav = "=0.9.9"
 rff-format-y4m = "=0.9.9"
 rff-format-mp3 = "=0.9.9"
 rff-codec-jpeg = { version = "=0.9.9", default-features = false }
+rusty_png = "=0.3.3"
 rff-codec-png = { version = "=0.9.9", default-features = false }
 rff-codec-flac = { version = "=0.9.9", default-features = false }
 rff-codec-opus = { version = "=0.3.33", default-features = false }

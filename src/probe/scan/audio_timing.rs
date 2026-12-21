@@ -491,6 +491,10 @@ pub(crate) struct CafReader {
     file: BufReader<File>,
     stream: Stream,
     sizes: std::vec::IntoIter<usize>,
+    // 等长包直接记录剩余字节与包长，PCM 按 4096 字节聚合，无需每个样本分配一项。
+    fixed: Option<(u64, u32)>,
+    priming: u32,
+    pub(crate) copy_side_data: bool,
     pts: i64,
     frame: i64,
 }
@@ -520,11 +524,21 @@ impl CafReader {
 
     pub fn open(mut file: File, head: &[u8], len: u64) -> io::Result<(Self, u64)> {
         let invalid_table = || invalid("CAF 包索引无效");
+        if head.len() < 52
+            || !head.starts_with(b"caff\0\x01")
+            || &head[8..12] != b"desc"
+            || head[12..20] != 32u64.to_be_bytes()
+        {
+            return Err(invalid_table());
+        }
         let mut s = Stream::new(
             0,
             match head.get(28..32) {
                 Some(b"opus") => CodecId::Opus,
                 Some(b"aac ") => CodecId::Aac,
+                Some(b"ima4") => CodecId::AdpcmImaQt,
+                Some(b"ilbc") => CodecId::None,
+                Some(b"lpcm") => CodecId::Pcm,
                 _ => return Err(invalid_table()),
             },
         );
@@ -544,6 +558,39 @@ impl CafReader {
         s.channels = channels as u16;
         s.sample_rate = rate as u32;
         s.time_base = Rational::new(1, s.sample_rate as i32);
+        s.media_type = MediaType::Audio;
+        s.codec_tag = Some(head[28..32].try_into().map_err(invalid)?);
+        match &head[28..32] {
+            b"ilbc" if channels != 1 || !matches!((bytes, frame), (38, 160) | (50, 240)) => {
+                return Err(invalid_table());
+            }
+            b"ima4" if bytes != channels * 34 || frame != 64 => return Err(invalid_table()),
+            b"lpcm" => {
+                let flags = u32_at(head, 32);
+                let bits = u32_at(head, 48);
+                let kind = match (flags & 1, bits) {
+                    (0, 8) => "s8",
+                    (0, 16) => "s16",
+                    (0, 24) => "s24",
+                    (0, 32) => "s32",
+                    (1, 32) => "f32",
+                    (1, 64) => "f64",
+                    _ => return Err(invalid_table()),
+                };
+                if bytes != bits / 8 * channels || frame != 1 {
+                    return Err(invalid_table());
+                }
+                let order = if bits == 8 {
+                    ""
+                } else if flags & 2 == 0 {
+                    "be"
+                } else {
+                    "le"
+                };
+                s.codec_string = Some(format!("pcm_{kind}{order}"));
+            }
+            _ => {}
+        }
         let mut pos = 8u64;
         let mut data = None;
         let mut index = None;
@@ -563,6 +610,13 @@ impl CafReader {
                 return Err(invalid_table());
             }
             match &name {
+                b"kuki" if s.codec_tag == Some(*b"ilbc") => {
+                    if size > 65536 {
+                        return Err(invalid_table());
+                    }
+                    s.extradata.resize(size as usize, 0);
+                    file.read_exact(&mut s.extradata)?;
+                }
                 b"info" if metadata.is_empty() && (4..=65536).contains(&size) => {
                     // CAF info 的键和值均以零字节终止，单块大小和标签数独立设限。
                     let mut block = vec![0; size as usize];
@@ -588,12 +642,23 @@ impl CafReader {
             pos += size;
         }
         let (start, available) = data.ok_or_else(invalid_table)?;
-        let (offset, length) = index.ok_or_else(invalid_table)?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut pakt = [0; 24];
-        file.read_exact(&mut pakt)?;
+        let length = if let Some((offset, length)) = index {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut pakt)?;
+            length
+        } else if bytes > 0 {
+            0
+        } else {
+            return Err(invalid_table());
+        };
         let n = u64::from_be_bytes(pakt[..8].try_into().map_err(invalid)?);
-        let delay = i64::from(u32_at(&pakt, 16));
+        let priming = u32_at(&pakt, 16);
+        let remainder = u32_at(&pakt, 20);
+        if priming > i32::MAX as u32 || remainder > i32::MAX as u32 {
+            return Err(invalid_table());
+        }
+        let delay = i64::from(priming);
         if s.codec_id == CodecId::Opus && channels <= 2 {
             let mut head = b"OpusHead".to_vec();
             head.extend([1, channels as u8]);
@@ -603,6 +668,48 @@ impl CafReader {
             s.extradata = head;
         }
         s.codec_delay_ns = delay as u64 * 1_000_000_000 / u64::from(s.sample_rate);
+        if bytes > 0 {
+            if bytes > 65536 || (frame == 1 && bytes > 4096) {
+                return Err(invalid_table());
+            }
+            let count = available / u64::from(bytes);
+            let n = if n == 0 { count } else { n };
+            if n > count {
+                return Err(invalid_table());
+            }
+            let total = n.checked_mul(u64::from(frame)).ok_or_else(invalid_table)?;
+            let tail = if remainder < frame { remainder } else { 0 };
+            s.duration = Some(
+                total
+                    .checked_sub(u64::from(priming) + u64::from(tail))
+                    .and_then(|n| i64::try_from(n).ok())
+                    .ok_or_else(invalid_table)?,
+            );
+            s.nb_frames = Some(total);
+            if index.is_none() && frame == 1 {
+                // 缺少 pakt 时上游按从首包到文件尾的字节数估时长。读包仍受 data 块边界约束。
+                let raw = len.saturating_sub(start);
+                s.duration = Some(
+                    i64::try_from((u128::from(raw) + u128::from(bytes / 2)) / u128::from(bytes))
+                        .map_err(invalid)?,
+                );
+            }
+            file.seek(SeekFrom::Start(start))?;
+            return Ok((
+                Self {
+                    file: BufReader::new(file),
+                    metadata,
+                    stream: s,
+                    sizes: Vec::new().into_iter(),
+                    fixed: Some((n * u64::from(bytes), bytes)),
+                    priming,
+                    copy_side_data: false,
+                    pts: -delay,
+                    frame: i64::from(frame),
+                },
+                start,
+            ));
+        }
         if n == 0
             || n > available
             || n > (crate::limits::memory_bytes() / 256) as u64
@@ -647,6 +754,9 @@ impl CafReader {
                 metadata,
                 stream: s,
                 sizes: sizes.into_iter(),
+                fixed: None,
+                priming,
+                copy_side_data: false,
                 pts: -delay,
                 frame: i64::from(frame),
             },
@@ -662,20 +772,36 @@ impl Demuxer for CafReader {
         Ok(vec![self.stream.clone()])
     }
     fn read_packet(&mut self) -> rff_core::Result<Packet> {
-        let size = self.sizes.next().ok_or(Error::Eof)?;
+        let (size, frame, last) = if let Some((left, unit)) = &mut self.fixed {
+            let unit = u64::from(*unit);
+            let count = if self.frame == 1 { 4096 / unit } else { 1 };
+            let size = (*left).min(count * unit);
+            if size == 0 {
+                return Err(Error::Eof);
+            }
+            *left -= size;
+            (size as usize, self.frame * (size / unit) as i64, *left == 0)
+        } else {
+            let size = self.sizes.next().ok_or(Error::Eof)?;
+            (size, self.frame, self.sizes.len() == 0)
+        };
         let mut data = vec![0; size];
         self.file.read_exact(&mut data)?;
         let mut p = Packet::from_data(0, data);
         p.pts = Some(self.pts);
         p.dts = p.pts;
-        p.duration = self.frame;
-        if self.sizes.len() == 0
-            && let Some(total) = self.stream.duration
-        {
-            p.duration = total.saturating_sub(self.pts).clamp(0, self.frame);
-            p.discard_padding = (self.frame - p.duration) as u32;
+        p.time_base = self.stream.time_base;
+        p.flags.keyframe = true;
+        p.duration = frame;
+        if last && let Some(total) = self.stream.duration {
+            p.duration = total.saturating_sub(self.pts).clamp(0, frame);
+            p.discard_padding = (frame - p.duration) as u32;
         }
-        self.pts = self.pts.saturating_add(self.frame);
+        let skip = [std::mem::take(&mut self.priming), p.discard_padding];
+        if self.copy_side_data && skip != [0, 0] {
+            crate::media::trim::set_skip(&mut p, skip);
+        }
+        self.pts = self.pts.saturating_add(frame);
         Ok(p)
     }
 }

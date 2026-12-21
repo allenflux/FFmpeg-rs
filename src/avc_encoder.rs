@@ -126,6 +126,9 @@ fn tune_grain(cfg: &mut EncoderConfig, input: &YuvPlanes<'_>) {
     cfg.aq_strength = 0.5;
     cfg.cabac_lambda_scale = 0.25;
     cfg.tune_lme_hi = Some(0.25);
+    // 高噪声快速模式使用周期性关键帧，省去场景切换检测保留的整帧副本。
+    // 不改变调用方的 GOP 长度、参考帧数及输出帧数。
+    cfg.scenecut = 0;
 }
 
 fn config(job: &Job, s: &Stream) -> MediaResult<EncoderConfig> {
@@ -441,5 +444,6 @@ mod tests {
         tune_grain(&mut c, &planes);
         assert_eq!(c.qp, 33);
         assert!(!c.transform_8x8);
+        assert_eq!(c.scenecut, 0);
     }
 }

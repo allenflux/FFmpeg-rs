@@ -29,6 +29,8 @@ pub(super) struct Source {
     blocks: BTreeSet<(u64, usize)>,
     video_order: Vec<Vec<i64>>,
     laces: Vec<Option<Lace>>,
+    block_file: Option<File>,
+    clocks: Vec<crate::media::webm::packets::Clock>,
     y4m_pos: Option<u64>,
     position: Vec<u64>,
     mov_timing: Vec<crate::avformat::MovTiming>,
@@ -221,6 +223,10 @@ impl Source {
             ));
         }
         let mut ebml = Vec::new();
+        let matroska = matches!(fmt, "matroska" | "webm");
+        let block_file = (matroska && (opts.packet.enabled() || opts.frame.enabled()))
+            .then(|| file.try_clone())
+            .transpose()?;
         if matches!(fmt, "matroska" | "webm")
             && (opts.chapter.enabled() || opts.stream.side.enabled())
         {
@@ -310,8 +316,8 @@ impl Source {
             && n >= 52
             && head.starts_with(b"caff")
             && head.get(8..12) == Some(b"desc")
-            && matches!(&head[28..32], b"aac " | b"opus")
-            && head[36..40] == [0; 4]
+            && ((matches!(&head[28..32], b"aac " | b"opus") && head[36..40] == [0; 4])
+                || matches!(&head[28..32], b"ima4" | b"ilbc" | b"lpcm"))
         {
             let (reader, offset) = audio_timing::CafReader::open(file, &head[..n], metadata.len())?;
             mp3_offset = Some(offset);
@@ -359,6 +365,17 @@ impl Source {
             return Err(invalid("探测轨道数超出预算"));
         }
         let mut ordinal = 0;
+        let mut clocks = Vec::new();
+        if matroska {
+            let base = crate::media::webm::packets::time_base(&head[..n]);
+            for s in &mut streams {
+                clocks.push(crate::media::webm::packets::Clock::new(
+                    s,
+                    base,
+                    !opts.frame.enabled() && !opts.count_frames,
+                ));
+            }
+        }
         let mut selected = Vec::new();
         let mut discarded = Vec::new();
         for (i, stream) in streams.iter().enumerate() {
@@ -408,6 +425,28 @@ impl Source {
         let mut preroll = Vec::with_capacity(streams.len());
         for s in &mut streams {
             let mut delay = audio_timing::padding(s);
+            if matroska && s.codec_id == CodecId::Opus && s.sample_rate > 0 {
+                // Matroska 的 CodecDelay 按轨道采样率表示，OpusHead 始终按 48 kHz。
+                delay = if s.codec_delay_ns != 0 {
+                    ((u128::from(s.codec_delay_ns) * u128::from(s.sample_rate) + 500_000_000)
+                        / 1_000_000_000)
+                        .min(u128::from(u32::MAX)) as u64
+                } else {
+                    (delay * u64::from(s.sample_rate) + 24000) / 48000
+                };
+            }
+            if s.codec_id == CodecId::Opus
+                && matches!(fmt, "mov" | "mp4")
+                && let Some(index) = demux.sample_index()
+                && index.edit_list(s.index).is_empty()
+                && let Some(last) = index.sample_count(s.index).checked_sub(1)
+                && let Some(item) = index.sample_info(s.index, last)
+                && let Some(end) = item.pts.checked_add(item.duration)
+                && end > 0
+            {
+                // 无编辑列表时使用轨道样本表，避免文件头以更粗的全局时间基截断末包。
+                s.duration = Some(end);
+            }
             // CAF 的预卷量是 32 位，OpusHead 的 16 位字段只能记录其饱和值。
             if fmt == "caf" && s.codec_id == CodecId::Opus {
                 delay = delay.max(
@@ -514,6 +553,8 @@ impl Source {
             raw_nals,
             blocks: BTreeSet::new(),
             laces: (0..video_order.len()).map(|_| None).collect(),
+            block_file,
+            clocks,
             video_order,
             y4m_pos,
             position,
@@ -579,6 +620,9 @@ impl Source {
         let mut tracks = Vec::new();
         self.blocks.clear();
         self.laces.fill_with(|| None);
+        for clock in &mut self.clocks {
+            clock.reset();
+        }
         for order in &mut self.video_order {
             order.clear();
         }
@@ -689,7 +733,14 @@ impl Source {
                 if self.streams[i].codec_id == CodecId::Aac && self.streams[i].sample_rate > 0 {
                     Lace::correct(&mut self.laces[i], index, &self.streams[i], n, &mut packet);
                 }
-                if let Some(next) = index.sample_info(i, self.position[i]) {
+                let next = index.sample_info(i, self.position[i]);
+                let laced = next.as_ref().is_some_and(|next| {
+                    offset.checked_add(u64::from(entry.size)) == Some(next.offset)
+                });
+                let position =
+                    self.clocks[i].position(self.block_file.as_ref(), offset, entry.size, laced);
+                self.clocks[i].packet(&self.streams[i], &mut packet);
+                if let Some(next) = next {
                     self.blocks.insert((next.offset, i));
                 }
                 if self.streams[i].media_type == MediaType::Video
@@ -719,8 +770,7 @@ impl Source {
                         packet.dts = Some(pts);
                     }
                 }
-                // 标准单字节轨道号的 SimpleBlock 头为轨道号、两字节时间和标志位。
-                Ok((packet, offset.checked_sub(4), entry.size as usize))
+                Ok((packet, position, entry.size as usize))
             } else if let Some(cursor) = &mut self.cursor {
                 let index = self
                     .demux
@@ -800,12 +850,12 @@ impl Source {
                 if packet.duration == 0 {
                     packet.duration = ticks;
                 }
-                if matches!(self.fmt, "mp4" | "mov")
-                    && packet.time_base == rff_core::Rational::new(1, 48000)
-                    && packet.duration > 0
-                    && packet.duration < samples
-                {
-                    packet.discard_padding = (samples - packet.duration) as u32;
+                if matches!(self.fmt, "mp4" | "mov") && stream.nb_frames == Some(self.position[i]) {
+                    packet.discard_padding = crate::avformat::audio_seek::opus_tail(
+                        stream.time_base,
+                        packet.duration,
+                        samples,
+                    );
                 }
                 if let Some(pts) = &mut self.opus_pts {
                     packet.pts = Some(*pts);

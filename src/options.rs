@@ -50,8 +50,9 @@ pub(crate) struct Job {
     pub serial_offset: Option<u32>,
     pub pixel_opts: bool,
     pub chroma_center: bool,
-    pub ut_prediction: Option<String>,
-    pub ut_slices: Option<usize>,
+    pub lossless_prediction: Option<String>,
+    pub lossless_slices: Option<usize>,
+    pub video_threads: Option<usize>,
     pub dct_opts: bool,
     copy_ts: bool,
     pub hash: Option<String>,
@@ -59,6 +60,8 @@ pub(crate) struct Job {
     pub no_auto_convert: bool,
     pub video: Option<String>,
     pub audio: Option<String>,
+    pub audio_decoder: Option<rff_core::CodecId>,
+    pub id3: crate::media::id3::Settings,
     pub vopts: Dictionary,
     pub aopts: Dictionary,
     pub metadata: Dictionary,
@@ -204,6 +207,7 @@ impl Job {
                     input_layouts: job.input_layouts.clone(),
                     extra_input: job.extra_input.clone(),
                     input_fmt: job.input_fmt.clone(),
+                    audio_decoder: job.audio_decoder,
                     scc: job.scc.clone(),
                     text_sub: job.text_sub.for_next_output(),
                     video_trim: job.video_trim,
@@ -305,6 +309,18 @@ impl Job {
                 }
                 // 视频通道保留显示矩阵，默认直接沿用输入时间基和每帧时间戳。
                 "-noautorotate" if job.input.as_os_str().is_empty() => {}
+                "-fps_mode" | "-fps_mode:v"
+                    if job
+                        .input
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("avi")) =>
+                {
+                    match value()? {
+                        "passthrough" | "vfr" | "auto" => {}
+                        "cfr" => job.vopts.set("fps_mode", "cfr"),
+                        _ => return Err("不支持此 AVI 帧率同步模式".into()),
+                    }
+                }
                 "-vsync" | "-fps_mode" | "-fps_mode:v"
                     if matches!(value()?, "0" | "passthrough") => {}
                 "-enc_time_base:v" | "-enc_time_base" if matches!(value()?, "-1" | "demux") => {}
@@ -323,8 +339,17 @@ impl Job {
                 "-color_range" if matches!(value()?, "mpeg" | "tv" | "limited") => {
                     job.pixel_opts = true
                 }
-                "-slices" | "-slices:v" => job.ut_slices = Some(value()?.parse()?),
-                "-pred" | "-pred:v" => job.ut_prediction = Some(value()?.to_owned()),
+                "-strict" | "-vstrict"
+                    if matches!(value()?, "-1" | "unofficial" | "-2" | "experimental") =>
+                {
+                    job.vopts.set("strict", "unofficial")
+                }
+                "-dither_type" => job.vopts.set("dither_type", value()?),
+                "-discard:v" if job.input.as_os_str().is_empty() && value()? == "nokey" => {
+                    job.vopts.set("discard", "nokey")
+                }
+                "-slices" | "-slices:v" => job.lossless_slices = Some(value()?.parse()?),
+                "-pred" | "-pred:v" => job.lossless_prediction = Some(value()?.to_owned()),
                 "-chroma_sample_location" if value()? == "center" => job.chroma_center = true,
                 "-hash" => job.hash = Some(value()?.into()),
                 "-format_version" => {
@@ -342,7 +367,7 @@ impl Job {
                     "0" => 0,
                     _ => return Err("不支持的 CPU 标志".into()),
                 }),
-                "-thread_type" if matches!(value()?, "frame+slice" | "slice+frame") => {}
+                "-thread_type" if matches!(value()?, "frame+slice" | "slice+frame" | "slice") => {}
                 "-sn" => job.no_subtitles = true,
                 "-subfps" | "-sub_charenc" | "-itsoffset" if job.input.as_os_str().is_empty() => {
                     job.text_sub.set(key, value()?)?
@@ -436,12 +461,28 @@ impl Job {
                 "-an" => job.no_audio = true,
                 "-c" | "-codec" => {
                     let codec = value()?;
-                    if matches!(
+                    if job.input.as_os_str().is_empty()
+                        && let Some(id) = mpeg_decoder(codec)
+                    {
+                        job.audio_decoder = Some(id);
+                    } else if matches!(
                         codec,
-                        "rawvideo" | "yuv4" | "y41p" | "v210" | "r210" | "utvideo"
-                    ) {
+                        "rawvideo"
+                            | "yuv4"
+                            | "y41p"
+                            | "v210"
+                            | "r210"
+                            | "utvideo"
+                            | "ffvhuff"
+                            | "huffyuv"
+                    ) || (job.input_fmt.as_deref() == Some("rawvideo")
+                        && codec != "copy"
+                        && !codec.starts_with("pcm_"))
+                    {
+                        // 裸视频输入只有一条视频轨。和原版一样，按最后一个匹配的 -c 或 -c:v 选编码器。
+
                         job.video = Some(codec.into());
-                    } else if codec != "copy" && !codec.starts_with("pcm_") {
+                    } else if !matches!(codec, "copy" | "flac") && !codec.starts_with("pcm_") {
                         return Err("请用 -c:v 或 -c:a 指定编码器".into());
                     } else {
                         job.video = Some(codec.into());
@@ -457,7 +498,16 @@ impl Job {
                         job.video = Some(codec.into());
                     }
                 }
-                "-c:a" | "-acodec" | "-codec:a" | "-c:a:0" => job.audio = Some(value()?.into()),
+                "-c:a" | "-acodec" | "-codec:a" | "-c:a:0" => {
+                    let codec = value()?;
+                    if job.input.as_os_str().is_empty()
+                        && let Some(id) = mpeg_decoder(codec)
+                    {
+                        job.audio_decoder = Some(id);
+                    } else {
+                        job.audio = Some(codec.into());
+                    }
+                }
                 "-b:v" | "-b:a" | "-ab" => {
                     let opts = if key == "-b:v" {
                         &mut job.vopts
@@ -480,15 +530,30 @@ impl Job {
                 "-r" | "-r:v" => job.fps = Some(frame_rate(value()?)?),
                 "-hwaccel" => job.hwaccel = Some(value()?.into()),
                 "-hwaccel_device" | "-gpu" => job.hw_device = Some(value()?.into()),
-                "-filter_complex" | "-lavfi" | "-filter_complex_script" | "-/filter_complex" => {
+                "-filter_complex"
+                | "-lavfi"
+                | "-filter_complex_script"
+                | "-/filter_complex"
+                | "-/lavfi" => {
                     if !job.video_filter.is_empty() {
                         return Err("不能重复指定滤镜图或与 -vf 同用".into());
                     }
-                    let spec = if matches!(key, "-filter_complex_script" | "-/filter_complex") {
+                    let spec = if matches!(
+                        key,
+                        "-filter_complex_script" | "-/filter_complex" | "-/lavfi"
+                    ) {
                         filter_script(PathBuf::from(next()?))?
                     } else {
                         value()?.to_owned()
                     };
+                    if job.raw.pgmyuv && crate::media::pixels::views::accepts(&spec) {
+                        // 双输入各自的 -c:v pgmyuv 属于输入解码器，不能误当作输出编码器。
+                        if job.extra_input.is_some() && job.video.as_deref() == Some("pgmyuv") {
+                            job.video = None;
+                        }
+                        job.video_filter = spec;
+                        continue;
+                    }
                     if let Some(chain) = crate::media::afgraph::single_output(&spec)? {
                         job.aopts.set("af", &chain);
                         continue;
@@ -608,6 +673,7 @@ impl Job {
                 "-pix_fmt" | "-pix_fmt:v" => {
                     let fmt = match value()? {
                         "yuv422p10" => "yuv422p10le",
+                        "rgb32" if cfg!(target_endian = "little") => "bgra",
                         name => name,
                     };
                     if !matches!(
@@ -694,7 +760,31 @@ impl Job {
                 }
                 "-metadata" => {
                     let (k, v) = value()?.split_once('=').ok_or("元数据必须写成 key=value")?;
+                    if job.metadata.get(k).is_none() {
+                        job.id3.order.push(k.to_owned());
+                    }
                     job.metadata.set(k, v);
+                }
+                "-keep_metadata" => job.id3.keep("", value()?)?,
+                key if key.starts_with("-keep_metadata:") => job.id3.keep(&key[15..], value()?)?,
+                "-id3v2_version" => {
+                    job.id3.version = Some(match value()? {
+                        "0" => 0,
+                        "3" => 3,
+                        "4" => 4,
+                        _ => return Err("ID3v2 版本仅支持 0、3、4".into()),
+                    });
+                }
+                "-metadata_header_padding" => {
+                    job.id3.padding = Some(value()?.parse::<i32>()?.max(10) as usize);
+                }
+                "-write_xing" if matches!(value()?, "0" | "false") => job.id3.no_xing = true,
+                "-compression_level" | "-compression_level:a" => {
+                    let level = value()?.parse::<u8>()?;
+                    if level > 8 {
+                        return Err("FLAC 压缩级别仅支持 0 到 8".into());
+                    }
+                    job.aopts.set("compression_level", level.to_string());
                 }
                 // 编解码按流同步驱动，显式线程数也不能突破管理员设置的上限。
                 "-threads"
@@ -704,6 +794,11 @@ impl Job {
                 | "-filter_complex_threads"
                 | "-cpucount" => {
                     let n: u32 = value()?.parse()?;
+                    if matches!(key, "-threads" | "-threads:v") && !job.input.as_os_str().is_empty()
+                    {
+                        // 部分无损编码器依据请求的线程数划分码流；实际执行仍受全局 CPU 上限约束。
+                        job.video_threads = Some(n as usize);
+                    }
                     if n > 0 {
                         crate::limits::av_cpu_force_count(n.min(i32::MAX as u32) as i32);
                     }
@@ -757,10 +852,20 @@ impl Job {
         {
             return Err("输入采样率或声道参数需要指定裸 PCM 格式".into());
         }
-        if (job.ut_prediction.is_some() || job.ut_slices.is_some())
-            && job.video.as_deref() != Some("utvideo")
+        if (job.vopts.get("strict").is_some() || job.vopts.get("dither_type").is_some())
+            && job.video.as_deref() != Some("cljr")
         {
-            return Err("当前仅 Ut Video 支持设置预测和分片".into());
+            return Err("该编码器尚未实现这些标准兼容性或抖动选项".into());
+        }
+        if (job.lossless_prediction.is_some()
+            && !matches!(
+                job.video.as_deref(),
+                Some("utvideo" | "huffyuv" | "ffvhuff" | "magicyuv")
+            ))
+            || (job.lossless_slices.is_some()
+                && !matches!(job.video.as_deref(), Some("utvideo" | "magicyuv")))
+        {
+            return Err("当前编码器不支持此预测或分片选项".into());
         }
         if (job.raw.size.is_some()
             || job.raw.format.is_some()
@@ -965,9 +1070,42 @@ fn parse_amix_complex(spec: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+// -i 之前选择解码器，不能把它当作下一个输出文件的编码器。当前 MPEG 音频解码用浮点实现。
+fn mpeg_decoder(name: &str) -> Option<rff_core::CodecId> {
+    use rff_core::CodecId;
+    match name {
+        "mp1float" => Some(CodecId::Mp1),
+        "mp2float" => Some(CodecId::Mp2),
+        "mp3float" => Some(CodecId::Mp3),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decoder_is_scoped_to_input() {
+        let args = [
+            "-c:a",
+            "mp3float",
+            "-i",
+            "Cargo.toml",
+            "-c",
+            "flac",
+            "a.flac",
+            "b.wav",
+        ]
+        .map(OsString::from);
+        let jobs = Job::parse(&args).unwrap();
+        assert!(
+            jobs.iter()
+                .all(|job| job.audio_decoder == Some(rff_core::CodecId::Mp3))
+        );
+        assert_eq!(jobs[0].audio.as_deref(), Some("flac"));
+        assert!(jobs[1].audio.is_none());
+    }
+
     #[test]
     fn time_units() {
         assert_eq!(seconds("01:02:03.25").unwrap(), 3723.25);

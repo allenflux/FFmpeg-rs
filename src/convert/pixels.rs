@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 软件像素转换。用分量描述符解释位移、字节序和半平面布局，
 //! 每个分量独立计算行宽，避免奇数高、奇数宽时吃掉最后一个色度样本。
+pub(crate) mod analysis;
 mod borders;
 mod combine;
 mod effects;
@@ -8,6 +9,8 @@ mod geometry;
 pub(crate) use combine::Combine;
 pub(crate) use geometry::Geometry;
 mod charts;
+mod views;
+pub(crate) use views::Pack;
 mod paint;
 pub(crate) use paint::Paint;
 pub(crate) mod scope;
@@ -17,12 +20,14 @@ pub(crate) use effects::Effect;
 pub(crate) use window::Window;
 mod geq;
 mod kernel;
+mod tone;
 use super::image::{self, Descriptor, RGB};
 use crate::{filtergraph::scale::resample, media::Result};
 pub(crate) use borders::FillBorders;
 pub(crate) use geq::Geq;
 pub(crate) use kernel::Kernel;
 use std::ffi::CString;
+pub(crate) use tone::Tone;
 
 pub(crate) type Size = (usize, usize);
 
@@ -95,7 +100,7 @@ impl Format {
     fn x2(self) -> bool {
         matches!(self.name(), "x2rgb10le" | "x2bgr10le")
     }
-    fn depth(self) -> i32 {
+    pub(crate) fn depth(self) -> i32 {
         if self.low_rgb() {
             8
         } else if self.float() {

@@ -218,7 +218,9 @@ fn strip_vorbis_comment(comment_pkt: &[u8]) -> Vec<u8> {
     comment_pkt.to_vec()
 }
 
-fn unpack_vorbis_headers(extra: &[u8]) -> Option<[&[u8]; 3]> {
+pub(crate) use decoder::headers::{VorbisParser, pack_vorbis_xiph};
+
+pub(crate) fn unpack_vorbis_headers(extra: &[u8]) -> Option<[&[u8]; 3]> {
     if extra.first() == Some(&2) {
         return decoder::headers::unpack_vorbis_xiph(extra);
     }
@@ -227,10 +229,25 @@ fn unpack_vorbis_headers(extra: &[u8]) -> Option<[&[u8]; 3]> {
     while i + 4 <= extra.len() && parts.len() < 3 {
         let len = u32::from_le_bytes(extra[i..i + 4].try_into().ok()?) as usize;
         i += 4;
-        parts.push(extra.get(i..i + len)?);
-        i += len;
+        let end = i.checked_add(len)?;
+        parts.push(extra.get(i..end)?);
+        i = end;
     }
     parts.try_into().ok()
+}
+
+// Ogg 解复用的 Xiph 头和 Matroska 编码器所需的逐段小端长度头格式不同。
+pub(crate) fn vorbis_packed(extra: &[u8]) -> Option<Vec<u8>> {
+    let parts = decoder::headers::unpack_vorbis_xiph(extra)?;
+    let mut packed = Vec::new();
+    packed
+        .try_reserve_exact(extra.len().checked_add(12)?)
+        .ok()?;
+    for part in parts {
+        packed.extend_from_slice(&u32::try_from(part.len()).ok()?.to_le_bytes());
+        packed.extend_from_slice(part);
+    }
+    Some(packed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

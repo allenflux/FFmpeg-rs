@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! 单轨、等帧长的 QuickTime 原始视频。参考 libavformat/movenc.c 的时间基和分块规则。
+//! QuickTime 原始视频及 Animation。参考 libavformat/movenc.c 的时间基和分块规则。
 //! 单独验证 sample table 和媒体范围，不使用文件内声明的样本数量来分配数据区。
 use super::{
     File, Format, Header, Job, Kind, Md5Writer, Read, Result, Seek, SeekFrom, convert, scc,
 };
 
+mod qtrle;
 const TYPES: [(&str, [u8; 4], u16); 4] = [
     ("bgr24", *b"24BG", 24),
     ("rgb555le", *b"L555", 16),
@@ -37,12 +38,16 @@ fn handler(buf: &mut Vec<u8>, kind: &[u8; 8], name: &[u8]) {
     atom(buf, b"hdlr", &data);
 }
 
-fn sample_description(h: &Header, exact: bool) -> Result<Vec<u8>> {
+fn sample_description(h: &Header, exact: bool, rle: bool) -> Result<Vec<u8>> {
     let (w, y) = (h.size.0 as u32, h.size.1 as u32);
-    let (_, tag, depth) = TYPES
-        .into_iter()
-        .find(|v| h.kind == Kind::Plain(v.0))
-        .ok_or("不支持的 MOV 原始像素格式")?;
+    let (_, tag, depth) = if rle {
+        ("qtrle", *b"rle ", qtrle::depth(h.kind.input()?.name())?)
+    } else {
+        TYPES
+            .into_iter()
+            .find(|v| h.kind == Kind::Plain(v.0))
+            .ok_or("不支持的 MOV 原始像素格式")?
+    };
     let v410 = &tag == b"v410";
     let mut data = vec![];
     words(
@@ -52,8 +57,8 @@ fn sample_description(h: &Header, exact: bool) -> Result<Vec<u8>> {
             1,
             if v410 { 2 << 16 } else { 0 },
             u32::from_be_bytes(*b"FFMP"),
-            0,
-            1024,
+            if rle { 512 } else { 0 },
+            if rle { 512 } else { 1024 },
             w << 16 | y,
             72 << 16,
             72 << 16,
@@ -61,7 +66,13 @@ fn sample_description(h: &Header, exact: bool) -> Result<Vec<u8>> {
         ],
     );
     data.extend(1u16.to_be_bytes());
-    let codec = if exact {
+    let codec = if rle {
+        if exact {
+            "Lavc qtrle"
+        } else {
+            "Lavc63.31.101 qtrle"
+        }
+    } else if exact {
         "Lavc rawvideo"
     } else {
         "Lavc63.31.101 rawvideo"
@@ -81,7 +92,14 @@ fn sample_description(h: &Header, exact: bool) -> Result<Vec<u8>> {
     Ok(stsd)
 }
 
-fn moov(h: &Header, count: u32, bytes: u32, start: u32, exact: bool) -> Result<Vec<u8>> {
+fn moov(
+    h: &Header,
+    count: u32,
+    bytes: u32,
+    start: u32,
+    exact: bool,
+    packets: Option<&qtrle::Samples>,
+) -> Result<Vec<u8>> {
     let (w, y) = (h.size.0 as u32, h.size.1 as u32);
     let (mut scale, mut duration) = (h.fps.0 as u32, h.fps.1 as u32);
     let movie_scale = scale.max(1000);
@@ -122,26 +140,34 @@ fn moov(h: &Header, count: u32, bytes: u32, start: u32, exact: bool) -> Result<V
     );
     atom(&mut minf, b"dinf", &dinf);
     let mut stbl = vec![];
-    atom(&mut stbl, b"stsd", &sample_description(h, exact)?);
+    atom(
+        &mut stbl,
+        b"stsd",
+        &sample_description(h, exact, packets.is_some())?,
+    );
     nums(&mut stbl, b"stts", &[0, 1, count, duration]);
-    // 连续样本尽量合块，合并后的大小严格小于 1 MiB，末块另列实际样本数。
-    let per = (((1 << 20) - 1) / bytes).clamp(1, count);
-    let n = count.div_ceil(per);
-    if count.is_multiple_of(per) {
-        nums(&mut stbl, b"stsc", &[0, 1, 1, per, 1]);
+    if let Some(p) = packets {
+        p.index(&mut stbl, start)?;
     } else {
-        nums(&mut stbl, b"stsc", &[0, 2, 1, per, 1, n, count % per, 1]);
+        // 连续样本尽量合块，合并后的大小严格小于 1 MiB，末块另列实际样本数。
+        let per = (((1 << 20) - 1) / bytes).clamp(1, count);
+        let n = count.div_ceil(per);
+        if count.is_multiple_of(per) {
+            nums(&mut stbl, b"stsc", &[0, 1, 1, per, 1]);
+        } else {
+            nums(&mut stbl, b"stsc", &[0, 2, 1, per, 1, n, count % per, 1]);
+        }
+        nums(&mut stbl, b"stsz", &[0, bytes, count]);
+        let mut offsets = vec![];
+        words(&mut offsets, &[0, n]);
+        for i in 0..n {
+            words(
+                &mut offsets,
+                &[start.checked_add(i * per * bytes).ok_or("MOV 偏移溢出")?],
+            );
+        }
+        atom(&mut stbl, b"stco", &offsets);
     }
-    nums(&mut stbl, b"stsz", &[0, bytes, count]);
-    let mut offsets = vec![];
-    words(&mut offsets, &[0, n]);
-    for i in 0..n {
-        words(
-            &mut offsets,
-            &[start.checked_add(i * per * bytes).ok_or("MOV 偏移溢出")?],
-        );
-    }
-    atom(&mut stbl, b"stco", &offsets);
     atom(&mut minf, b"stbl", &stbl);
     atom(&mut mdia, b"minf", &minf);
     atom(&mut trak, b"mdia", &mdia);
@@ -165,6 +191,9 @@ pub(super) fn encode(
     if count == 0 {
         return Err("MOV 没有可写入的视频帧".into());
     }
+    if job.video.as_deref() == Some("qtrle") {
+        return qtrle::encode(job, h, count, next);
+    }
     let bytes = u32::try_from(h.kind.input()?.bytes(h.size)?)?;
     let len = bytes
         .checked_mul(count)
@@ -173,9 +202,16 @@ pub(super) fn encode(
     let mut ftyp = vec![];
     atom(&mut ftyp, b"ftyp", b"qt  \0\0\x02\0qt  ");
     let start = ftyp.len() as u32 + 16;
-    let mut index = moov(h, count, bytes, start, job.bitexact)?;
+    let mut index = moov(h, count, bytes, start, job.bitexact, None)?;
     if job.faststart {
-        index = moov(h, count, bytes, start + index.len() as u32, job.bitexact)?;
+        index = moov(
+            h,
+            count,
+            bytes,
+            start + index.len() as u32,
+            job.bitexact,
+            None,
+        )?;
     }
     scc::output(job, None, |out| {
         out.write_all(&ftyp)?;
@@ -219,13 +255,19 @@ fn child<'a>(mut data: &'a [u8], name: &[u8; 4]) -> Result<&'a [u8]> {
     hit.ok_or_else(|| "MOV 缺少数据表".into())
 }
 
-pub(super) struct Track {
-    header: Header,
-    offset: u64,
-    count: u32,
+enum Track {
+    AnimationProbe,
+    Animation(qtrle::Movie),
+    Raw {
+        header: Header,
+        offset: u64,
+        count: u32,
+    },
 }
-
-pub(super) fn read(file: &mut File) -> Result<Option<Track>> {
+pub(super) fn accepts(job: &Job, file: &mut File) -> Result<bool> {
+    Ok(read(job, file, true)?.is_some())
+}
+fn read(job: &Job, file: &mut File, probe_only: bool) -> Result<Option<Track>> {
     file.rewind()?;
     let total = file.metadata()?.len();
     let mut media = None;
@@ -251,6 +293,7 @@ pub(super) fn read(file: &mut File) -> Result<Option<Track>> {
         match &prefix[4..] {
             b"mdat" if media.is_none() => media = Some((pos + u64::from(header), len - header)),
             b"moov" if index.is_none() && len <= (1 << 20) => {
+                job.access.allocation((len - header) as usize)?;
                 let mut data = vec![0; (len - header) as usize];
                 file.read_exact(&mut data)?;
                 index = Some(data);
@@ -263,6 +306,9 @@ pub(super) fn read(file: &mut File) -> Result<Option<Track>> {
     let (Some((offset, bytes)), Some(index)) = (media, index) else {
         return Ok(None);
     };
+    if let Some(track) = qtrle::inspect(&index, (offset, bytes), job, probe_only)? {
+        return Ok(Some(track));
+    }
     let Ok(trak) = child(&index, b"trak") else {
         return Ok(None);
     };
@@ -343,11 +389,12 @@ pub(super) fn read(file: &mut File) -> Result<Option<Track>> {
     if run + 1 != runs || cursor != offset + u64::from(bytes) {
         return Err("MOV 索引与数据长度不符".into());
     }
-    Ok(Some(Track {
+    Ok(Some(Track::Raw {
         header: Header {
             size,
             kind,
             fps,
+            extra: Vec::new(),
             flip: false,
             end: cursor,
         },
@@ -357,11 +404,16 @@ pub(super) fn read(file: &mut File) -> Result<Option<Track>> {
 }
 
 pub(super) fn decode(job: &Job, md5: Option<Md5Writer>, mut file: File) -> Result<()> {
-    let Track {
-        header: h,
-        offset,
-        count,
-    } = read(&mut file)?.ok_or("MOV 不是支持的原始视频")?;
+    let (h, offset, count) = match read(job, &mut file, false)?.ok_or("MOV 不是支持的编码")?
+    {
+        Track::AnimationProbe => return Err("MOV 解码缺少样本表".into()),
+        Track::Animation(movie) => return movie.decode(job, md5, file),
+        Track::Raw {
+            header,
+            offset,
+            count,
+        } => (header, offset, count),
+    };
     let src = h.kind.input()?;
     let dst = job
         .output_pixel_format

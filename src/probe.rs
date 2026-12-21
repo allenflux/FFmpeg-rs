@@ -402,6 +402,7 @@ impl Options {
                             "sdp",
                             "caf",
                             "yuv4mpegpipe",
+                            "lavfi",
                         ]
                         .into_iter()
                         .find(|&known| known == fmt)

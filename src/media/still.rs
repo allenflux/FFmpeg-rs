@@ -70,7 +70,7 @@ pub(super) fn output(
     mut data: Vec<u8>,
     sar: Option<(u32, u32)>,
 ) -> Result<(Box<dyn Demuxer>, bool)> {
-    if checksum::Kind::parse(fmt).is_some()
+    if (fmt == "rawvideo" || checksum::Kind::parse(fmt).is_some())
         && matches!(job.video.as_deref(), None | Some("rawvideo"))
     {
         if !matches!(job.video_filter.as_str(), "" | "scale")

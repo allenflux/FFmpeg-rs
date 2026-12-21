@@ -176,6 +176,24 @@ impl Graph {
             }
             length
         };
+        let (layout, first, rate, length) = if let Combine::Pack(mode) = filter {
+            let target = mode.size(layout.0, layout.1, layouts[1].1)?;
+            let sequence = mode == crate::convert::pixels::Pack::Frames;
+            let factors = if sequence { 2 } else { 1 };
+            let rate = if sequence && rate.1 % 2 == 0 {
+                (rate.0, rate.1 / 2)
+            } else {
+                (rate.0.checked_mul(factors).ok_or("图像帧率溢出")?, rate.1)
+            };
+            (
+                (layout.0, target),
+                first * i64::from(factors),
+                rate,
+                length * i64::from(factors),
+            )
+        } else {
+            (layout, first, rate, length)
+        };
         let (dst, size) = chain(tail, layout.0, layout.1, steps)?;
         Ok((
             Self {
@@ -193,6 +211,17 @@ impl Graph {
     pub fn frame(&mut self, index: i64) -> Result<Image> {
         let mut frames = Vec::with_capacity(self.branches.len());
         for (i, b) in self.branches.iter_mut().enumerate() {
+            let index = if matches!(
+                self.filter,
+                Combine::Pack(crate::convert::pixels::Pack::Frames)
+            ) {
+                if i as i64 != index % 2 {
+                    continue;
+                }
+                index / 2
+            } else {
+                index
+            };
             let index = if let Combine::Xfade {
                 offset, duration, ..
             } = self.filter
@@ -213,8 +242,8 @@ impl Graph {
             } else {
                 index
             };
-            let pts = self.first.checked_add(index).ok_or("输入时间戳溢出")?;
-            let time = pts as f64 * self.rate.1 as f64 / self.rate.0 as f64;
+            let pts = b.cadence.first.checked_add(index).ok_or("输入时间戳溢出")?;
+            let time = pts as f64 * b.cadence.rate.1 as f64 / b.cadence.rate.0 as f64;
             let frame = if let Some(color) = b.solid {
                 Image::canvas(b.src, b.size, color)?
             } else {

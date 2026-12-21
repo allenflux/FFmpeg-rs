@@ -804,6 +804,7 @@ dependencies = [
  "rusty_h264-encoder",
  "rusty_h265",
  "rusty_nvenc",
+ "rusty_png",
  "rusty_vp9",
  "serde_json",
  "sha1",

@@ -24,8 +24,25 @@ pub(crate) fn parse(text: &str, old: i32) -> Result<i32, &'static str> {
     seek::parse(text, old).map_err(|_| "无效的 seek_flags")
 }
 
+/// 对齐 libavformat/demux.c 的 end_trim_padding。Opus 解码始终用 48 kHz，
+/// 而 MOV 的 stts 可以使用毫秒。完整的 2.5 ms 包记成 2 个刻度时不应裁剪。
+pub(crate) fn opus_tail(tb: rff_core::Rational, valid: i64, samples: i64) -> u32 {
+    if tb.num <= 0 || tb.den <= 0 || valid <= 0 || !(1..=5760).contains(&samples) {
+        return 0;
+    }
+    let scale = i64::from(tb.num) * 48000;
+    let den = i64::from(tb.den);
+    if scale > den && samples * den / scale <= valid {
+        return 0;
+    }
+    let used = (i128::from(valid) * i128::from(scale) + i128::from(den / 2)) / i128::from(den);
+    (i128::from(samples) - used).max(0) as u32
+}
+
 #[derive(Default)]
 pub(crate) struct Timing {
+    pub(crate) mkv_time_base: Option<rff_core::Rational>,
+    pub(crate) mp3_tags: Vec<(String, String)>,
     origin: u32,
     trim: Option<(u32, u32, u64)>,
     aac_track: Option<usize>,
@@ -354,6 +371,17 @@ impl Timing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coarse_opus_timestamps_preserve_full_packets() {
+        use rff_core::Rational;
+        let ms = Rational::new(1, 1000);
+        assert_eq!(opus_tail(ms, 2, 120), 0);
+        assert_eq!(opus_tail(ms, 1, 120), 72);
+        assert_eq!(opus_tail(Rational::new(1, 32000), 639, 960), 1);
+        assert_eq!(opus_tail(Rational::new(1, 48000), 622, 960), 338);
+        assert_eq!(opus_tail(ms, i64::MAX, 960), 0);
+    }
+
     #[test]
     fn seek_flags_support_relative_updates_and_reject_unknown_bits_by_name() {
         assert_eq!(parse("any+preroll", 0), Ok(20));

@@ -217,10 +217,14 @@ fn bounce(v: usize, length: usize) -> usize {
 fn layout(name: &str) -> Option<Layout> {
     let rgb = name.starts_with("gbrp")
         || name.starts_with("gbrap")
-        || matches!(name, "rgb24" | "bgr24" | "rgba" | "bgra");
+        || matches!(
+            name,
+            "rgb24" | "bgr24" | "rgba" | "bgra" | "rgb48le" | "bgr48le" | "rgba64le" | "bgra64le"
+        );
     let gray = name.starts_with("gray");
-    let alpha =
-        name.starts_with("yuva") || name.starts_with("gbrap") || matches!(name, "rgba" | "bgra");
+    let alpha = name.starts_with("yuva")
+        || name.starts_with("gbrap")
+        || matches!(name, "rgba" | "bgra" | "rgba64le" | "bgra64le");
     let level = name
         .strip_prefix("gray")
         .or_else(|| name.strip_prefix("yuv444p"))
@@ -232,7 +236,9 @@ fn layout(name: &str) -> Option<Layout> {
         .or_else(|| name.strip_prefix("gbrap"))
         .or_else(|| name.strip_prefix("gbrp"))
         .or_else(|| rgb.then_some(""))?;
-    let depth = if level.is_empty() {
+    let depth = if rgb && matches!(name, "rgb48le" | "bgr48le" | "rgba64le" | "bgra64le") {
+        16
+    } else if level.is_empty() {
         8
     } else {
         level.strip_suffix("le")?.parse::<u32>().ok()?
@@ -269,23 +275,32 @@ pub(super) fn render_as(name: &str, size: (usize, usize), fps: (i32, i32), index
             .flat_map(u16::to_le_bytes)
             .collect()
     };
-    if matches!(name, "rgb24" | "bgr24" | "rgba" | "bgra") && !data.is_empty() {
+    if matches!(
+        name,
+        "rgb24" | "bgr24" | "rgba" | "bgra" | "rgb48le" | "bgr48le" | "rgba64le" | "bgra64le"
+    ) && !data.is_empty()
+    {
         let n = data.len() / 3;
+        let bytes = if fmt.depth == 8 { 1 } else { 2 };
         let mut packed = Vec::new();
         if packed
-            .try_reserve_exact(n * (3 + usize::from(fmt.alpha)))
+            .try_reserve_exact(n * if fmt.alpha { 4 } else { 3 })
             .is_err()
         {
             return vec![];
         }
-        for i in 0..n {
-            let mut color = [data[i + 2 * n], data[i], data[i + n]];
-            if name.starts_with('b') {
-                color.reverse();
+        let order = if name.starts_with('b') {
+            [1, 0, 2]
+        } else {
+            [2, 0, 1]
+        };
+        for i in (0..n).step_by(bytes) {
+            for c in order {
+                let off = c * n + i;
+                packed.extend_from_slice(&data[off..off + bytes]);
             }
-            packed.extend_from_slice(&color);
             if fmt.alpha {
-                packed.push(255);
+                packed.extend_from_slice(&[255; 2][..bytes]);
             }
         }
         return packed;

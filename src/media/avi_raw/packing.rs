@@ -7,18 +7,26 @@ use super::{Format, Result, Size};
 pub(super) enum Kind {
     Plain(&'static str),
     Yuv4,
+    Cljr,
     Y41p,
     R210,
     V210(bool),
     Ut(super::utvideo::Decoder),
+    Huff(super::huffyuv::Config),
+    Fraps(&'static str),
+    Lag(&'static str),
+    Magic(super::magicyuv::Layout),
 }
 
 impl Kind {
     pub fn input(self) -> Result<Format> {
         Format::parse(match self {
-            Self::Plain(name) => name,
+            Self::Plain(name) | Self::Fraps(name) | Self::Lag(name) => name,
             Self::Ut(dec) => dec.name,
+            Self::Huff(cfg) => cfg.name,
+            Self::Magic(cfg) => cfg.name,
             Self::Yuv4 => "yuv420p",
+            Self::Cljr => "yuv411p",
             Self::Y41p => "yuv411p",
             Self::R210 => "gbrp10le",
             Self::V210(true) => "yuv422p10le",
@@ -28,7 +36,11 @@ impl Kind {
 
     pub fn bitmap(self) -> Result<([u8; 4], u32)> {
         let (tag, depth) = match self {
+            Self::Fraps(_) => return Err("尚不支持 Fraps 编码".into()),
+            Self::Lag(_) => return Err("尚不支持 Lagarith 编码".into()),
             Self::Ut(codec) => codec.bitmap(),
+            Self::Huff(cfg) => cfg.bitmap(),
+            Self::Magic(cfg) => cfg.bitmap(),
             Self::Plain("yuv420p") => (*b"I420", 12),
             Self::Plain("yuv422p") => (*b"Y42B", 16),
             Self::Plain("vyu444") => (*b"v308", 24),
@@ -43,6 +55,7 @@ impl Kind {
             Self::Plain("gray") => (*b"Y800", 8),
             Self::Plain(other) => return Err(format!("AVI 不支持的像素格式 {other}").into()),
             Self::Yuv4 => (*b"yuv4", 24),
+            Self::Cljr => (*b"CLJR", 24),
             Self::Y41p => (*b"Y41P", 12),
             Self::R210 => (*b"r210", 32),
             Self::V210(_) => (*b"v210", 20),
@@ -60,6 +73,7 @@ impl Kind {
             b"UYVY" => Self::Plain("uyvy422"),
             b"Y800" => Self::Plain("gray"),
             b"yuv4" => Self::Yuv4,
+            b"CLJR" => Self::Cljr,
             b"Y41P" => Self::Y41p,
             b"r210" => Self::R210,
             b"v210" => Self::V210(true),
@@ -79,6 +93,7 @@ impl Kind {
         let raw = self.input()?.bytes(size)?;
         Ok(match self {
             Self::Plain("bgr24" | "bgr555le" | "monow") => (raw / h).next_multiple_of(4) * h,
+            Self::Cljr => 4 * w.div_ceil(4) * h,
             Self::Yuv4 => w.div_ceil(2) * h.div_ceil(2) * 6,
             Self::Y41p if !w.is_multiple_of(8) => return Err("Y41P 宽度必须是 8 的倍数".into()),
             Self::V210(_) if !w.is_multiple_of(2) => return Err("v210 需要偶数宽度".into()),
@@ -217,6 +232,18 @@ impl Kind {
         Ok(dst)
     }
     pub fn unpack(self, size: Size, src: Vec<u8>) -> Result<Vec<u8>> {
+        if let Self::Fraps(name) = self {
+            return super::fraps::decode(name, size, &src);
+        }
+        if let Self::Lag(name) = self {
+            return super::lagarith::decode(name, size, &src);
+        }
+        if let Self::Magic(cfg) = self {
+            return cfg.decode(size, &src);
+        }
+        if self == Self::Cljr {
+            return super::cljr::decode(size, &src);
+        }
         if let Self::Ut(dec) = self {
             return dec.decode(size, &src);
         }

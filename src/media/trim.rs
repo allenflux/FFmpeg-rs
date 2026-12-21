@@ -473,16 +473,7 @@ impl Chain {
                 return Err("该输出暂不支持压缩音频包内样本裁剪".into());
             }
             // 只在送入校验封装器前生成内部附加数据，不能让私有标识进入实际文件。
-            let mut data = vec![0; 10];
-            data[..4].copy_from_slice(&skip[0].to_le_bytes());
-            data[4..8].copy_from_slice(&skip[1].to_le_bytes());
-            // Ogg 解复用可能已有 Skip Samples，按位流滤镜计算的最终裁剪值原位更新。
-            if let Some(entry) = p.additions.iter_mut().find(|entry| entry.id == SKIP) {
-                entry.data = data;
-            } else {
-                p.additions
-                    .push(rff_core::BlockAdditional { id: SKIP, data });
-            }
+            set_skip(p, skip);
         }
         Ok(true)
     }
@@ -503,6 +494,19 @@ impl Chain {
     }
 }
 pub(crate) const SKIP: u64 = u64::MAX;
+
+pub(crate) fn set_skip(p: &mut Packet, skip: [u32; 2]) {
+    let mut data = vec![0; 10];
+    data[..4].copy_from_slice(&skip[0].to_le_bytes());
+    data[4..8].copy_from_slice(&skip[1].to_le_bytes());
+    // 解复用可能已有 Skip Samples，按位流滤镜计算的最终裁剪值原位更新。
+    if let Some(entry) = p.additions.iter_mut().find(|entry| entry.id == SKIP) {
+        entry.data = data;
+    } else {
+        p.additions
+            .push(rff_core::BlockAdditional { id: SKIP, data });
+    }
+}
 pub(super) const DISCARD: u64 = u64::MAX - 1;
 
 #[derive(Default)]

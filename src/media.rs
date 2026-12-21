@@ -5,6 +5,8 @@ mod amix;
 mod annexb;
 mod au;
 mod avi_raw;
+#[cfg(target_os = "linux")]
+mod cache;
 mod checksum;
 mod coded;
 mod concat;
@@ -12,12 +14,14 @@ mod dds;
 mod file_size;
 mod frame_limit;
 mod hls;
+pub(crate) mod id3;
 pub(crate) mod inputs;
 mod movie;
 pub(crate) mod mux;
 mod nut;
 mod openexr;
 pub(crate) mod pixels;
+mod png;
 mod psd;
 pub(crate) mod raw;
 pub(crate) mod scc;
@@ -29,6 +33,7 @@ pub(crate) mod subtitles;
 mod testsrc2;
 pub(crate) mod trim;
 mod wavpack;
+mod y4m;
 use staging::Staging;
 pub(crate) mod webm;
 use crate::avformat::audio_seek::{self, Timing};
@@ -243,6 +248,9 @@ fn input_probed(
         })
         .ok_or("无法识别输入格式")?;
     job.access.format(fmt)?;
+    if fmt == "mp3" && job.map_metadata != Some(false) {
+        timing.mp3_tags = id3::read(&head[..n]);
+    }
     if !matches!(fmt, "mov" | "mp4")
         && job.input_seek
         && (job.seek_flags != 0 || job.noaccurate_seek)
@@ -253,12 +261,25 @@ fn input_probed(
             timing.locate_flv(&mut file, &head[..n], len, job.start)?;
         }
     }
-    if fmt == "caf" && n >= 52 && head.starts_with(b"caff") && &head[28..32] == b"opus" {
+    if fmt == "caf"
+        && n >= 52
+        && head.starts_with(b"caff")
+        && (&head[28..32] == b"opus"
+            || (job.audio.as_deref() == Some("copy")
+                && matches!(&head[28..32], b"ima4" | b"ilbc" | b"lpcm")
+                && job
+                    .output_fmt
+                    .as_deref()
+                    .and_then(checksum::Kind::parse)
+                    .is_some()))
+    {
         let len = file.metadata()?.len();
         let (mut reader, _) = crate::probe::CafReader::open(file, &head[..n], len)?;
         if job.audio.as_deref() != Some("copy") {
             reader.fit_opus_header()?;
         }
+        reader.copy_side_data =
+            job.audio.as_deref() == Some("copy") && job.output_fmt.as_deref() == Some("framecrc");
         return Ok((Box::new(reader), false));
     }
     if fmt == "ogg" && job.audio.as_deref() == Some("copy") {
@@ -276,6 +297,7 @@ fn input_probed(
     }
     if matches!(fmt, "webm" | "matroska") {
         *periods = webm::periods(&head[..n]);
+        timing.mkv_time_base = webm::packets::time_base(&head[..n]);
     }
     let mp4 = matches!(fmt, "mp4" | "mov");
     if mp4 {
@@ -295,6 +317,25 @@ fn input_probed(
     ) && file.metadata()?.len() > (limits::memory_bytes() / 4) as u64
     {
         return Err(format!("{fmt} 输入超过缓冲预算").into());
+    }
+    #[cfg(target_os = "linux")]
+    if mp4 && matches!(job.video.as_deref(), Some("libx264" | "h264")) && cache::large(&file) {
+        let input = BufReader::new(cache::Reader::new(file)?);
+        let demux = reg.open_demuxer_seekable(fmt, Box::new(input))?;
+        return Ok((inputs::framed(fmt, demux), true));
+    }
+    if fmt == "mp3"
+        && !job.xerror
+        && job.audio.as_deref() != Some("copy")
+        && job.start == 0.0
+        && let extra = crate::audio::mp3_tail(&mut file)?
+        && extra != 0
+    {
+        let source = file.chain(io::repeat(0).take(extra as u64));
+        return Ok((
+            reg.open_demuxer(fmt, Box::new(BufReader::new(source)))?,
+            false,
+        ));
     }
     let demux = reg.open_demuxer_seekable(fmt, Box::new(BufReader::new(file)))?;
     if fmt == "wav" {
@@ -397,6 +438,13 @@ impl Channel {
         let mut audio_shift = 0;
         let video = stream.media_type == MediaType::Video;
         let subtitle = stream.media_type == MediaType::Subtitle;
+        if stream.media_type == MediaType::Audio
+            && job
+                .audio_decoder
+                .is_some_and(|codec| codec != stream.codec_id)
+        {
+            return Err("指定的音频解码器与输入流不匹配".into());
+        }
         let name = if subtitle {
             if !matches!(fmt, "matroska" | "webm" | "srt" | "webvtt")
                 || !matches!(stream.codec_id, CodecId::Subrip | CodecId::WebVtt)
@@ -534,6 +582,13 @@ impl Channel {
             }
             let mut output = stream.clone();
             output.index = index;
+            if matches!(fmt, "matroska" | "webm")
+                && stream.codec_id == CodecId::Vorbis
+                && stream.extradata.first() == Some(&2)
+            {
+                output.extradata = crate::avformat::ogg::vorbis_packed(&stream.extradata)
+                    .ok_or("Vorbis 压缩包头无效")?;
+            }
             if adts_to_asc
                 && output.extradata.is_empty()
                 && let Some(hz) = rff_format::aac::exact_frequency_index(output.sample_rate)
@@ -941,6 +996,9 @@ fn execute(mut job: Job) -> Result<()> {
     if job.chroma_center {
         return Err("该输入输出组合尚未支持指定色度采样位置".into());
     }
+    if y4m::writing(&job) {
+        return y4m::write(job);
+    }
     if sequence::writing(&job) {
         return sequence::write(job);
     }
@@ -1066,7 +1124,9 @@ fn execute(mut job: Job) -> Result<()> {
         return Err("-layer 仅适用于 EXR 输入".into());
     }
     let mut used_pixels = false;
-    let (mut demux, mut mp4) = if sequence::reading(&job) {
+    let (mut demux, mut mp4) = if png::accepts(&job, fmt) {
+        png::open(&mut job, fmt)?
+    } else if sequence::reading(&job) {
         sequence::open(&mut job, fmt)?
     } else if let Some(image) = image {
         still::open(&mut job, fmt, image)?
@@ -1092,6 +1152,23 @@ fn execute(mut job: Job) -> Result<()> {
     };
     let mut streams = demux.read_header()?;
     job.access.header(&streams)?;
+    let mut mkv_clocks = Vec::new();
+    if timing.mkv_time_base.is_some() && job.extra_input.is_none() {
+        for s in &mut streams {
+            let copy = match s.media_type {
+                MediaType::Video => job.video.as_deref() == Some("copy"),
+                MediaType::Audio => job.audio.as_deref() == Some("copy"),
+                _ => false,
+            };
+            mkv_clocks.push(copy.then(|| {
+                webm::packets::Clock::new(
+                    s,
+                    timing.mkv_time_base,
+                    checksum::Kind::parse(fmt).is_some(),
+                )
+            }));
+        }
+    }
     // 对齐上游 mov_read_header：多 stsd 输入首样本引用非首条目时同步更新流 extradata；
     // 解码多 stsd 的 H.264/HEVC 时以首样本有效 SPS 的尺寸和 SAR 为准，避免容器头旧尺寸覆盖。
     if mp4 && !stsd_tracks.is_empty() {
@@ -1165,7 +1242,12 @@ fn execute(mut job: Job) -> Result<()> {
             stream.pixel_aspect.get_or_insert((1, 1));
         }
     }
-    let metadata = demux.metadata().cloned().unwrap_or_default();
+    let mut metadata = demux.metadata().cloned().unwrap_or_default();
+    for (key, value) in std::mem::take(&mut timing.mp3_tags) {
+        if job.audio.as_deref() == Some("copy") || job.id3.retain(&key) {
+            metadata.set(key, value);
+        }
+    }
     let chapters = demux.chapters().to_vec();
     if job.extra_input.is_some() && !job.complex.as_ref().is_some_and(|g| g.image) {
         if job.complex.is_some() {
@@ -1297,8 +1379,8 @@ fn execute(mut job: Job) -> Result<()> {
         streams
             .iter()
             .map(|s| {
-                if s.codec_id == CodecId::Opus && s.time_base == rff_core::Rational::new(1, 48000) {
-                    // MP4 的 stts 末包时长已含尾裁剪，转换为解码器使用的采样数。
+                if s.codec_id == CodecId::Opus {
+                    // 只按 MP4 的 stts 最后一个包判断裁剪，保留其原生时间基。
                     let last =
                         index.sample_info(s.index, index.sample_count(s.index).checked_sub(1)?)?;
                     return Some((last.pts, last.duration));
@@ -1415,6 +1497,19 @@ fn execute(mut job: Job) -> Result<()> {
         None
     };
     let meter = file_size::Meter::new(&job, fmt);
+    if fmt != "mp3" && job.id3.explicit() {
+        return Err("ID3v2 输出选项仅支持 MP3".into());
+    }
+    if job.id3.no_xing && job.audio.as_deref() != Some("copy") {
+        return Err("仅 MP3 流复制支持关闭 Xing 帧".into());
+    }
+    if job.aopts.get("compression_level").is_some()
+        && !channels
+            .iter()
+            .any(|ch| ch.output.codec_id == CodecId::Flac && matches!(ch.mode, Mode::Audio(_)))
+    {
+        return Err("压缩级别仅支持 FLAC 编码".into());
+    }
     let sink = || -> Result<rff_format::Output> {
         Ok(match (&md5, &staging) {
             (Some(hash), _) => meter.sink(hash.clone()),
@@ -1564,7 +1659,11 @@ fn execute(mut job: Job) -> Result<()> {
     } else if let Some((_, file)) = &staging
         && md5.is_none()
     {
-        reg.open_muxer_seekable(fmt, meter.file(file)?)?
+        let mut output = meter.file(file)?;
+        if fmt == "mp3" {
+            id3::write(&mut output, &job, &metadata)?;
+        }
+        reg.open_muxer_seekable(fmt, output)?
     } else {
         if !matches!(
             fmt,
@@ -1581,7 +1680,11 @@ fn execute(mut job: Job) -> Result<()> {
         ) {
             return Err("该封装需要可寻址的输出文件".into());
         }
-        reg.open_muxer(fmt, sink()?)?
+        let mut output = sink()?;
+        if fmt == "mp3" {
+            id3::write(&mut output, &job, &metadata)?;
+        }
+        reg.open_muxer(fmt, output)?
     };
     let movie_scale = movie::timescale(channels.iter().map(|c| c.output.time_base));
     if matches!(fmt, "mp4" | "mov") && !mux.set_option("movie_timescale", &movie_scale.to_string())
@@ -1641,6 +1744,9 @@ fn execute(mut job: Job) -> Result<()> {
             Err(Error::Eof) => break,
             Err(e) => return Err(e.into()),
         };
+        if let Some(Some(clock)) = mkv_clocks.get_mut(p.stream_index) {
+            clock.packet(&streams[p.stream_index], &mut p);
+        }
         // Vorbis 的首包仅建立重叠窗。若它本身是终止包且 granule 为零，
         // 此轨合法但解码结果为空。多包或异常截断的输入仍按正常路径检查。
         if streams
@@ -1674,9 +1780,12 @@ fn execute(mut job: Job) -> Result<()> {
                 && streams[p.stream_index].codec_id == CodecId::Opus
                 && let Some(samples) = crate::probe::opus_samples(&p.data)
             {
-                p.discard_padding = p
-                    .discard_padding
-                    .max(samples.saturating_sub(*valid).max(0) as u32);
+                let tb = streams[p.stream_index].time_base;
+                let padding = crate::avformat::audio_seek::opus_tail(tb, *valid, samples);
+                p.discard_padding = p.discard_padding.max(padding);
+                if fmt == "framecrc" && job.audio.as_deref() == Some("copy") && padding != 0 {
+                    trim::set_skip(&mut p, [0, padding]);
+                }
             }
         }
         if let Some(pts) = p.pts

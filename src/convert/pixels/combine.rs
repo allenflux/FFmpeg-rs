@@ -5,6 +5,7 @@ use effects::{args, number};
 use std::collections::VecDeque;
 
 pub(crate) enum Combine {
+    Pack(Pack),
     Xfade {
         mode: u8,
         duration: i64,
@@ -45,6 +46,7 @@ impl Combine {
             return Err("多输入滤镜不支持该像素格式".into());
         }
         Ok(match name {
+            "hstack" | "vstack" | "framepack" => Self::Pack(Pack::parse(name, opts)?),
             "xfade" => {
                 if fmt.0.sx != 0 || fmt.0.sy != 0 {
                     return Err("xfade 需要等尺寸平面".into());
@@ -125,6 +127,14 @@ impl Combine {
     }
 
     pub fn apply(&mut self, mut frames: Vec<Image>, index: i64) -> Result<Image> {
+        if let Self::Pack(mode) = self {
+            if frames.len() != 2 {
+                return Err("立体图要求两路输入".into());
+            }
+            let right = frames.pop().ok_or("缺少右视图")?;
+            let left = frames.pop().ok_or("缺少左视图")?;
+            return mode.join(left, right);
+        }
         let mut out = frames.remove(0);
         let fmt = out.fmt;
         for i in 0..fmt.0.count as usize {
@@ -132,6 +142,7 @@ impl Combine {
             let mask = 1 << fmt.0.comp[i].plane;
             let plane = &mut out.planes[i];
             match self {
+                Self::Pack(_) => unreachable!(),
                 Self::Xfade {
                     mode,
                     duration,

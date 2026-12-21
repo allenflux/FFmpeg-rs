@@ -155,7 +155,16 @@ pub(in crate::probe) fn display(row: &mut Row, s: &Stream, opts: &Options) {
 fn stream(s: &Stream, section: &Section, timing: Option<&mov::Timing>) -> Row {
     let mut row = Row::default();
     row.add("index", s.index);
-    row.add("codec_name", s.codec_id.name());
+    let codec = match s.codec_tag.as_ref() {
+        Some(b"ilbc") => "ilbc",
+        Some(b"ima4") => "adpcm_ima_qt",
+        Some(b"lpcm") => s
+            .codec_string
+            .as_deref()
+            .unwrap_or_else(|| s.codec_id.name()),
+        _ => s.codec_id.name(),
+    };
+    row.add("codec_name", codec);
     if timing.is_some() {
         match s.codec_id {
             CodecId::Hevc if s.extradata.len() >= 23 && s.extradata[0] == 1 => {
@@ -358,6 +367,22 @@ pub(super) fn metadata(
     movie: &mp4::Index,
 ) -> io::Result<()> {
     let mut budget = (crate::limits::memory_bytes() / 32).min(16 << 20);
+    let exact_duration = |s: &Stream| {
+        (source.fmt == "caf" && matches!(s.codec_tag.as_ref(), Some(b"ima4" | b"ilbc" | b"lpcm")))
+            || (s.codec_id == CodecId::Opus && matches!(source.fmt, "mov" | "mp4"))
+    };
+    if let [s] = source.streams.as_slice()
+        && exact_duration(s)
+        && let Some(duration) = s.duration
+        && let Some(row) = &mut report.format
+    {
+        let seconds = duration as f64 * s.time_base.as_f64();
+        for (k, v) in &mut row.0 {
+            if *k == "duration" {
+                *v = json!(format!("{seconds:.6}"));
+            }
+        }
+    }
     if opts.chapter.enabled() && report.chapters.is_empty() {
         let hidden = spatial::hidden_chapters(&source.ebml);
         for c in source.demux.chapters() {
@@ -489,8 +514,26 @@ pub(super) fn metadata(
         }
         if source.streams[i].media_type == MediaType::Audio {
             let s = &source.streams[i];
+            let fixed_caf =
+                source.fmt == "caf" && matches!(s.codec_tag.as_ref(), Some(b"ima4" | b"ilbc"));
+            let timed = exact_duration(s);
             for (key, value) in &mut row.0 {
                 match *key {
+                    "codec_name" if fixed_caf => {
+                        *value = json!(if s.codec_id == CodecId::AdpcmImaQt {
+                            "adpcm_ima_qt"
+                        } else {
+                            "ilbc"
+                        })
+                    }
+                    "duration_ts" if timed && s.duration.is_some() => *value = json!(s.duration),
+                    "duration" if timed && s.duration.is_some() => {
+                        *value = json!(
+                            s.duration
+                                .map(|ticks| format!("{:.6}", ticks as f64 * s.time_base.as_f64()))
+                        );
+                    }
+                    "nb_frames" if fixed_caf => *value = json!(s.nb_frames.map(|n| n.to_string())),
                     "profile" if s.codec_id == CodecId::Aac => {
                         if let Some(name) = audio_timing::AacConfig::parse(&s.extradata)
                             .and_then(|cfg| cfg.profile(source.preroll[i] == 4096))

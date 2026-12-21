@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! 把测试信号、PGMYUV 序列和裸图像按给定采样率送入现有的分发、校验和封装路径。
 use super::*;
+use crate::convert::pixels::analysis::Photo;
 use crate::convert::pixels::scope::{DrawGraph, Metadata, Scope};
-use crate::convert::pixels::{Effect, Format, Image, Size, Window};
+use crate::convert::pixels::{Effect, Format, Image, Size, Tone, Window};
 use rff_core::Rational;
 mod cadence;
 mod graph;
 mod outputs;
 mod temporal;
+pub(crate) mod views;
 use cadence::Cadence;
 
 fn kernel(name: &str) -> bool {
@@ -63,6 +65,15 @@ pub(super) fn accepts(job: &Job, fmt: &str) -> bool {
     if job.input_fmt.as_deref() == Some("lavfi") && signal(&job.input.to_string_lossy()) {
         return true;
     }
+    if y4m::reading(job)
+        && (matches!(fmt, "nut" | "rawvideo") || checksum::Kind::parse(fmt).is_some())
+        && matches!(job.video.as_deref(), None | Some("rawvideo"))
+        && job.fps.is_none()
+        && job.start == 0.0
+        && job.complex.is_none()
+    {
+        return true;
+    }
     if (fmt != "nut" && checksum::Kind::parse(fmt).is_none())
         || !matches!(job.video.as_deref(), None | Some("rawvideo"))
     {
@@ -95,6 +106,7 @@ pub(super) fn accepts(job: &Job, fmt: &str) -> bool {
                                     | "thistogram"
                             )
                         )
+                        || Tone::accepts(f.split('=').next().unwrap_or_default())
                         || kernel(f.split('=').next().unwrap_or_default())
                         || f.starts_with("geq=")
                         || matches!(f, "swapuv" | "swapuv=")
@@ -111,6 +123,7 @@ enum Input {
     Pattern(Cadence, Option<usize>),
     Signal(Vec<u8>),
     Bars(Box<Image>),
+    Y4m(y4m::Reader),
     Raw(File, usize, Option<raw::Rows>),
     Sequence(String, Option<Vec<u8>>, usize, Box<crate::access::Input>),
 }
@@ -139,6 +152,7 @@ enum Step {
     Flip(bool),
     Geometry(crate::convert::pixels::Geometry),
     Scale(Format, Size, bool, bool),
+    Nearest(Size),
     PixDesc(Format, Size),
     SwapUv,
     Effect(Box<Effect>, usize),
@@ -146,6 +160,8 @@ enum Step {
     RemoveGrain(crate::filtergraph::grain::Grain),
     FillBorders(crate::convert::pixels::FillBorders),
     Geq(crate::convert::pixels::Geq),
+    Tone(Box<Tone>),
+    Photo(Box<Photo>, usize),
     Kernel(Box<crate::convert::pixels::Kernel>),
 }
 
@@ -183,6 +199,8 @@ fn chain(
         }
         let (name, args) = filter.split_once('=').unwrap_or((filter, ""));
         if kernel(name)
+            || name == "photosensitivity"
+            || Tone::accepts(name)
             || temporal::accepts(name)
             || Effect::accepts(name)
             || matches!(
@@ -225,6 +243,19 @@ fn chain(
                 pending = false;
             }
             match (name, args) {
+                ("photosensitivity", opts) => {
+                    if !matches!(fmt.name(), "rgb24" | "bgr24") {
+                        fmt = Format::parse("rgb24")?;
+                        steps.push(Step::Scale(fmt, size, true, true));
+                    }
+                    steps.push(Step::Photo(
+                        Box::new(Photo::parse(opts)?),
+                        fmt.bytes(size)? * 2,
+                    ));
+                }
+                (name, opts) if Tone::accepts(name) => {
+                    steps.push(Step::Tone(Box::new(Tone::parse(name, opts, fmt)?)))
+                }
                 (name, opts) if temporal::accepts(name) => steps.push(Step::Temporal(Box::new(
                     temporal::Stage::parse(name, opts, fmt, size)?,
                 ))),
@@ -316,6 +347,7 @@ fn chain(
             ordered = true;
             pending = false;
         } else if filter == "scale" || filter.starts_with("scale=") {
+            let mut nearest = false;
             let mut in_range = None;
             let mut out_range = None;
             let range = |v: &str| -> Result<bool> {
@@ -356,8 +388,17 @@ fn chain(
                     "sws_dither=none" => ordered = false,
                     _ if v.starts_with("in_range=") => in_range = Some(range(&v[9..])?),
                     _ if v.starts_with("out_range=") => out_range = Some(range(&v[10..])?),
-                    _ if v.starts_with("sws_flags=") => flags(&v[10..])?,
-                    _ if v.starts_with("flags=") => flags(&v[6..])?,
+                    _ if v.starts_with("flags=") || v.starts_with("sws_flags=") => {
+                        let flagspec = v.split_once('=').ok_or("缺少缩放选项")?.1;
+                        for f in flagspec.trim_start_matches('+').split('+') {
+                            if f == "neighbor" {
+                                nearest = true;
+                            } else {
+                                flags(f)?;
+                            }
+                        }
+                    }
+
                     _ => return Err(format!("未实现的缩放参数 {v}").into()),
                 }
             }
@@ -366,6 +407,10 @@ fn chain(
             }
             if width.is_some() || height.is_some() {
                 size = fmt.scaled_size(size, width.unwrap_or("iw"), height.unwrap_or("ih"))?;
+            }
+            if nearest {
+                steps.push(Step::Nearest(size));
+                pending = false;
             }
         } else {
             return Err(format!("未实现的裸像素滤镜 {filter}").into());
@@ -405,6 +450,7 @@ fn execute(mut image: Image, steps: &mut [Step], index: i64, time: f64) -> Resul
             Step::Scope(ref mut s) => s.run(image)?,
             Step::Paint(ref mut p) => p.run(image, index, time)?,
             Step::DrawGraph(ref mut g) => g.run(image, index, time)?,
+            Step::Nearest(size) => image.nearest(size)?,
             Step::Reverse => return Err("仅支持输出端的反向播放".into()),
             Step::Scale(fmt, size, dither, accurate) => image.scale(fmt, size, dither, accurate)?,
             // 通过实际的步长和分量位移往返读写，检测半平面、字节序和共享字的描述。
@@ -414,6 +460,8 @@ fn execute(mut image: Image, steps: &mut [Step], index: i64, time: f64) -> Resul
             Step::Flip(vertical) => image.flip(vertical),
             Step::Geometry(op) => image.geometry(op)?,
             Step::SwapUv => image.swap_uv()?,
+            Step::Photo(ref mut f, _) => f.run(image, &mut Vec::new())?,
+            Step::Tone(ref tone) => image.tone(tone)?,
             Step::Kernel(ref filter) => image.kernel(filter)?,
             Step::Geq(ref mut filter) => image.geq(filter, index, time)?,
             Step::FillBorders(fill) => image.fill_borders(fill)?,
@@ -498,7 +546,10 @@ fn pgm(file: File, gray: bool, access: &crate::access::Input) -> Result<(Size, V
     Ok((size, data))
 }
 
-pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)> {
+pub(crate) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)> {
+    if job.raw.pgmyuv && views::accepts(&job.video_filter) {
+        return views::open(job);
+    }
     if job.complex.is_some() || job.extra_input.is_some() || job.fps.is_some() {
         return Err("裸像素图暂不支持多输入或改变帧率".into());
     }
@@ -679,6 +730,13 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
                 (src, size, fmt, dims)
             }
         }
+        _ if y4m::reading(job) => {
+            let y = y4m::Reader::open(job)?;
+            fps = y.rate;
+            let layout = (y.fmt, y.size, y.fmt, y.size);
+            input = Some(Input::Y4m(y));
+            layout
+        }
         Some("image2") | None if job.raw.pgmyuv || pgm_trim(job) => {
             job.access.format("image2")?;
             let template = job.input.to_str().ok_or("无效的图片路径")?;
@@ -733,11 +791,16 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     } else {
         (dst, dims) = chain(&job.video_filter, dst, dims, &mut steps)?;
     }
-    let mut stages = Vec::new();
+    let mut stages: Vec<Box<temporal::Stage>> = Vec::new();
     let mut stage_cache = 0usize;
     if let Some(start) = steps.iter().position(|s| matches!(s, Step::Temporal(_))) {
         let mut output_size = dims;
         for step in steps.drain(start..) {
+            // 末尾的同尺寸同格式 scale 不需要重新解包。
+            if matches!(&step,Step::Scale(f,sz,..) if f.name()==dst.name()&& *sz==dims && output_size==dims && stages.last().is_some_and(|s|s.fmt.name()==f.name()))
+            {
+                continue;
+            }
             let Step::Temporal(stage) = step else {
                 return Err("逐包时域滤镜须位于链末端".into());
             };
@@ -799,6 +862,7 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
             matches!(
                 s,
                 Step::Geq(_)
+                    | Step::Photo(..)
                     | Step::Effect(..)
                     | Step::Scope(_)
                     | Step::DrawGraph(_)
@@ -816,7 +880,7 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     let mut square = false;
     for step in &steps {
         match step {
-            Step::Effect(_, n) => cache += n,
+            Step::Effect(_, n) | Step::Photo(_, n) => cache += n,
             Step::Scope(scope) => {
                 if period > 1 {
                     return Err("单图输出之后不支持再次分析".into());
@@ -884,6 +948,9 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     stream.duration = input_count.map(|n| crate::av_rescale_q(n, input_tb, output_tb));
     stream.pixel_format = rff_core::PixelFormat::from_name(dst.name());
     job.output_pixel_format = Some(dst.name().to_owned());
+    if let Input::Y4m(y) = &input {
+        stream.pixel_aspect = y.aspect;
+    }
     if square
         || matches!(
             input,
@@ -894,7 +961,9 @@ pub(super) fn open(job: &mut Job, fmt: &str) -> Result<(Box<dyn Demuxer>, bool)>
     }
     job.video_filter.clear();
     if matches!(job.video.as_deref(), None | Some("rawvideo"))
-        && (fmt == "nut" || checksum::Kind::parse(fmt).is_some())
+        && (fmt == "nut"
+            || checksum::Kind::parse(fmt).is_some()
+            || (fmt == "rawvideo" && matches!(input, Input::Y4m(_))))
     {
         job.video = Some("copy".into());
     }
@@ -1028,6 +1097,7 @@ impl Pixels {
                 Vec::new()
             }
             Input::Signal(data) => data.clone(),
+            Input::Y4m(y) => y.frame()?,
             Input::Raw(file, _, Some(rows)) => rows.read(file)?,
             Input::Raw(file, bytes, None) => {
                 let mut data = vec![0; *bytes];
