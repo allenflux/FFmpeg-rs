@@ -1139,10 +1139,10 @@ pub(crate) fn check_mp4_budget(file: &mut File, access: &crate::access::Input) -
 
 /// 在执行 MP4 内存预算检查的同时返回每轨多 `stsd` 切换表，避免重复扫描头部盒子。
 pub(crate) fn mp4_stsd_tracks(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
+    len: u64,
     access: &crate::access::Input,
 ) -> io::Result<Vec<mov::StsdSwitch>> {
-    let len = file.metadata()?.len();
     let tracks = check_index(
         file,
         len,
@@ -1154,7 +1154,7 @@ pub(crate) fn mp4_stsd_tracks(
 
 // 仅探测完整 moov 时，调用者可以指定最后一个完整盒子的边界。
 pub(crate) fn check_mp4_header_budget(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     len: u64,
     access: &crate::access::Input,
 ) -> io::Result<()> {

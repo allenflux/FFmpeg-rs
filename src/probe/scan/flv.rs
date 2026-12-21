@@ -6,6 +6,7 @@ use std::io::SeekFrom;
 #[derive(Default)]
 pub(super) struct Metadata {
     pub duration: Option<f64>,
+    pub fps: Option<f64>,
     pub audio: Option<i64>,
     pub video: Option<i64>,
 }
@@ -16,18 +17,17 @@ fn timestamp(head: &[u8; 11]) -> i64 {
 fn length(head: &[u8; 11]) -> u64 {
     u64::from(u32::from_be_bytes([0, head[1], head[2], head[3]]))
 }
-fn duration(data: &[u8]) -> Option<f64> {
+fn number(data: &[u8], key: &[u8]) -> Option<f64> {
     if !data.starts_with(b"\x02\0\x0aonMetaData") {
         return None;
     }
-    let key = b"\0\x08duration\0";
     let at = data.windows(key.len()).position(|s| s == key)? + key.len();
     let d = f64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?);
     (d.is_finite() && d > 0. && d < i64::MAX as f64 / 1e6).then_some(d)
 }
 
 impl Metadata {
-    pub fn read(file: &mut File, size: u64) -> io::Result<Self> {
+    pub fn read(file: &mut (impl Read + Seek), size: u64) -> io::Result<Self> {
         file.rewind()?;
         let mut header = [0u8; 9];
         file.read_exact(&mut header)?;
@@ -51,7 +51,8 @@ impl Metadata {
                 18 if result.duration.is_none() => {
                     let mut data = vec![0; n.min(64 << 10) as usize];
                     file.read_exact(&mut data)?;
-                    result.duration = duration(&data);
+                    result.duration = number(&data, b"\0\x08duration\0");
+                    result.fps = number(&data, b"\0\x09framerate\0");
                 }
                 8 | 9 if n >= 2 => {
                     let mut payload = [0u8; 5];

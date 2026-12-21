@@ -59,6 +59,16 @@ impl Timing {
     pub(crate) fn copy_padding(&self, index: usize) -> Option<(u32, u32, u64)> {
         self.trim.filter(|_| self.aac_track == Some(index))
     }
+    pub(crate) fn init_mp4(
+        &mut self,
+        file: &mut (impl std::io::Read + std::io::Seek),
+        len: u64,
+    ) -> io::Result<()> {
+        self.trim = crate::probe::itunes_trim(file, len);
+        self.format = Some("mov");
+        file.rewind()
+    }
+
     pub(crate) fn init(
         &mut self,
         fmt: &str,
@@ -68,9 +78,7 @@ impl Timing {
     ) -> io::Result<()> {
         self.format = match fmt {
             "mov" | "mp4" => {
-                self.trim = crate::probe::itunes_trim(file, len);
-                file.rewind()?;
-                Some("mov")
+                return self.init_mp4(file, len);
             }
             // 只有定位才需要扫描块索引。较大的文件保留原本的顺序读包路径。
             "matroska" | "webm" if len <= (crate::limits::memory_bytes() / 8) as u64 => {

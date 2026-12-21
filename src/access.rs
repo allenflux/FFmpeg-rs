@@ -196,6 +196,10 @@ impl Input {
         self.pixels.is_some()
     }
 
+    pub fn pipe_only(&self) -> bool {
+        self.allow.as_deref() == Some("pipe")
+    }
+
     pub fn restricted_format(&self) -> bool {
         self.formats.is_some()
     }

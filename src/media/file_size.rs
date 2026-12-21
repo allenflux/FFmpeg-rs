@@ -72,7 +72,13 @@ impl Meter {
     }
 
     pub(super) fn file(&self, file: &File) -> io::Result<rff_format::SeekOutput> {
-        let sink = file.try_clone()?;
+        self.seekable(file.try_clone()?)
+    }
+
+    pub(super) fn seekable<W: Write + Seek + Send + Sync + 'static>(
+        &self,
+        sink: W,
+    ) -> io::Result<rff_format::SeekOutput> {
         Ok(match &self.0 {
             None => Box::new(sink),
             Some(high) => Box::new(Self::wrap(sink, high)),

@@ -955,7 +955,7 @@ impl Source {
 
 // AVI 时间基由 dwScale/dwRate 指定，dwLength 已按该时间基计数。
 // 只看前置 hdrl/strl 的流头，不在压缩数据里搜索标签。
-fn avi_lengths(mut data: &[u8], streams: &mut [Stream]) {
+pub(super) fn avi_lengths(mut data: &[u8], streams: &mut [Stream]) {
     fn children(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         std::iter::from_fn(move || {
             let tag = data.get(..4)?;

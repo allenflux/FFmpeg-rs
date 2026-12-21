@@ -8,6 +8,7 @@ fn main() {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "-version") {
         println!("ffprobe version {} (FFmpeg-rs)", env!("CARGO_PKG_VERSION"));
+        println!("worker-range-v1");
     } else if args.iter().any(|arg| arg == "-h" || arg == "-help") {
         println!(
             "ffprobe [-v error] [-select_streams v:0] [-show_streams] [-show_format] [-show_entries format=duration] [-of json] INPUT"

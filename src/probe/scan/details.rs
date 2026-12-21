@@ -295,7 +295,108 @@ fn stream(s: &Stream, section: &Section, timing: Option<&mov::Timing>) -> Row {
     row
 }
 
+// Symphonia does not cover all MOV codecs, notably HEVC. Use the same
+// seekable demuxer and timing logic as the ordinary file fallback.
+pub(in crate::probe) fn range_fallback(
+    opts: &Options,
+    mut file: crate::media::remote::Remote,
+    fmt: &str,
+    movie: &mp4::Index,
+) -> io::Result<Report> {
+    let size = file.len();
+    let flv = (fmt == "flv")
+        .then(|| flv::Metadata::read(&mut file, size))
+        .transpose()?;
+    let avi = (fmt == "avi").then(|| file.header().to_vec());
+    file.rewind()?;
+    let mut demux = crate::media::formats()
+        .open_demuxer_seekable(fmt, Box::new(file))
+        .map_err(invalid)?;
+    let mut streams = demux.read_header().map_err(invalid)?;
+    for stream in &mut streams {
+        vui::enrich(stream, &[]);
+    }
+    opts.access.header(&streams)?;
+    if let Some(data) = &avi {
+        input::avi_lengths(data, &mut streams);
+    }
+    let mut ordinal = 0;
+    let mut selected = Vec::new();
+    for (i, s) in streams.iter_mut().enumerate() {
+        if s.index != i || s.time_base.num <= 0 || s.time_base.den <= 0 {
+            return Err(invalid("轨道索引或时间基无效"));
+        }
+        if let Some(metadata) = &flv {
+            metadata.enrich(s);
+        }
+        if opts.select.matches(&s.media_type.to_string(), &mut ordinal) {
+            selected.push(i);
+        }
+    }
+    let mut report = describe(
+        Header {
+            size,
+            streams: &streams,
+            selected: &selected,
+            demux: &mut *demux,
+            programs: 0,
+            fmt,
+            flv: flv.as_ref(),
+        },
+        opts,
+        movie,
+    );
+    for (&i, row) in selected.iter().zip(&mut report.streams) {
+        let s = &streams[i];
+        if s.media_type != MediaType::Video {
+            continue;
+        }
+        let rate = if avi.is_some() {
+            Some(format!("{}/{}", s.time_base.den, s.time_base.num))
+        } else {
+            flv.as_ref().and_then(|m| m.fps).map(|fps| {
+                let q = crate::utility::av_d2q(fps, 1_000_000);
+                format!("{}/{}", q.num, q.den)
+            })
+        };
+        if let Some(rate) = rate {
+            for key in ["avg_frame_rate", "r_frame_rate"] {
+                if opts.stream.entries.contains(key) {
+                    row.add(key, rate.as_str());
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+struct Header<'a> {
+    size: u64,
+    fmt: &'a str,
+    streams: &'a [Stream],
+    selected: &'a [usize],
+    programs: usize,
+    flv: Option<&'a flv::Metadata>,
+    demux: &'a mut dyn rff_format::Demuxer,
+}
+
 pub(super) fn fallback(source: &mut Source, opts: &Options, movie: &mp4::Index) -> Report {
+    describe(
+        Header {
+            size: source.size,
+            fmt: source.fmt,
+            streams: &source.streams,
+            selected: &source.selected,
+            programs: source.programs.len(),
+            flv: source.flv.as_ref(),
+            demux: &mut *source.demux,
+        },
+        opts,
+        movie,
+    )
+}
+
+fn describe(source: Header<'_>, opts: &Options, movie: &mp4::Index) -> Report {
     let mp4 = matches!(source.fmt, "mp4" | "mov");
     let index = mp4.then(|| source.demux.sample_index()).flatten();
     let timings: Vec<_> = source
@@ -306,12 +407,12 @@ pub(super) fn fallback(source: &mut Source, opts: &Options, movie: &mp4::Index) 
     let mut format = Row::default();
     format.add("filename", opts.filename());
     format.add("nb_streams", source.streams.len());
-    format.add("nb_programs", source.programs.len());
+    format.add("nb_programs", source.programs);
     format.add("nb_stream_groups", 0);
     let duration = if mp4 {
         format.add("format_name", "mov,mp4,m4a,3gp,3g2,mj2");
         format.add("format_long_name", "QuickTime / MOV");
-        let (start, duration) = mov::span(&source.streams, &timings);
+        let (start, duration) = mov::span(source.streams, &timings);
         format.add("start_time", start.map(|v| format!("{v:.6}")));
         duration
     } else {
@@ -321,9 +422,9 @@ pub(super) fn fallback(source: &mut Source, opts: &Options, movie: &mp4::Index) 
             .iter()
             .filter_map(|s| Some(s.duration? as f64 * s.time_base.as_f64()))
             .reduce(f64::max)
-            .or_else(|| source.flv.as_ref()?.duration)
+            .or_else(|| source.flv?.duration)
     };
-    if let Some(flv) = &source.flv {
+    if let Some(flv) = source.flv {
         format.add("format_long_name", "FLV (Flash Video)");
         format.add(
             "start_time",

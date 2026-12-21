@@ -67,7 +67,7 @@ pub(crate) use audio_timing::{
     AdtsReader, CafReader, id3_len, mp3_padding, mp3_preroll, ogg_pages, opus_samples,
 };
 mod details;
-pub(super) use details::display;
+pub(super) use details::{display, range_fallback};
 mod flv;
 mod frame;
 mod headers;

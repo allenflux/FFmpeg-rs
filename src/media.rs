@@ -24,6 +24,7 @@ pub(crate) mod pixels;
 mod png;
 mod psd;
 pub(crate) mod raw;
+pub(crate) mod remote;
 pub(crate) mod scc;
 pub(crate) mod sequence;
 mod sine;
@@ -301,7 +302,8 @@ fn input_probed(
     }
     let mp4 = matches!(fmt, "mp4" | "mov");
     if mp4 {
-        *stsd_tracks = crate::avformat::mp4_stsd_tracks(&mut file, &job.access)?;
+        let len = file.metadata()?.len();
+        *stsd_tracks = crate::avformat::mp4_stsd_tracks(&mut file, len, &job.access)?;
         if !job.no_audio
             && (job.audio.as_deref() != Some("copy")
                 || job.audio_bsf.as_deref().is_some_and(trim::handles))
@@ -1124,7 +1126,40 @@ fn execute(mut job: Job) -> Result<()> {
         return Err("-layer 仅适用于 EXR 输入".into());
     }
     let mut used_pixels = false;
-    let (mut demux, mut mp4) = if png::accepts(&job, fmt) {
+    let (mut demux, mut mp4) = if remote::enabled() {
+        if job.output != Path::new("pipe:1")
+            || job.output_fmt.as_deref() != Some("mp4")
+            || job.input_fmt.is_some()
+            || job.faststart
+            || job.progress.is_some()
+            || job.extra_input.is_some()
+            || job.input_seek
+            || job.complex.is_some()
+            || md5.is_some()
+        {
+            return Err("分段输入需要单路管道和可回填的 MP4 输出".into());
+        }
+        let (mut reader, format) = remote::Remote::open(&job.input, &job.access, &reg)?;
+        let len = reader.len();
+        let mp4 = matches!(format.name, "mov" | "mp4");
+        if mp4 {
+            stsd_tracks = crate::avformat::mp4_stsd_tracks(&mut reader, len, &job.access)?;
+            if !job.no_audio && job.audio.as_deref() != Some("copy") {
+                timing.init_mp4(&mut reader, len)?;
+            }
+        } else if matches!(format.name, "matroska" | "webm") {
+            periods = webm::periods(reader.header());
+            timing.mkv_time_base = webm::packets::time_base(reader.header());
+        }
+        let y4m = (format.name == "yuv4mpegpipe").then(|| reader.header().to_vec());
+        let source = reg.open_demuxer_seekable(format.name, Box::new(reader))?;
+        let demux = if let Some(head) = y4m {
+            inputs::y4m(source, &head)?
+        } else {
+            inputs::framed(format.name, source)
+        };
+        (demux, mp4)
+    } else if png::accepts(&job, fmt) {
         png::open(&mut job, fmt)?
     } else if sequence::reading(&job) {
         sequence::open(&mut job, fmt)?
@@ -1656,6 +1691,8 @@ fn execute(mut job: Job) -> Result<()> {
             },
             stream: None,
         })
+    } else if pipe && fmt == "mp4" && remote::enabled() {
+        reg.open_muxer_seekable(fmt, meter.seekable(remote::Remote::default())?)?
     } else if let Some((_, file)) = &staging
         && md5.is_none()
     {
@@ -1960,6 +1997,7 @@ pub fn run_cli(args: &[OsString]) -> std::result::Result<(), (i32, String)> {
             Some(option) if listing(option) => return Ok(()),
             Some("-version") => {
                 println!("ffmpeg version {} (FFmpeg-rs)", env!("CARGO_PKG_VERSION"));
+                println!("worker-range-v1");
                 return Ok(());
             }
             Some("-h" | "-help" | "-?") => {

@@ -1441,6 +1441,55 @@ fn add_tag(row: &mut Row, k: &str, v: &str, opts: &Options) {
     }
 }
 
+// The worker requests only stream metadata, without packets, frames or tag payloads.
+fn range_probe(opts: &Options) -> io::Result<i32> {
+    use crate::media::remote;
+    let path = Path::new(&opts.input);
+    opts.access.start(path, opts.forced)?;
+    if opts.forced.is_some()
+        || !matches!(opts.output.style, Style::Json)
+        || opts.packet.enabled()
+        || opts.frame.enabled()
+        || opts.show_data
+        || opts.count_packets
+        || opts.count_frames
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let registry = crate::media::formats();
+    let (mut file, fmt) = remote::Remote::open(path, &opts.access, &registry)?;
+    let len = file.len();
+    let mut index = mp4::Index::default();
+    let mut periods = Vec::new();
+    let report = if matches!(fmt.name, "mpegts" | "yuv4mpegpipe") {
+        transport::inspect(&mut file, len, opts, &registry, fmt)?
+    } else {
+        if matches!(fmt.name, "mp4" | "mov") {
+            crate::avformat::check_mp4_header_budget(&mut file, len, &opts.access)?;
+            index = mp4::Index::read(&mut file, len)?;
+            file.rewind()?;
+        } else if matches!(fmt.name, "matroska" | "webm") {
+            periods = crate::media::webm::periods(file.header());
+        }
+        match inspect_source(opts, Box::new(file.clone()), Some(len), &index, &periods) {
+            Ok(report) => report,
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    && matches!(fmt.name, "mov" | "mp4" | "flv" | "avi") =>
+            {
+                scan::range_fallback(opts, file, fmt.name, &index)?
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let mut data = [0u8; 16384];
+    let mut output = &mut data[..];
+    report.write(opts, &mut output)?;
+    let used = 16384 - output.len();
+    remote::json(&data[..used])?;
+    Ok(0)
+}
+
 fn inspect(opts: &Options, mut file: File, index: &mut mp4::Index) -> io::Result<Report> {
     let len = file.metadata()?.len();
     let mut periods = Vec::new();
@@ -1760,7 +1809,13 @@ pub fn run(args: &[OsString]) -> i32 {
     };
     let mut out = io::BufWriter::new(io::stdout().lock());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::avutil::with_alloc_limit(opts.access.alloc, || scan::process(&opts, &mut out))
+        crate::avutil::with_alloc_limit(opts.access.alloc, || {
+            if crate::media::remote::enabled() {
+                range_probe(&opts)
+            } else {
+                scan::process(&opts, &mut out)
+            }
+        })
     }))
     .unwrap_or_else(|_| {
         Err(io::Error::new(
@@ -1776,6 +1831,9 @@ pub fn run(args: &[OsString]) -> i32 {
             let text = message.split(" (os error ").next().unwrap_or(&message);
             if !opts.quiet {
                 let _ = writeln!(io::stderr(), "{}: {text}", opts.input.to_string_lossy());
+            }
+            if crate::media::remote::enabled() {
+                return 1;
             }
             if opts.error {
                 // 与 AVERROR(ENOMEM)、AVERROR_INVALIDDATA 的取值保持一致。
